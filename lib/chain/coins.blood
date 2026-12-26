@@ -1,0 +1,116 @@
+namespace chain
+
+/// What the cache knows about one output.
+priv struct Slot {
+    /// `.None` if it's spent or never existed.
+    priv coin: Option<Coin>
+    /// The database may hold the coin, so spending it must delete it there.
+    priv stored: bool
+    /// It differs from the database.
+    priv dirty: bool
+}
+
+// Roughly what a slot takes in memory besides its script.
+priv const SLOT_SIZE: u64 = 160
+
+/// The set of unspent outputs: the database, and in front of it a cache with every change since the
+/// last save. The map's hash has a random key, because whoever makes a transaction picks its id.
+priv struct Coins {
+    priv slots: std.SecureMap<bitcoin.OutPoint, Slot>
+    priv size: u64
+}
+
+priv fn new_coins() -> Coins needs { std.sys.Random } fails { ChainError } {
+    let slots = std.SecureMap.new<bitcoin.OutPoint, Slot>() catch { _ => fail .Io }
+    Coins { slots, size: 0 }
+}
+
+// The database's keys: one letter for the kind of record, then what identifies it.
+priv const KEY_COIN: u8 = 0x63 // c
+priv const KEY_ENTRY: u8 = 0x62 // b
+
+priv fn coin_key(o: bitcoin.OutPoint) -> [u8; 37] {
+    let key: [u8; 37] = [0; 37]
+    key[0] = KEY_COIN
+    for i in 0..32u64 { key[1 + i] = o.txid.bytes[i] }
+    // Highest byte first, so a transaction's outputs are in order.
+    for i in 0..4u64 { key[33 + i] = (o.index >> (24 - 8 * i.to_u32())).to_u8() }
+    key
+}
+
+priv fn slot_size(slot: Slot) -> u64 {
+    if slot.coin is .Some(coin) { SLOT_SIZE + coin.output.script_pubkey.len() } else { SLOT_SIZE }
+}
+
+priv fn put_slot(mut c: Coins, outpoint: bitcoin.OutPoint, move slot: Slot) {
+    c.size += slot_size(slot)
+    if c.slots.remove(outpoint) is .Some(old) { c.size -= slot_size(old) }
+    c.slots.insert(outpoint, move slot)
+}
+
+/// The unspent output at `outpoint`, from the cache or the database.
+priv fn find_coin(mut c: Coins, mut db: kv.KvDb, outpoint: bitcoin.OutPoint) -> Option<Coin> needs { std.sys.Fs } fails { ChainError } {
+    if c.slots.get_view(outpoint) is .Some(slot) { return slot.coin.clone() }
+    let bytes = db.get(coin_key(outpoint)) catch { e => fail from_kv(e) }
+    let .Some(raw) = bytes else { return .None }
+    let d = bitcoin.Decoder.new(raw)
+    let coin = Coin.read(mut d) catch { _ => fail .Corrupt }
+    if d.remaining() != 0 { fail .Corrupt }
+    put_slot(mut c, outpoint, Slot { coin: .Some(coin.clone()), stored: true, dirty: false })
+    .Some(coin)
+}
+
+/// Adds an unspent output. `fresh` says that the database can't have one there already.
+priv fn add_coin(mut c: Coins, outpoint: bitcoin.OutPoint, move coin: Coin, fresh: bool) {
+    let stored = !fresh
+    if c.slots.get_view(outpoint) is .Some(old) { stored = old.stored }
+    put_slot(mut c, outpoint, Slot { coin: .Some(coin), stored, dirty: true })
+}
+
+/// Removes an output that [[find_coin]] has just found.
+priv fn spend_coin(mut c: Coins, outpoint: bitcoin.OutPoint) {
+    let stored = true
+    if c.slots.get_view(outpoint) is .Some(old) { stored = old.stored }
+    if stored {
+        put_slot(mut c, outpoint, Slot { coin: .None, stored: true, dirty: true })
+    } else if c.slots.remove(outpoint) is .Some(old) {
+        // It came and went between two saves, so the database never hears of it.
+        c.size -= slot_size(old)
+    }
+}
+
+/// Adds every change to `batch`.
+priv fn save_coins(c: Coins, mut batch: kv.WriteBatch) {
+    c.slots.for_each { outpoint, slot =>
+        if slot.dirty {
+            if slot.coin is .Some(coin) {
+                let out = std.bytes.Bytes.new()
+                coin.write(mut out)
+                batch.put(coin_key(outpoint), out)
+            } else {
+                batch.delete(coin_key(outpoint))
+            }
+        }
+    }
+}
+
+/// Call it once the database has what [[save_coins]] gave it. Over `limit` bytes, the cache starts
+/// again from empty.
+priv fn coins_saved(mut c: Coins, limit: u64) {
+    if c.size > limit {
+        c.slots.clear()
+        c.size = 0
+        return
+    }
+    let gone: u64 = 0
+    c.slots.retain { _, slot =>
+        if slot.coin is .None { gone += SLOT_SIZE }
+        slot.coin is .Some(_)
+    }
+    c.size -= gone
+    let slots = c.slots.values_view_mut()
+    for i in 0..slots.len() {
+        slots[i].dirty = false
+        slots[i].stored = true
+    }
+}

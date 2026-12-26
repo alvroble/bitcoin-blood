@@ -95,6 +95,11 @@ pub fn Decoder.read_size(mut d: Decoder) -> u64 fails { DecodeError } {
 /// Reads a length and that many bytes.
 pub fn Decoder.read_bytes(mut d: Decoder) -> Vec<u8> fails { DecodeError } {
     let len = d.read_size()?
+    d.read_exact(len)?
+}
+
+/// Reads the next `len` bytes.
+pub fn Decoder.read_exact(mut d: Decoder, len: u64) -> Vec<u8> fails { DecodeError } {
     let at = advance(mut d, len)?
     d.bytes[at..at + len].to_vec()
 }

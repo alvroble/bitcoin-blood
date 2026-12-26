@@ -1,0 +1,51 @@
+namespace chain
+
+/// Why a block or header can't be in the chain.
+@derive(Copy, Eq, Show)
+pub enum Invalid {
+    /// It breaks a consensus rule.
+    Rule(bitcoin.Reject)
+    /// One of its inputs can't spend its output.
+    Script(script.ScriptError)
+    /// The block before it isn't known. It may be valid once that one arrives.
+    UnknownParent
+    /// A block before it is invalid.
+    BadParent
+    /// It was found invalid earlier.
+    KnownInvalid
+}
+
+/// Bitcoin Core's name for the problem.
+pub fn Invalid.reason(i: Invalid) -> str {
+    match i {
+        .Rule(rule) => rule.reason(),
+        .Script(e) => "block-script-verify-flag-failed (${e.reason()})",
+        .UnknownParent => "prev-blk-not-found",
+        .BadParent => "bad-prevblk",
+        .KnownInvalid => "duplicate-invalid",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChainError {
+    /// The block or header is at fault. The chain is fine and still usable.
+    Invalid(Invalid)
+    /// The disk or the database failed. Close the chain and open it again.
+    Io
+    /// What's on disk isn't what this program wrote.
+    Corrupt
+    /// Another process has the chain open.
+    Locked
+    /// The directory holds another network's chain.
+    WrongNetwork
+}
+
+priv fn rule(r: bitcoin.Reject) -> ChainError { .Invalid(.Rule(r)) }
+
+priv fn from_kv(e: kv.Error) -> ChainError {
+    match e {
+        .Corrupt => .Corrupt,
+        .Locked => .Locked,
+        _ => .Io,
+    }
+}

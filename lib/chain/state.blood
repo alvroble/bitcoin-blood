@@ -1,0 +1,46 @@
+/// Opens the database and writes to it so that a power cut at any point is safe.
+///
+/// `kv` adds each batch to the end of a log before anything else. Disks can write the parts of a big
+/// batch in any order, so a power cut can lose the middle and keep the end. `kv` can't tell that from a
+/// damaged disk, and refuses to open. To tell them apart, a note next to the database says where the log
+/// ended before the last batch. If the database doesn't open, everything after that point goes away: that
+/// batch never finished, and the state before it is whole.
+namespace chain
+
+priv fn state_path(dir: str) -> str { "$dir/state" }
+
+priv fn note_path(dir: str) -> str { "$dir/state.last-save" }
+
+/// Writes a batch that is either all there after a crash or not there at all.
+priv fn write_state(dir: str, mut db: kv.KvDb, batch: kv.WriteBatch) needs { std.sys.Fs } fails { ChainError } {
+    // A full table makes `kv` start a new log. That has to happen before the note, not after.
+    if db.stats().mem_bytes >= kv.DEFAULT_MEMTABLE_BYTES { db.flush() catch { e => fail from_kv(e) } }
+    let log = db.active_wal_path()
+    try {
+        let len = std.sys.Fs.stat(log)?.len
+        std.sys.Fs.write_durable(note_path(dir), std.bytes.of_str("$len ${log[state_path(dir).len() + 1..log.len()]}"), .Stable)?
+    } catch { _ => fail .Io }
+    db.write_batch(batch) catch { e => fail from_kv(e) }
+}
+
+priv fn open_state(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { ChainError } {
+    match try kv.KvDb.open(state_path(dir)) {
+        .Ok(db) => return db,
+        .Err(.Corrupt) => {}
+        .Err(e) => fail from_kv(e),
+    }
+    drop_last_batch(dir) catch { _ => fail .Corrupt }
+    kv.KvDb.open(state_path(dir)) catch { e => fail from_kv(e) }
+}
+
+/// Cuts the log back to where it was before the last batch.
+priv fn drop_last_batch(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let sides = std.sys.Fs.read_text(note_path(dir))?.split_once(" ")?
+    let len = sides.before.parse_u64()?
+    let fd = std.sys.Fs.open("${state_path(dir)}/${sides.after}", .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    // A log that is already shorter has some other problem.
+    if std.sys.Fs.size(fd)? <= len { fail std.NotFound {} }
+    std.sys.Fs.truncate(fd, len)?
+    std.sys.Fs.sync(fd, .Stable)?
+}

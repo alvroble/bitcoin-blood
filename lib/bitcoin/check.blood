@@ -32,6 +32,22 @@ pub enum Reject {
     WitnessRootMismatch
     UnexpectedWitness
     BadSignetSignature
+    // The rest depend on the chain the block is on. The `chain` package checks them.
+    BadBits
+    TimeTooOld
+    TimeWarp
+    TimeTooNew
+    BadVersion
+    NotFinal
+    CoinbaseHeight
+    BlockWeight
+    UnspentDuplicate
+    InputsMissing
+    ImmatureCoinbase
+    InputValuesOutOfRange
+    InputsBelowOutputs
+    FeesOutOfRange
+    CoinbaseAmount
 }
 
 /// Bitcoin Core's name for the rule, as its logs and RPC show it.
@@ -57,6 +73,21 @@ pub fn Reject.reason(r: Reject) -> str {
         .WitnessRootMismatch => "bad-witness-merkle-match",
         .UnexpectedWitness => "unexpected-witness",
         .BadSignetSignature => "bad-signet-blksig",
+        .BadBits => "bad-diffbits",
+        .TimeTooOld => "time-too-old",
+        .TimeWarp => "time-timewarp-attack",
+        .TimeTooNew => "time-too-new",
+        .BadVersion => "bad-version",
+        .NotFinal => "bad-txns-nonfinal",
+        .CoinbaseHeight => "bad-cb-height",
+        .BlockWeight => "bad-blk-weight",
+        .UnspentDuplicate => "bad-txns-BIP30",
+        .InputsMissing => "bad-txns-inputs-missingorspent",
+        .ImmatureCoinbase => "bad-txns-premature-spend-of-coinbase",
+        .InputValuesOutOfRange => "bad-txns-inputvalues-outofrange",
+        .InputsBelowOutputs => "bad-txns-in-belowout",
+        .FeesOutOfRange => "bad-txns-accumulated-fee-outofrange",
+        .CoinbaseAmount => "bad-cb-amount",
     }
 }
 

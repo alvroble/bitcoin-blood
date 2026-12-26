@@ -1,0 +1,146 @@
+namespace chain
+
+/// An unspent output, with what the rules need to know about where it came from.
+@derive(Eq)
+pub struct Coin {
+    pub output: bitcoin.TxOut
+    /// The height of the block that created it.
+    pub height: u32
+    pub coinbase: bool
+}
+
+/// Whether nothing can ever spend this output, so there's no need to store it.
+pub fn is_unspendable(script_pubkey: [u8]) -> bool {
+    script_pubkey.len() > MAX_SCRIPT_SIZE || (script_pubkey.len() > 0 && script_pubkey[0] == 0x6a)
+}
+
+priv const MAX_SCRIPT_SIZE: u64 = 10_000
+
+// How a script is stored: the two common ones with a hash as just the hash, any other as it is.
+priv const FORM_KEY_HASH: u8 = 0
+priv const FORM_SCRIPT_HASH: u8 = 1
+priv const FORM_RAW: u8 = 2
+
+/// Makes round amounts small: it moves the trailing zeros into one digit. Bitcoin Core stores amounts
+/// the same way.
+pub fn compress_amount(amount: u64) -> u64 {
+    if amount == 0 { return 0 }
+    let n = amount
+    let zeros: u64 = 0
+    while n % 10 == 0 && zeros < 9 {
+        n /= 10
+        zeros += 1
+    }
+    if zeros == 9 { return 1 + (n - 1) * 10 + 9 }
+    let digit = n % 10
+    1 + (n / 10 * 9 + digit - 1) * 10 + zeros
+}
+
+/// Undoes [[compress_amount]]. `.None` if no amount up to `MAX_MONEY` has that form.
+pub fn expand_amount(packed: u64) -> Option<u64> {
+    if packed == 0 { return .Some(0) }
+    // No valid amount packs to more than this, so nothing below can overflow.
+    if packed > 10 * bitcoin.MAX_MONEY.to_u64() { return .None }
+    let rest = packed - 1
+    let zeros = rest % 10
+    rest /= 10
+    let n = if zeros < 9 { rest / 9 * 10 + rest % 9 + 1 } else { rest + 1 }
+    for _ in 0..zeros {
+        n *= 10
+        if n > bitcoin.MAX_MONEY.to_u64() { return .None }
+    }
+    .Some(n)
+}
+
+/// Seven bits to a byte, lowest first. The top bit says that more follow.
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 0x80 {
+        out.push_byte((n & 0x7f).to_u8() | 0x80)
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn read_varint(mut d: bitcoin.Decoder) -> u64 fails { bitcoin.DecodeError } {
+    let n: u64 = 0
+    for i in 0..9u64 {
+        let byte = d.read_u8()?
+        n |= (byte & 0x7f).to_u64() << (7 * i)
+        if byte < 0x80 { return n }
+    }
+    fail .SizeTooLarge
+}
+
+pub fn Coin.write(c: Coin, mut out: std.bytes.Bytes) {
+    push_varint(mut out, c.height.to_u64() * 2 + if c.coinbase { 1 } else { 0 })
+    push_varint(mut out, compress_amount(c.output.value.to_u64()))
+    let script: [u8] = c.output.script_pubkey
+    let len = script.len()
+    if len == 25 && std.bytes.starts_with(script, b"\x76\xa9\x14") && script[23] == 0x88 && script[24] == 0xac {
+        out.push_byte(FORM_KEY_HASH)
+        out.push_bytes(script[3..23])
+    } else if len == 23 && std.bytes.starts_with(script, b"\xa9\x14") && script[22] == 0x87 {
+        out.push_byte(FORM_SCRIPT_HASH)
+        out.push_bytes(script[2..22])
+    } else {
+        push_varint(mut out, FORM_RAW.to_u64() + len)
+        out.push_bytes(script)
+    }
+}
+
+priv fn read_hash_script(mut d: bitcoin.Decoder, before: [u8], after: [u8]) -> Vec<u8> fails { bitcoin.DecodeError } {
+    let script = std.bytes.Bytes.with_capacity(25)
+    script.push_bytes(before)
+    for _ in 0..20u64 { script.push_byte(d.read_u8()?) }
+    script.push_bytes(after)
+    std.bytes.Bytes.into_vec(move script)
+}
+
+pub fn Coin.read(mut d: bitcoin.Decoder) -> Coin fails { bitcoin.DecodeError } {
+    let origin = read_varint(mut d)?
+    if origin >> 1 > 0xffffffff { fail .SizeTooLarge }
+    let .Some(value) = expand_amount(read_varint(mut d)?) else { fail .SizeTooLarge }
+    let form = read_varint(mut d)?
+    let script_pubkey = if form == FORM_KEY_HASH.to_u64() {
+        read_hash_script(mut d, b"\x76\xa9\x14", b"\x88\xac")?
+    } else if form == FORM_SCRIPT_HASH.to_u64() {
+        read_hash_script(mut d, b"\xa9\x14", b"\x87")?
+    } else {
+        d.read_exact(form - FORM_RAW.to_u64())?
+    }
+    Coin {
+        output: bitcoin.TxOut { value: value.to_i64(), script_pubkey }
+        height: (origin >> 1).to_u32()
+        coinbase: origin & 1 == 1
+    }
+}
+
+/// What a block took out of the set of unspent outputs: the coin each input spent, by transaction,
+/// without the coinbase. With the block itself, it's enough to undo the block.
+@derive(Eq)
+pub struct Undo {
+    pub spent: Vec<Vec<Coin>>
+}
+
+pub fn Undo.encode(u: Undo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, u.spent.len())
+    for coins in u.spent {
+        push_varint(mut out, coins.len())
+        for coin in coins { coin.write(mut out) }
+    }
+    out
+}
+
+pub fn Undo.decode(bytes: [u8]) -> Undo fails { bitcoin.DecodeError } {
+    let d = bitcoin.Decoder.new(bytes)
+    let spent: Vec<Vec<Coin>> = []
+    for _ in 0..read_varint(mut d)? {
+        let coins: Vec<Coin> = []
+        for _ in 0..read_varint(mut d)? { coins.push(Coin.read(mut d)?) }
+        spent.push(coins)
+    }
+    d.finish()?
+    Undo { spent }
+}

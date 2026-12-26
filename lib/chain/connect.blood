@@ -1,0 +1,186 @@
+namespace chain
+
+/// A transaction whose scripts are still to be checked.
+priv struct Pending {
+    priv tx: u64
+    priv data: script.TxData
+}
+
+/// Spends the inputs of transaction number `at` and adds its outputs. Returns what it spent.
+priv fn apply_tx(
+    mut coins: Coins,
+    tx: bitcoin.Tx,
+    txid: bitcoin.Hash256,
+    height: u32,
+    fresh: bool,
+) {
+    let coinbase = tx.is_coinbase()
+    if !coinbase {
+        for input in tx.inputs { spend_coin(mut coins, input.prevout) }
+    }
+    for i in 0..tx.outputs.len() {
+        if is_unspendable(tx.outputs[i].script_pubkey) { continue }
+        let outpoint = bitcoin.OutPoint { txid, index: i.to_u32() }
+        add_coin(mut coins, outpoint, Coin { output: tx.outputs[i].clone(), height, coinbase }, fresh)
+    }
+}
+
+/// Undoes the first `count` transactions of a block, last to first. Returns whether every output was
+/// there as the block left it.
+priv fn undo_txs(
+    mut coins: Coins,
+    mut db: kv.KvDb,
+    block: bitcoin.Block,
+    undo: Undo,
+    count: u64,
+    height: u32,
+) -> bool needs { std.sys.Fs } fails { ChainError } {
+    let clean = true
+    for n in 0..count {
+        let at = count - 1 - n
+        let coinbase = at == 0
+        let txid = block.txs[at].txid()
+        for i in 0..block.txs[at].outputs.len() {
+            if is_unspendable(block.txs[at].outputs[i].script_pubkey) { continue }
+            let outpoint = bitcoin.OutPoint { txid, index: i.to_u32() }
+            if find_coin(mut coins, mut db, outpoint)? is .Some(coin) {
+                if coin.output != block.txs[at].outputs[i] || coin.height != height || coin.coinbase != coinbase {
+                    clean = false
+                }
+                spend_coin(mut coins, outpoint)
+            } else {
+                clean = false
+            }
+        }
+        if coinbase { continue }
+        if undo.spent[at - 1].len() != block.txs[at].inputs.len() { fail .Corrupt }
+        for i in 0..block.txs[at].inputs.len() {
+            add_coin(mut coins, block.txs[at].inputs[i].prevout, undo.spent[at - 1][i].clone(), false)
+        }
+    }
+    clean
+}
+
+/// The coins that `tx` spends and its fee (Bitcoin Core's `CheckTxInputs`).
+priv fn check_inputs(
+    mut coins: Coins,
+    mut db: kv.KvDb,
+    tx: bitcoin.Tx,
+    height: u32,
+) -> (Vec<Coin>, i64) needs { std.sys.Fs } fails { ChainError } {
+    let spent = Vec.with_capacity<Coin>(tx.inputs.len())
+    for input in tx.inputs {
+        let .Some(coin) = find_coin(mut coins, mut db, input.prevout)? else { fail rule(.InputsMissing) }
+        spent.push(coin)
+    }
+    let total: i64 = 0
+    for coin in spent {
+        if coin.coinbase && height - coin.height < COINBASE_MATURITY { fail rule(.ImmatureCoinbase) }
+        // Neither can happen with outputs that passed `check_tx`, but nothing after this looks again.
+        if coin.output.value < 0 || coin.output.value > bitcoin.MAX_MONEY { fail rule(.InputValuesOutOfRange) }
+        total += coin.output.value
+        if total > bitcoin.MAX_MONEY { fail rule(.InputValuesOutOfRange) }
+    }
+    for output in tx.outputs { total -= output.value }
+    if total < 0 { fail rule(.InputsBelowOutputs) }
+    (spent, total)
+}
+
+/// What the signature operations of a transaction cost, in witness units.
+priv fn sigops_cost(tx: bitcoin.Tx, spent: [Coin], flags: script.Flags) -> u64 {
+    let legacy: u64 = 0
+    for input in tx.inputs { legacy += bitcoin.legacy_sigops(input.script_sig) }
+    for output in tx.outputs { legacy += bitcoin.legacy_sigops(output.script_pubkey) }
+    let witness: u64 = 0
+    for i in 0..spent.len() {
+        let script_pubkey: [u8] = spent[i].output.script_pubkey
+        if flags.has(script.Flags.P2SH) { legacy += script.p2sh_sigops(tx.inputs[i].script_sig, script_pubkey) }
+        if flags.has(script.Flags.WITNESS) { witness += script.witness_sigops(tx, i, script_pubkey) }
+    }
+    legacy * bitcoin.WITNESS_SCALE + witness
+}
+
+/// Applies the block's transactions one by one. `undo` and `pending` get an item for each that passed,
+/// so if one fails, the caller knows how many to undo.
+priv fn connect_txs(
+    mut coins: Coins,
+    mut db: kv.KvDb,
+    ix: Index,
+    at: u32,
+    block: bitcoin.Block,
+    params: bitcoin.Params,
+    mut undo: Undo,
+    mut pending: Vec<Pending>,
+    mut applied: u64,
+) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let height = ix.entries[at.to_u64()].height
+    let parent = ix.entries[at.to_u64()].parent
+    let flags = script_flags(ix.entries[at.to_u64()].hash, height, params)
+    let txids = [tx.txid() for tx in block.txs]
+
+    let check_repeats = needs_repeat_check(ix, at, params)
+    if check_repeats {
+        for t in 0..block.txs.len() {
+            for i in 0..block.txs[t].outputs.len() {
+                let outpoint = bitcoin.OutPoint { txid: txids[t], index: i.to_u32() }
+                if find_coin(mut coins, mut db, outpoint)? is .Some(_) { fail rule(.UnspentDuplicate) }
+            }
+        }
+    }
+
+    let fees: i64 = 0
+    let sigops: u64 = 0
+    for t in 0..block.txs.len() {
+        let spent: Vec<Coin> = []
+        if t > 0 {
+            let (found, fee) = check_inputs(mut coins, mut db, block.txs[t], height)?
+            spent = found
+            fees += fee
+            if fees > bitcoin.MAX_MONEY { fail rule(.FeesOutOfRange) }
+            if height >= params.csv_height && !sequence_locks_met(ix, parent, block.txs[t], spent) {
+                fail rule(.NotFinal)
+            }
+        }
+        sigops += sigops_cost(block.txs[t], spent, flags)
+        if sigops > bitcoin.MAX_BLOCK_SIGOPS_COST { fail rule(.TooManySigops) }
+        if t > 0 {
+            let outputs = [coin.output.clone() for coin in spent]
+            pending.push(Pending { tx: t, data: script.TxData.new(block.txs[t], move outputs) })
+        }
+        // A coinbase can replace an old one, in the two blocks that `needs_repeat_check` lets through.
+        apply_tx(mut coins, block.txs[t], txids[t], height, t > 0 || check_repeats)
+        if t > 0 { undo.spent.push(spent) }
+        applied += 1
+    }
+
+    let paid: i64 = 0
+    for output in block.txs[0].outputs { paid += output.value }
+    if paid > fees + bitcoin.block_subsidy(height, params) { fail rule(.CoinbaseAmount) }
+
+    for item in pending {
+        for i in 0..block.txs[item.tx].inputs.len() {
+            script.verify_input(block.txs[item.tx], item.data, i, flags) catch { e => fail .Invalid(.Script(e)) }
+        }
+    }
+}
+
+/// Applies a block to the unspent outputs, and returns what undoes it (Bitcoin Core's
+/// `ConnectBlock`). If the block breaks a rule, the outputs stay as they were.
+priv fn connect_block(
+    mut coins: Coins,
+    mut db: kv.KvDb,
+    ix: Index,
+    at: u32,
+    block: bitcoin.Block,
+    params: bitcoin.Params,
+) -> Undo needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let undo = Undo { spent: [] }
+    let pending: Vec<Pending> = []
+    let applied: u64 = 0
+    let result = try connect_txs(mut coins, mut db, ix, at, block, params, mut undo, mut pending, mut applied)
+    if result is .Err(error) {
+        let _ = undo_txs(mut coins, mut db, block, undo, applied, ix.entries[at.to_u64()].height)?
+        fail error
+    }
+    undo
+}

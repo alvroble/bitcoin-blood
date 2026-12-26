@@ -31,6 +31,9 @@ pub struct Params {
     pub halving_interval: u32 = 210_000
     /// First block that must have its height in the coinbase (BIP34).
     pub bip34_height: u32 = 1
+    /// The block at that height on the real chain, or zero if the network has no such record. After it
+    /// no transaction can repeat an unspent one, so the search for repeats (BIP30) can stop.
+    pub bip34_hash: Hash256 = Hash256.ZERO
     /// First block with `OP_CHECKLOCKTIMEVERIFY` (BIP65).
     pub bip65_height: u32 = 1
     /// First block that needs strict DER signatures (BIP66).
@@ -41,6 +44,10 @@ pub struct Params {
     pub segwit_height: u32 = 1
     /// The script that every block's signature must satisfy (BIP325). Empty if blocks aren't signed.
     pub signet_challenge: Vec<u8> = []
+    /// The one old block that breaks P2SH (BIP16) and is valid anyway. Zero if there is none.
+    pub p2sh_exception: Hash256 = Hash256.ZERO
+    /// The one old block that breaks Taproot and is valid anyway. Zero if there is none.
+    pub taproot_exception: Hash256 = Hash256.ZERO
 }
 
 /// How many blocks one difficulty period has.
@@ -66,10 +73,13 @@ pub fn Params.of(network: Network) -> Params {
             genesis_hash: known_hash("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
             pow_limit: EASY_LIMIT
             bip34_height: 227_931
+            bip34_hash: known_hash("000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8")
             bip65_height: 388_381
             bip66_height: 363_725
             csv_height: 419_328
             segwit_height: 481_824
+            p2sh_exception: known_hash("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22")
+            taproot_exception: known_hash("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad")
         },
         .Testnet3 => Params {
             network
@@ -79,10 +89,12 @@ pub fn Params.of(network: Network) -> Params {
             pow_limit: EASY_LIMIT
             min_difficulty_blocks: true
             bip34_height: 21_111
+            bip34_hash: known_hash("0000000023b3a96d3484e5abb3755c413e7d41500f8e2a5c3f0dd01299cd8ef8")
             bip65_height: 581_885
             bip66_height: 330_776
             csv_height: 770_112
             segwit_height: 834_624
+            p2sh_exception: known_hash("00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105")
         },
         .Testnet4 => Params {
             network

@@ -12,6 +12,17 @@ pub const OutPoint.NULL: OutPoint = OutPoint { txid: Hash256.ZERO, index: 0xffff
 
 pub fn OutPoint.is_null(o: OutPoint) -> bool { o.index == 0xffffffff && o.txid.is_zero() }
 
+/// For a `std.SecureMap`: whoever makes a transaction picks its id, so a map needs a secret key.
+impl std.SipHash for OutPoint {
+    @inline
+    fn sip_hash(o: Self, key: std.crypto.SipKey) -> u64 {
+        let bytes: [u8; 36] = [0; 36]
+        for i in 0..32u64 { bytes[i] = o.txid.bytes[i] }
+        for i in 0..4u64 { bytes[32 + i] = (o.index >> (8 * i.to_u32())).to_u8() }
+        key.hash13(bytes)
+    }
+}
+
 @derive(Eq)
 pub struct TxIn {
     pub prevout: OutPoint

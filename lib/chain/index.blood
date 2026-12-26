@@ -1,0 +1,109 @@
+namespace chain
+
+/// Where some bytes are in the block files.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub file: u32
+    pub offset: u32
+    pub size: u32
+}
+
+/// A block this node knows about, whether or not it has more than the header.
+pub struct Entry {
+    pub hash: bitcoin.Hash256
+    pub header: bitcoin.BlockHeader
+    pub height: u32
+    /// The position of the block before it. The genesis block has its own.
+    pub parent: u32
+    // An ancestor much further back, to reach any height in few steps.
+    priv skip: u32
+    /// The expected hashes to build this block and every one before it.
+    pub work: uint.U256
+    /// The block's own bytes, once they've arrived.
+    pub data: Option<Place> = .None
+    /// What undoes the block. Only blocks that have been in the best chain have it.
+    pub undo: Option<Place> = .None
+    /// This block or one before it breaks a rule.
+    pub failed: bool = false
+    /// This block and every one before it have data.
+    pub linked: bool = false
+    /// Which block became ready first, to choose between equal chains.
+    pub order: u64 = 0
+}
+
+/// Every known header, as a tree. A block's position never changes while the program runs, and it's
+/// always higher than its parent's.
+pub struct Index {
+    pub entries: Vec<Entry>
+    priv by_hash: Map<bitcoin.Hash256, u32>
+}
+
+pub fn Index.new() -> Index { Index { entries: [], by_hash: Map.new() } }
+
+pub fn Index.find(ix: Index, hash: bitcoin.Hash256) -> Option<u32> { ix.by_hash.get_cloned(hash) }
+
+priv fn clear_lowest_bit(n: u32) -> u32 { if n == 0 { 0 } else { n & (n - 1) } }
+
+// Any lower height would be correct. This is Bitcoin Core's choice, which needs about 100 steps at worst
+// to go back 2^18 blocks.
+priv fn skip_height(height: u32) -> u32 {
+    if height < 2 { return 0 }
+    if height & 1 == 1 {
+        clear_lowest_bit(clear_lowest_bit(height - 1)) + 1
+    } else {
+        clear_lowest_bit(height)
+    }
+}
+
+/// Adds a header after the block at `parent`, or the genesis block if the index is empty.
+pub fn Index.add(mut ix: Index, header: bitcoin.BlockHeader, parent: u32) -> u32 {
+    let hash = header.hash()
+    let at = ix.entries.len().to_u32()
+    let height: u32 = 0
+    let work = bitcoin.block_work(header.bits)
+    let skip = at
+    if at > 0 {
+        let before = parent.to_u64()
+        height = ix.entries[before].height + 1
+        work = work.wrapping_add(ix.entries[before].work)
+        skip = ix.ancestor(parent, skip_height(height))
+    }
+    ix.entries.push(Entry { hash, header: header.clone(), height, parent: if at > 0 { parent } else { at }, skip, work })
+    ix.by_hash.insert(hash, at)
+    at
+}
+
+/// The block at `height` on the way back from `from`, which can't be lower than that.
+pub fn Index.ancestor(ix: Index, from: u32, height: u32) -> u32 {
+    let at = from
+    let now = ix.entries[at.to_u64()].height
+    assert height <= now
+    while now > height {
+        let skip_to = skip_height(now)
+        let skip_before = skip_height(now - 1)
+        // Take the long step unless the parent's own long step lands closer.
+        let long = skip_to == height
+            || (skip_to > height && !(skip_before + 2 < skip_to && skip_before >= height))
+        if long {
+            at = ix.entries[at.to_u64()].skip
+            now = skip_to
+        } else {
+            at = ix.entries[at.to_u64()].parent
+            now -= 1
+        }
+    }
+    at
+}
+
+/// The median time of a block and the ten before it. Later blocks must have a later time.
+pub fn Index.median_time(ix: Index, at: u32) -> i64 {
+    let times: Vec<u32> = []
+    let next = at
+    for _ in 0..11 {
+        times.push(ix.entries[next.to_u64()].header.time)
+        if ix.entries[next.to_u64()].height == 0 { break }
+        next = ix.entries[next.to_u64()].parent
+    }
+    times.sort()
+    times[times.len() / 2].to_i64()
+}

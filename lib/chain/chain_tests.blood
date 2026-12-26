@@ -1,0 +1,129 @@
+namespace chain
+
+priv fn regtest() -> bitcoin.Params { bitcoin.Params.of(.Regtest) }
+
+/// Submits a block and returns "ok" or why not.
+priv fn submit(mut c: Chain, block: bitcoin.Block) -> str needs { std.sys.Fs, secp.Native } {
+    match try c.submit_block(block, NOW) {
+        .Ok(_) => "ok",
+        .Err(.Invalid(why)) => why.reason(),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn open_error(
+    dir: str,
+    params: bitcoin.Params,
+) -> Option<ChainError> needs { std.sys.Fs, std.sys.Random, secp.Native } {
+    match try Chain.open(dir, params.clone(), Options {}) {
+        .Ok(c) => {
+            c.abandon()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn is_sound(mut c: Chain) -> bool needs { std.sys.Fs } { holds_its_coinbases(mut c) ?? false }
+
+test "a chain on the real disk is still there after closing it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, secp.Native } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let blocks = branches()
+        let c = Chain.open(dir, regtest(), Options {})?
+        for block in blocks { assert submit(mut c, block) == "ok" }
+        // Only one process can have it open.
+        assert open_error(dir, regtest()) == .Some(ChainError.Locked)
+        c.close()?
+
+        assert open_error(dir, bitcoin.Params.of(.Signet)) == .Some(ChainError.WrongNetwork)
+        let again = Chain.open(dir, regtest(), Options {})?
+        assert again.height() == 4
+        assert again.tip_hash() == blocks[6].header.hash()
+        assert is_sound(mut again)
+        assert again.index.entries.len() == 8
+        assert (try again.read_block(again.tip())).ok() == .Some(blocks[6].clone())
+        again.close()?
+    }
+}
+
+test "blocks can arrive in any order after their headers" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let blocks = branches()
+        let c = Chain.open("/node", regtest(), Options {})?
+        assert submit(mut c, blocks[1]) == "prev-blk-not-found"
+        for block in blocks { assert (try c.submit_header(block.header, NOW)).is_ok() }
+        assert c.height() == 0
+        // The long branch without its second block, across a restart.
+        for i in [6u64, 5, 3] { assert submit(mut c, blocks[i]) == "ok" }
+        assert c.height() == 1
+        c.close()?
+        c = Chain.open("/node", regtest(), Options {})?
+        assert c.height() == 1
+        assert submit(mut c, blocks[4]) == "ok"
+        assert c.height() == 4
+        assert is_sound(mut c)
+        c.close()?
+    }
+}
+
+test "after a bad block the chain goes back to the best good one, and remembers the bad one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let blocks = branches()
+        let genesis = bitcoin.genesis_block(.Regtest).header
+        // A branch whose second block claims too much, with two more blocks on top.
+        let first = mine(genesis, 1, 9, [])
+        let greedy = mine(first.header, 2, 9, [])
+        greedy.txs[0].outputs[0].value = 51 * bitcoin.COIN
+        greedy.header.merkle_root = greedy.merkle_root().root
+        while !bitcoin.check_pow(greedy.header.hash(), greedy.header.bits, regtest()) { greedy.header.nonce += 1 }
+        let third = mine(greedy.header, 3, 9, [])
+        let fourth = mine(third.header, 4, 9, [])
+
+        let c = Chain.open("/node", regtest(), Options {})?
+        let bad = greedy.header.hash()
+        for i in 0..3u64 { assert submit(mut c, blocks[i]) == "ok" }
+        for block in [first, greedy.clone(), third] { assert submit(mut c, block) == "ok" }
+        assert c.tip_hash() == blocks[2].header.hash()
+        // This one gives the branch the most work, so now its blocks have to connect.
+        assert submit(mut c, fourth) == "bad-prevblk"
+        let failures = c.take_failures()
+        assert failures.len() == 1
+        assert failures[0].why == Invalid.Rule(.CoinbaseAmount)
+        assert c.index.find(bad) == .Some(failures[0].block)
+        assert c.tip_hash() == blocks[2].header.hash()
+        assert is_sound(mut c)
+        c.close()?
+
+        c = Chain.open("/node", regtest(), Options {})?
+        assert c.tip_hash() == blocks[2].header.hash()
+        assert submit(mut c, greedy) == "duplicate-invalid"
+        assert submit(mut c, mine(fourth.header, 5, 9, [])) == "bad-prevblk"
+        c.close()?
+    }
+}
+
+test "damage in the block files doesn't pass for a block" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let blocks = branches()
+        let c = Chain.open("/node", regtest(), Options {})?
+        for i in 0..3u64 { assert submit(mut c, blocks[i]) == "ok" }
+        c.close()?
+        for name in ["blk00000.dat", "rev00000.dat"] {
+            let path = "/node/blocks/$name"
+            let good = std.sys.Fs.read(path)?
+            let bad = good.clone()
+            // The last record starts with a header or a list of coins, and both are checked.
+            let at = bad.len() - 33
+            if name.starts_with("blk") { at = bad.len() - blocks[2].size(.Include) + 40 }
+            bad[at] ^= 1
+            std.sys.Fs.write(path, bad)?
+            let damaged = Chain.open("/node", regtest(), Options {})?
+            assert (try damaged.invalidate(damaged.tip())).err() == .Some(ChainError.Corrupt)
+            damaged.abandon()
+            std.sys.Fs.write(path, good)?
+        }
+    }
+}

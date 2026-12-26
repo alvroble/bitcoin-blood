@@ -1,0 +1,68 @@
+namespace chain
+
+// From `src/test/compress_tests.cpp` in Bitcoin Core.
+test "amounts pack as in Bitcoin Core" {
+    let cases: Vec<(u64, u64)> = [
+        (0, 0), (1, 1), (1_000_000, 7), (100_000_000, 9), (5_000_000_000, 0x32), (2_100_000_000_000_000, 0x1406f40)
+    ]
+    for case in cases { assert compress_amount(case.0) == case.1 }
+}
+
+test "amounts survive packing" {
+    for i in 0..100_000u64 {
+        for unit in [1u64, 1_000_000, 100_000_000, 5_000_000_000] {
+            if i * unit <= 2_100_000_000_000_000 { assert expand_amount(compress_amount(i * unit)) == .Some(i * unit) }
+        }
+        assert compress_amount(expand_amount(i) ?? 0) == i
+    }
+}
+
+test "damaged amounts don't overflow" {
+    let max: u64 = 0xffffffffffffffff
+    assert expand_amount(max) == .None
+    assert expand_amount(10 * bitcoin.MAX_MONEY.to_u64()) == .None
+}
+
+priv fn coin(script_pubkey: Vec<u8>, value: i64, height: u32, coinbase: bool) -> Coin {
+    Coin { output: bitcoin.TxOut { value, script_pubkey: script_pubkey.clone() }, height, coinbase }
+}
+
+priv fn sample_coins() -> Vec<Coin> {
+    let hash = "00112233445566778899aabbccddeeff01234567"
+    let coins: Vec<Coin> = []
+    // P2PKH, P2SH, then near misses of both, SegWit and an empty script.
+    for script in ["76a914${hash}88ac", "a914${hash}87", "76a914${hash}88ad", "a914${hash}88", "0014$hash", ""] {
+        let bytes = std.enc.hex_decode_vec(script) ?? []
+        coins.push(coin(bytes, 0, 0, false))
+        coins.push(coin(bytes, bitcoin.MAX_MONEY, 0xffffffff, true))
+    }
+    coins.push(coin(Vec.filled(10_000, 0x51u8), 1, 500_000, false))
+    coins
+}
+
+test "coins and undo data survive a round trip" {
+    let sizes: Vec<u64> = []
+    for coin in sample_coins() {
+        let out = std.bytes.Bytes.new()
+        coin.write(mut out)
+        let d = bitcoin.Decoder.new(out)
+        assert Coin.read(mut d)? == coin
+        assert d.remaining() == 0
+        sizes.push(out.len())
+    }
+    // The usual scripts take 21 bytes.
+    assert sizes[0] == 23 && sizes[2] == 23
+
+    let undo = Undo { spent: [sample_coins(), [], sample_coins()] }
+    let bytes = undo.encode()
+    assert Undo.decode(bytes)? == undo
+    let view: [u8] = bytes
+    for cut in [0u64, 1, 10, bytes.len() - 1] { assert (try Undo.decode(view[0..cut])).is_err() }
+}
+
+test "nothing can spend OP_RETURN outputs or scripts over 10,000 bytes" {
+    assert is_unspendable([0x6a]) && is_unspendable([0x6a, 1, 2])
+    assert !is_unspendable([]) && !is_unspendable([0x51, 0x6a])
+    assert !is_unspendable(Vec.filled(10_000, 0x51u8))
+    assert is_unspendable(Vec.filled(10_001, 0x51u8))
+}

@@ -1,0 +1,93 @@
+namespace chain
+
+/// A file gets no more records once it's this long.
+priv const FILE_LIMIT: u32 = 0x08000000
+// The network's magic bytes and the record's size.
+priv const RECORD_HEADER: u32 = 8
+
+/// Numbered files that only grow, like Bitcoin Core's `blk00000.dat`. The caller saves [[files_end]]
+/// in the database after [[files_sync]]; whatever comes after that point was cut off by a crash, and
+/// the next record overwrites it.
+priv struct Files {
+    priv dir: str
+    priv prefix: str
+    priv magic: [u8; 4]
+    priv file: u32
+    priv offset: u32
+    // Files with bytes that may not be on the disk yet.
+    priv unsynced: Vec<u32>
+    // Whether one of them is new, so its name may not be there either.
+    priv created: bool
+}
+
+priv fn open_files(dir: str, prefix: str, magic: [u8; 4], end: (u32, u32)) -> Files {
+    Files { dir: dir.clone(), prefix: prefix.clone(), magic, file: end.0, offset: end.1, unsynced: [], created: false }
+}
+
+priv fn file_path(f: Files, file: u32) -> str {
+    let digits = "$file"
+    let path = "${f.dir}/${f.prefix}"
+    for _ in digits.len()..5 { path.push("0") }
+    path.push(digits)
+    path.push(".dat")
+    path
+}
+
+/// The file and offset where the next record goes.
+priv fn files_end(f: Files) -> (u32, u32) { (f.file, f.offset) }
+
+/// Writes a record. It isn't sure to survive a crash until [[files_sync]].
+priv fn files_append(mut f: Files, bytes: [u8]) -> Place needs { std.sys.Fs } fails { ChainError } {
+    let size = bytes.len().to_u32()
+    if f.offset > 0 && f.offset + RECORD_HEADER + size > FILE_LIMIT {
+        f.file += 1
+        f.offset = 0
+    }
+    if f.offset == 0 { f.created = true }
+    let record = std.bytes.Bytes.with_capacity(bytes.len() + RECORD_HEADER.to_u64())
+    record.push_bytes(f.magic)
+    record.push_u32_le(size)
+    record.push_bytes(bytes)
+    if !f.unsynced.contains(f.file) { f.unsynced.push(f.file) }
+    try { write_record(file_path(f, f.file), f.offset, record)? } catch { _ => fail .Io }
+    let place = Place { file: f.file, offset: f.offset + RECORD_HEADER, size }
+    f.offset += RECORD_HEADER + size
+    place
+}
+
+priv fn write_record(path: str, offset: u32, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, offset.to_u64(), record)?
+}
+
+priv fn files_read(f: Files, place: Place) -> std.bytes.Bytes needs { std.sys.Fs } fails { ChainError } {
+    let out = std.bytes.Bytes.with_capacity(place.size.to_u64())
+    try { read_record(file_path(f, place.file), place, mut out)? } catch { _ => fail .Io }
+    if out.len() != place.size.to_u64() { fail .Corrupt }
+    out
+}
+
+priv fn read_record(path: str, place: Place, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, place.offset.to_u64(), place.size.to_u64(), mut out)?
+}
+
+/// Makes every record so far survive a crash.
+priv fn files_sync(mut f: Files) needs { std.sys.Fs } fails { ChainError } {
+    for file in f.unsynced {
+        try { sync_file(file_path(f, file))? } catch { _ => fail .Io }
+    }
+    if f.created {
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.dir))? } catch { _ => fail .Io }
+    }
+    f.unsynced = []
+    f.created = false
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}

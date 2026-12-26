@@ -1,0 +1,146 @@
+namespace chain
+
+/// Adds a header with just the fields that the rules look at.
+priv fn add(mut ix: Index, parent: u32, time: u32, bits: u32) -> u32 {
+    let prev_block = if ix.entries.is_empty() { bitcoin.Hash256.ZERO } else { ix.entries[parent.to_u64()].hash }
+    let nonce = ix.entries.len().to_u32()
+    ix.add(bitcoin.BlockHeader { version: 4, prev_block, merkle_root: bitcoin.Hash256.ZERO, time, bits, nonce }, parent)
+}
+
+priv const EASIEST: u32 = 0x1d00ffff
+
+/// `count` headers `spacing` seconds apart, in a row.
+priv fn row(count: u32, spacing: u32, bits: u32) -> Index {
+    let ix = Index.new()
+    for i in 0..count { let _ = add(mut ix, if i == 0 { 0 } else { i - 1 }, 1_000_000 + i * spacing, bits) }
+    ix
+}
+
+test "any ancestor is the one that following each parent gives" {
+    let ix = row(3000, 600, EASIEST)
+    // A branch from the middle.
+    let tip = 1500u32
+    for i in 0..700u32 { tip = add(mut ix, tip, 2_000_000 + i, EASIEST) }
+    for from in [2999u32, tip, tip - 1, 1, 0] {
+        let at = from
+        loop {
+            let height = ix.entries[at.to_u64()].height
+            assert ix.ancestor(from, height) == at
+            if height == 0 { break }
+            at = ix.entries[at.to_u64()].parent
+        }
+    }
+    assert ix.entries[tip.to_u64()].work == bitcoin.block_work(EASIEST).wrapping_mul_u64(2201)
+}
+
+test "the median time ignores the order of the last eleven" {
+    let ix = Index.new()
+    let last: u32 = 0
+    for time in [500u32, 100, 200, 300, 400, 900, 800, 700, 600, 1000, 1100, 50] { last = add(mut ix, last, time, EASIEST) }
+    assert ix.median_time(0) == 500
+    assert ix.median_time(1) == 500
+    assert ix.median_time(2) == 200
+    assert ix.median_time(10) == 600
+    // The first one is out of reach now.
+    assert ix.median_time(11) == 600
+}
+
+test "difficulty changes only every 2016 blocks on mainnet" {
+    let params = bitcoin.Params.of(.Mainnet)
+    let hard: u32 = 0x1b0404cb
+    // Twice as fast as it should be, so the target halves. The period spans one gap less than its blocks.
+    let ix = row(2016, 300, hard)
+    assert next_bits(ix, 2014, 0, params) == hard
+    let expected = bitcoin.retarget(ix.entries[0].header, ix.entries[2015].header, params)
+    assert next_bits(ix, 2015, 0, params) == expected
+    assert expected != hard
+}
+
+test "testnets allow an easy block after 20 minutes, and forget it after" {
+    let params = bitcoin.Params.of(.Testnet3)
+    let hard: u32 = 0x1b0404cb
+    let ix = row(10, 600, hard)
+    let time = ix.entries[9].header.time
+    assert next_bits(ix, 9, time + 1200, params) == hard
+    assert next_bits(ix, 9, time + 1201, params) == EASIEST
+    let easy = add(mut ix, 9, time + 1201, EASIEST)
+    easy = add(mut ix, easy, time + 2500, EASIEST)
+    assert next_bits(ix, easy, time + 2501, params) == hard
+}
+
+priv fn verdict(ix: Index, parent: u32, version: i32, time: u32, now: i64, params: bitcoin.Params) -> str {
+    let header = bitcoin.BlockHeader {
+        version
+        prev_block: ix.entries[parent.to_u64()].hash
+        merkle_root: bitcoin.Hash256.ZERO
+        time
+        bits: next_bits(ix, parent, time, params)
+        nonce: 0
+    }
+    match try check_header(ix, parent, header, now, params) {
+        .Ok(_) => "ok",
+        .Err(e) => e.reason(),
+    }
+}
+
+test "a block's time has limits on both sides" {
+    let params = bitcoin.Params.of(.Mainnet)
+    let ix = row(20, 600, EASIEST)
+    let median = ix.median_time(19)
+    let time = median.to_u32()
+    assert verdict(ix, 19, 4, time, median, params) == "time-too-old"
+    assert verdict(ix, 19, 4, time + 1, median, params) == "ok"
+    assert verdict(ix, 19, 4, time + 7200, median, params) == "ok"
+    assert verdict(ix, 19, 4, time + 7201, median, params) == "time-too-new"
+}
+
+test "testnet4 stops the first block of a period from going back in time" {
+    let ix = row(2016, 600, EASIEST)
+    let last = ix.entries[2015].header.time
+    let now = last.to_i64()
+    assert verdict(ix, 2015, 4, last - 600, now, bitcoin.Params.of(.Testnet4)) == "ok"
+    assert verdict(ix, 2015, 4, last - 601, now, bitcoin.Params.of(.Testnet4)) == "time-timewarp-attack"
+    assert verdict(ix, 2015, 4, last - 601, now, bitcoin.Params.of(.Mainnet)) == "ok"
+    assert verdict(ix, 2014, 4, last - 1300, now, bitcoin.Params.of(.Testnet4)) == "ok"
+}
+
+test "old block versions stop at each soft fork" {
+    let params = bitcoin.Params.of(.Mainnet)
+    params.bip34_height = 5
+    params.bip66_height = 7
+    params.bip65_height = 9
+    let ix = row(12, 600, EASIEST)
+    for height in 1..12u32 {
+        let oldest: i32 = if height >= 9 { 4 } else if height >= 7 { 3 } else if height >= 5 { 2 } else { 1 }
+        let time = ix.entries[(height - 1).to_u64()].header.time + 1
+        assert verdict(ix, height - 1, oldest, time, time.to_i64(), params) == "ok"
+        if oldest > 1 { assert verdict(ix, height - 1, oldest - 1, time, time.to_i64(), params) == "bad-version" }
+    }
+}
+
+test "a coinbase starts with its height" {
+    let cases: Vec<(u32, str)> = [
+        (1, "51"), (16, "60"), (17, "0111"), (127, "017f"), (128, "028000"), (255, "02ff00"), (256, "020001"), (227_931, "035b7a03")
+    ]
+    for case in cases { assert std.enc.hex_str(height_push(case.0)) == case.1 }
+}
+
+test "mainnet turns script rules on by height, except in two old blocks" {
+    let params = bitcoin.Params.of(.Mainnet)
+    let base = script.Flags.P2SH.with(script.Flags.WITNESS).with(script.Flags.TAPROOT)
+    let any = bitcoin.Hash256.ZERO
+    any.bytes[0] = 1
+    assert script_flags(any, 1, params) == base
+    let dersig = base.with(script.Flags.DERSIG)
+    assert script_flags(any, 363_724, params) == base
+    assert script_flags(any, 363_725, params) == dersig
+    let cltv = dersig.with(script.Flags.CHECKLOCKTIMEVERIFY)
+    assert script_flags(any, 388_381, params) == cltv
+    let csv = cltv.with(script.Flags.CHECKSEQUENCEVERIFY)
+    assert script_flags(any, 419_328, params) == csv
+    assert script_flags(any, 481_823, params) == csv
+    assert script_flags(any, 481_824, params) == script.Flags.MANDATORY
+    assert script_flags(params.p2sh_exception, 170_060, params) == script.Flags.NONE
+    assert !script_flags(params.taproot_exception, 692_261, params).has(script.Flags.TAPROOT)
+    assert script_flags(params.taproot_exception, 692_261, params).with(script.Flags.TAPROOT) == script.Flags.MANDATORY
+}

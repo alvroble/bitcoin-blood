@@ -12,7 +12,7 @@ cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitco
 |---|---|---|
 | 1 | Formatos, hashes, Merkle, prueba de trabajo y reglas que no dependen de la cadena | Hecha |
 | 2 | Script y firmas (ECDSA, Schnorr, SegWit y Taproot) | Hecha |
-| 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Pendiente |
+| 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Hecha |
 | 4 | Red P2P y sincronización inicial | Pendiente |
 | 5 | Mempool y retransmisión | Pendiente |
 | 6 | RPC y minería | Pendiente |
@@ -40,5 +40,6 @@ blood build btc_inspect.main -o btc-inspect
 | `lib/bitcoin` | Tipos y reglas de consenso. Código puro, sin acceso a archivos ni a la red |
 | `lib/secp` | Comprobación de firmas con `libsecp256k1` |
 | `lib/script` | Intérprete de scripts, hashes de firma, SegWit, Taproot y firma de bloque de signet |
+| `lib/chain` | Árbol de bloques, mejor cadena y salidas sin gastar, guardados en disco |
 | `apps/btc-inspect` | Decodifica y comprueba un bloque o una transacción |
 | `tools/` | Genera los datos de prueba a partir de Bitcoin Core |

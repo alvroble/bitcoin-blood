@@ -1,0 +1,132 @@
+/// Cuts the power at every write, sync and rename on a simulated disk, then opens the chain again.
+namespace chain
+
+/// Mines a regtest block with just a coinbase. `tag` makes blocks at the same height differ.
+priv fn mine(parent: bitcoin.BlockHeader, height: u32, tag: u8, move spends: Vec<bitcoin.Tx>) -> bitcoin.Block {
+    let script_sig = height_push(height)
+    script_sig.push(1)
+    script_sig.push(tag)
+    let coinbase = bitcoin.Tx {
+        version: 1
+        inputs: [bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig }]
+        outputs: [bitcoin.TxOut { value: 25 * bitcoin.COIN, script_pubkey: [0x51] }]
+        lock_time: 0
+    }
+    let txs: Vec<bitcoin.Tx> = [coinbase]
+    txs.append_move(move spends)
+    let header = bitcoin.BlockHeader {
+        version: 4
+        prev_block: parent.hash()
+        merkle_root: bitcoin.Hash256.ZERO
+        time: parent.time + 1
+        bits: parent.bits
+        nonce: 0
+    }
+    let block = bitcoin.Block { header, txs }
+    block.header.merkle_root = block.merkle_root().root
+    let params = bitcoin.Params.of(.Regtest)
+    while !bitcoin.check_pow(block.header.hash(), block.header.bits, params) { block.header.nonce += 1 }
+    block
+}
+
+priv const NOW: i64 = 1_300_000_000
+
+/// Two branches from the genesis block: three blocks, then four that replace them.
+priv fn branches() -> Vec<bitcoin.Block> {
+    let blocks: Vec<bitcoin.Block> = []
+    for branch in 0..2u8 {
+        let parent = bitcoin.genesis_block(.Regtest).header
+        for i in 0..3 + branch.to_u32() {
+            let block = mine(parent, i + 1, branch, [])
+            parent = block.header.clone()
+            blocks.push(block)
+        }
+    }
+    blocks
+}
+
+// How many ways to lose unsynced data to try at each point.
+priv const OUTCOMES: u64 = 32
+priv const FEW_SAVES: u64 = 1 << 30
+
+/// Opens the chain, adds the blocks and closes it. With a cache limit of 0 it saves after every block.
+priv fn feed(blocks: [bitcoin.Block], cache_limit: u64) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { ChainError } {
+    let c = Chain.open("/node", bitcoin.Params.of(.Regtest), Options { cache_limit })?
+    for block in blocks {
+        if (try c.submit_block(block, NOW)) is .Err(e) {
+            c.abandon()
+            fail e
+        }
+    }
+    c.close()?
+}
+
+/// Whether the unspent outputs are the coinbases of the best chain, whichever chain that is.
+priv fn holds_its_coinbases(mut c: Chain) -> bool needs { std.sys.Fs } fails { ChainError } {
+    for height in 1..c.active.len() {
+        let block = c.read_block(c.active[height])?
+        let .Some(coin) = c.coin(bitcoin.OutPoint { txid: block.txs[0].txid(), index: 0 })? else { return false }
+        if coin.height.to_u64() != height { return false }
+    }
+    all_coins(mut c)?.len() == c.active.len() - 1
+}
+
+/// Whether the chain opens after a crash, holds together and can go on to the end. `at_least` is the
+/// height it had for certain before the crash.
+priv fn recovers(blocks: [bitcoin.Block], at_least: u32) -> bool needs { std.sys.Fs, std.sys.Random, secp.Native } fails { ChainError } {
+    let c = Chain.open("/node", bitcoin.Params.of(.Regtest), Options {})?
+    let ok = c.height() >= at_least && (holds_its_coinbases(mut c) ?? false)
+    for block in blocks {
+        if (try c.submit_block(block, NOW)) is .Err(_) { ok = false }
+    }
+    ok = ok && c.tip_hash() == blocks[blocks.len() - 1].header.hash() && (holds_its_coinbases(mut c) ?? false)
+    c.close()?
+    ok
+}
+
+/// Runs `feed` once for every point where the disk can stop, before or after that write, and with a few
+/// different outcomes for what wasn't synced. Returns the points that didn't recover and how many there
+/// were. The first `kept` blocks are safe on the disk before each run.
+priv fn cut_everywhere(
+    blocks: [bitcoin.Block],
+    kept: u64,
+    cache_limit: u64,
+) -> (Vec<str>, u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Random, secp.Native } fails { std.sys.IoError, ChainError } {
+    let bad: Vec<str> = []
+    let writes: u64 = 1
+    let at: u64 = 0
+    // Point 0 never stops the disk. That run counts the writes, and then loses power after it closed.
+    while at <= writes {
+        for outcome in 0..OUTCOMES {
+            let before = outcome % 2 == 0
+            let _ = std.sim.Disk.run(.Reset)?
+            if kept > 0 { feed(blocks[0..kept], 0)? }
+            let _ = std.sim.Disk.run(.Cut { at, before })?
+            let finished = (try feed(blocks, cache_limit)).is_ok()
+            if at == 0 {
+                if std.sim.Disk.run(.CutState)? is .Cut { edges, .. } { writes = edges }
+            }
+            let _ = std.sim.Disk.run(.CutCrash { seed: outcome })?
+            let at_least = if finished { 4u32 } else { kept.to_u32() }
+            if finished != (at == 0) || !(recovers(blocks, at_least) ?? false) { bad.push("write $at of $writes, outcome $outcome") }
+        }
+        at += 1
+    }
+    (bad, writes)
+}
+
+test "a power cut at any write during a reorganisation leaves a chain that can go on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+        let (bad, writes) = cut_everywhere(branches(), 1, 0)?
+        assert bad == []
+        assert writes > 30
+    }
+}
+
+test "a power cut at any write of the first run leaves a chain that can go on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+        let (bad, writes) = cut_everywhere(branches(), 0, FEW_SAVES)?
+        assert bad == []
+        assert writes > 10
+    }
+}

@@ -1,0 +1,163 @@
+namespace chain
+
+/// How far ahead of the clock a block's time can be, in seconds.
+pub const MAX_FUTURE_TIME: i64 = 2 * 60 * 60
+/// How far the first block of a difficulty period can go back in time, in seconds (BIP94).
+pub const MAX_TIMEWARP: i64 = 600
+/// How many blocks a coinbase must wait before something can spend it.
+pub const COINBASE_MATURITY: u32 = 100
+
+// Below this a lock time is a height, and from it on it's a Unix time.
+priv const LOCK_TIME_THRESHOLD: u32 = 500_000_000
+priv const SEQUENCE_FINAL: u32 = 0xffffffff
+priv const SEQUENCE_LOCK_DISABLED: u32 = 1 << 31
+priv const SEQUENCE_LOCK_BY_TIME: u32 = 1 << 22
+priv const SEQUENCE_LOCK_MASK: u32 = 0xffff
+// Relative lock times count in steps of 512 seconds.
+priv const SEQUENCE_LOCK_SHIFT: i64 = 9
+
+/// The `bits` that a block after `parent` must have. `time` is that block's own time.
+pub fn next_bits(ix: Index, parent: u32, time: u32, params: bitcoin.Params) -> u32 {
+    let last = parent.to_u64()
+    let height = ix.entries[last].height + 1
+    let period = params.period()
+    if height % period == 0 {
+        let first = ix.ancestor(parent, height - period).to_u64()
+        return bitcoin.retarget(ix.entries[first].header, ix.entries[last].header, params)
+    }
+    if !params.min_difficulty_blocks { return ix.entries[last].header.bits }
+
+    let easiest = bitcoin.compact_bits(params.pow_limit)
+    if time.to_i64() > ix.entries[last].header.time.to_i64() + 2 * params.pow_spacing { return easiest }
+    // The last block that didn't use the exception above.
+    let at = last
+    while ix.entries[at].height % period != 0 && ix.entries[at].header.bits == easiest {
+        at = ix.entries[at].parent.to_u64()
+    }
+    ix.entries[at].header.bits
+}
+
+/// Checks the rules for a header after `parent` (Bitcoin Core's `ContextualCheckBlockHeader`). `now`
+/// is the current Unix time.
+pub fn check_header(
+    ix: Index,
+    parent: u32,
+    header: bitcoin.BlockHeader,
+    now: i64,
+    params: bitcoin.Params,
+) fails { bitcoin.Reject } {
+    let height = ix.entries[parent.to_u64()].height + 1
+    let time = header.time.to_i64()
+    if header.bits != next_bits(ix, parent, header.time, params) { fail .BadBits }
+    if time <= ix.median_time(parent) { fail .TimeTooOld }
+    if params.bip94 && height % params.period() == 0 {
+        if time < ix.entries[parent.to_u64()].header.time.to_i64() - MAX_TIMEWARP { fail .TimeWarp }
+    }
+    if time > now + MAX_FUTURE_TIME { fail .TimeTooNew }
+    if (header.version < 2 && height >= params.bip34_height)
+        || (header.version < 3 && height >= params.bip66_height)
+        || (header.version < 4 && height >= params.bip65_height) {
+        fail .BadVersion
+    }
+}
+
+/// Whether a transaction's lock time lets it into a block at `height`. `time` is what the block counts
+/// as now.
+pub fn is_final(tx: bitcoin.Tx, height: u32, time: i64) -> bool {
+    if tx.lock_time == 0 { return true }
+    let limit = if tx.lock_time < LOCK_TIME_THRESHOLD { height.to_i64() } else { time }
+    if tx.lock_time.to_i64() < limit { return true }
+    for input in tx.inputs {
+        if input.sequence != SEQUENCE_FINAL { return false }
+    }
+    true
+}
+
+/// Checks the rules for a block after `parent` that don't need the outputs it spends (Bitcoin Core's
+/// `ContextualCheckBlock`).
+pub fn check_block_context(ix: Index, parent: u32, block: bitcoin.Block, params: bitcoin.Params) fails { bitcoin.Reject } {
+    let height = ix.entries[parent.to_u64()].height + 1
+    let now = if height >= params.csv_height { ix.median_time(parent) } else { block.header.time.to_i64() }
+    for tx in block.txs {
+        if !is_final(tx, height, now) { fail .NotFinal }
+    }
+    if height >= params.bip34_height {
+        if !std.bytes.starts_with(block.txs[0].inputs[0].script_sig, height_push(height)) { fail .CoinbaseHeight }
+    }
+    bitcoin.check_witness(block, height >= params.segwit_height)?
+    if block.weight() > bitcoin.MAX_BLOCK_WEIGHT { fail .BlockWeight }
+}
+
+/// The instruction that a coinbase must start with (BIP34).
+pub fn height_push(height: u32) -> Vec<u8> {
+    if height >= 1 && height <= 16 { return [0x50 + height.to_u8()] }
+    let out = std.bytes.Bytes.new()
+    script.push_data(mut out, script.encode_number(height.to_i64()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Which script rules a block follows.
+pub fn script_flags(hash: bitcoin.Hash256, height: u32, params: bitcoin.Params) -> script.Flags {
+    // P2SH, SegWit and Taproot apply from the start: only two old blocks break them.
+    let flags = if hash == params.p2sh_exception {
+        script.Flags.NONE
+    } else if hash == params.taproot_exception {
+        script.Flags.P2SH.with(script.Flags.WITNESS)
+    } else {
+        script.Flags.P2SH.with(script.Flags.WITNESS).with(script.Flags.TAPROOT)
+    }
+    if height >= params.bip66_height { flags = flags.with(script.Flags.DERSIG) }
+    if height >= params.bip65_height { flags = flags.with(script.Flags.CHECKLOCKTIMEVERIFY) }
+    if height >= params.csv_height { flags = flags.with(script.Flags.CHECKSEQUENCEVERIFY) }
+    if height >= params.segwit_height { flags = flags.with(script.Flags.NULLDUMMY) }
+    flags
+}
+
+/// Whether enough blocks or time have passed since the outputs that `tx` spends (BIP68). `spent` has
+/// them in order, and the transaction is in a block after `parent`.
+pub fn sequence_locks_met(ix: Index, parent: u32, tx: bitcoin.Tx, spent: [Coin]) -> bool {
+    if tx.version < 2 { return true }
+    let height = ix.entries[parent.to_u64()].height.to_i64() + 1
+    for i in 0..tx.inputs.len() {
+        let sequence = tx.inputs[i].sequence
+        if sequence & SEQUENCE_LOCK_DISABLED != 0 { continue }
+        let wait = (sequence & SEQUENCE_LOCK_MASK).to_i64()
+        if sequence & SEQUENCE_LOCK_BY_TIME != 0 {
+            // The clock starts at the block before the one with the output.
+            let before = if spent[i].height == 0 { 0 } else { spent[i].height - 1 }
+            let start = ix.median_time(ix.ancestor(parent, before))
+            if ix.median_time(parent) < start + (wait << SEQUENCE_LOCK_SHIFT) { return false }
+        } else if height < spent[i].height.to_i64() + wait {
+            return false
+        }
+    }
+    true
+}
+
+// The two blocks whose coinbase repeats an earlier one that was still unspent.
+priv const REPEAT_1: str = "00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec"
+priv const REPEAT_2: str = "00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721"
+// The blocks they repeat.
+priv const REPEATED_1: str = "00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e"
+priv const REPEATED_2: str = "00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f"
+// From here on a coinbase could again repeat one from before BIP34.
+priv const REPEATS_AGAIN_HEIGHT: u32 = 1_983_702
+
+priv fn is_block(ix: Index, at: u32, height: u32, hash: str) -> bool {
+    ix.entries[at.to_u64()].height == height && "${ix.entries[at.to_u64()].hash}" == hash
+}
+
+/// Whether to check that a block doesn't repeat a transaction with unspent outputs (BIP30).
+pub fn needs_repeat_check(ix: Index, at: u32, params: bitcoin.Params) -> bool {
+    let height = ix.entries[at.to_u64()].height
+    if height >= REPEATS_AGAIN_HEIGHT { return true }
+    if is_block(ix, at, 91842, REPEAT_1) || is_block(ix, at, 91880, REPEAT_2) { return false }
+    if height <= params.bip34_height || params.bip34_hash.is_zero() { return true }
+    ix.entries[ix.ancestor(at, params.bip34_height).to_u64()].hash != params.bip34_hash
+}
+
+/// Whether a later block replaced this block's coinbase before anything spent it. Undoing the block
+/// then finds that output already gone.
+pub fn is_repeated(ix: Index, at: u32) -> bool {
+    is_block(ix, at, 91722, REPEATED_1) || is_block(ix, at, 91812, REPEATED_2)
+}
