@@ -9,6 +9,13 @@ pub struct Options {
     pub cache_limit: u64 = DEFAULT_CACHE
 }
 
+/// A change of the best chain, by the position of the block.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Connected(u32)
+    Disconnected(u32)
+}
+
 /// A stored block that turned out to be invalid when its turn came to join the best chain.
 @derive(Copy)
 pub struct Failure {
@@ -33,6 +40,7 @@ pub linear struct Chain {
     priv dirty: Set<u32>
     priv next_order: u64
     priv failures: Vec<Failure>
+    priv steps: Vec<Step>
     priv coins: Coins
     priv blocks: Files
     priv undos: Files
@@ -191,6 +199,7 @@ pub fn Chain.open(
         dirty: Set.new()
         next_order: loaded.next_order
         failures: []
+        steps: []
         coins: loaded.coins
         blocks: open_files(files, "blk", params.magic, loaded.blocks_end)
         undos: open_files(files, "rev", params.magic, loaded.undos_end)
@@ -301,7 +310,14 @@ pub fn Chain.is_active(c: Chain, at: u32) -> bool {
 
 /// The output at `outpoint`, if the best chain has it and nothing has spent it.
 pub fn Chain.coin(mut c: Chain, outpoint: bitcoin.OutPoint) -> Option<Coin> needs { std.sys.Fs } fails { ChainError } {
+    // Whoever sends transactions chooses what to look for, so what's in memory must not grow without end.
+    c.save_if_full()?
     find_coin(mut c.coins, mut c.db, outpoint)?
+}
+
+/// Whether the output at `outpoint` is unspent, if that's known without reading the disk.
+pub fn Chain.has_recent_coin(c: Chain, outpoint: bitcoin.OutPoint) -> bool {
+    if c.coins.slots.get_view(outpoint) is .Some(slot) { slot.coin is .Some(_) } else { false }
 }
 
 /// The bytes of a block that has data, as nodes send them.
@@ -398,6 +414,9 @@ pub fn Chain.advance(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Na
 
 /// The blocks that failed to join the best chain since the last call, and why.
 pub fn Chain.take_failures(mut c: Chain) -> Vec<Failure> { std.mem.replace(mut c.failures, []) }
+
+/// The blocks that joined and left the best chain since the last call, in the order it happened.
+pub fn Chain.take_steps(mut c: Chain) -> Vec<Step> { std.mem.replace(mut c.steps, []) }
 
 /// Writes the block's data, and makes it and the blocks that waited for it candidates.
 priv fn Chain.store(mut c: Chain, at: u32, block: bitcoin.Block) needs { std.sys.Fs } fails { ChainError } {
@@ -520,6 +539,7 @@ priv fn Chain.connect(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } f
         c.dirty.insert(at)
     }
     c.active.push(at)
+    c.steps.push(.Connected(at))
     c.save_if_full()?
 }
 
@@ -532,6 +552,7 @@ priv fn Chain.disconnect_tip(mut c: Chain) needs { std.sys.Fs } fails { ChainErr
     let clean = undo_txs(mut c.coins, mut c.db, block, undo, block.txs.len(), height)?
     if !clean && !is_repeated(c.index, at) { fail .Corrupt }
     c.active.truncate(c.active.len() - 1)
+    c.steps.push(.Disconnected(at))
     c.save_if_full()?
 }
 

@@ -1,0 +1,684 @@
+namespace mempool
+
+priv const EXPIRY: i64 = 336 * 3600
+/// The least a transaction must pay, and the least that replacing one must add, in satoshis per 1000
+/// virtual bytes.
+pub const MIN_RELAY_RATE: i64 = 100
+pub const INCREMENTAL_RATE: i64 = 100
+priv const HALF_LIFE: f64 = 43_200.0
+
+/// A transaction that waits for a block.
+pub struct Entry {
+    pub tx: bitcoin.Tx
+    pub txid: bitcoin.Hash256
+    pub wtxid: bitcoin.Hash256
+    pub fee: i64
+    /// The fee for choosing between transactions: `fee` and what [[Pool.prioritise]] added.
+    pub modified_fee: i64
+    /// In weight units, counting signature operations.
+    pub weight: i64
+    pub sigops: u64
+    /// When it came, and the height of the chain then.
+    pub time: i64
+    pub height: u32
+    pub spends_coinbase: bool
+    /// Goes up with each new transaction.
+    pub sequence: u64
+    /// The transactions in the pool that it spends from, and the ones that spend from it.
+    pub parents: Vec<u32>
+    pub children: Vec<u32>
+    pub cluster: u32
+    priv memory: u64
+    // Whether there's a transaction here.
+    priv live: bool
+}
+
+priv fn empty_entry() -> Entry {
+    Entry {
+        tx: bitcoin.Tx { version: 0, inputs: [], outputs: [], lock_time: 0 }
+        txid: bitcoin.Hash256.ZERO
+        wtxid: bitcoin.Hash256.ZERO
+        fee: 0
+        modified_fee: 0
+        weight: 0
+        sigops: 0
+        time: 0
+        height: 0
+        spends_coinbase: false
+        sequence: 0
+        parents: []
+        children: []
+        cluster: 0
+        memory: 0
+        live: false
+    }
+}
+
+pub fn Entry.vsize(e: Entry) -> i64 { vsize_of(e.weight) }
+
+pub fn Entry.rate(e: Entry) -> Rate { Rate { fee: e.modified_fee, size: e.weight } }
+
+/// Transactions that depend on each other, in the order to mine them.
+pub struct Cluster {
+    pub order: Vec<u32>
+    pub chunks: Vec<Chunk>
+}
+
+/// Where a cluster stands in the line to be thrown out. The lowest rate goes first.
+@derive(Copy)
+priv struct Place {
+    priv rate: Rate
+    priv cluster: u32
+}
+
+impl std.Ord for Place {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a.rate.compare(b.rate) {
+            .Equal => a.cluster.cmp(b.cluster),
+            other => other,
+        }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Eq for Place {
+    fn eq(a: Self, b: Self) -> bool { a.cluster == b.cluster && a.rate.compare(b.rate) == Ordering.Equal }
+}
+
+/// Why a transaction left the pool.
+@derive(Copy, Eq, Show)
+pub enum Removal {
+    Expired
+    NoSpace
+    Reorganized
+    Mined
+    Conflict
+    Replaced
+}
+
+/// A transaction that left.
+pub struct Removed {
+    pub tx: bitcoin.Tx
+    pub txid: bitcoin.Hash256
+    pub why: Removal
+    pub fee: i64
+    pub vsize: i64
+    pub height: u32
+}
+
+/// The transactions that wait for a block.
+pub struct Pool {
+    // Entries stay at their position, and the free ones are used again.
+    priv slots: Vec<Entry>
+    priv free: Vec<u32>
+    priv by_txid: std.SecureMap<bitcoin.Hash256, u32>
+    priv by_wtxid: std.SecureMap<bitcoin.Hash256, u32>
+    // Which transaction spends each output.
+    priv spent: std.SecureMap<bitcoin.OutPoint, u32>
+    priv clusters: Map<u32, Cluster>
+    priv next_cluster: u32
+    priv worst: std.BTreeSet<Place>
+    priv deltas: std.SecureMap<bitcoin.Hash256, i64>
+    priv next_sequence: u64
+    /// The most memory to use, in bytes. An estimate.
+    pub max_memory: u64
+    priv memory: u64
+    pub total_fee: i64
+    pub total_vsize: i64
+    // The rate of what was thrown out last, which goes down with time.
+    priv floor_rate: f64
+    priv floor_updated: i64
+    priv block_since_floor: bool
+    priv next_expiry: i64
+    // What left since [[Pool.take_removed]].
+    priv removed: Vec<Removed>
+}
+
+pub fn Pool.new(max_memory: u64) -> Pool needs { std.sys.Random } fails { std.sys.IoError } {
+    Pool {
+        slots: []
+        free: []
+        by_txid: std.SecureMap.new<bitcoin.Hash256, u32>()?
+        by_wtxid: std.SecureMap.new<bitcoin.Hash256, u32>()?
+        spent: std.SecureMap.new<bitcoin.OutPoint, u32>()?
+        clusters: Map.new()
+        next_cluster: 0
+        worst: std.BTreeSet.new<Place>()
+        deltas: std.SecureMap.new<bitcoin.Hash256, i64>()?
+        next_sequence: 1
+        max_memory
+        memory: 0
+        total_fee: 0
+        total_vsize: 0
+        floor_rate: 0.0
+        floor_updated: 0
+        block_since_floor: false
+        next_expiry: 0
+        removed: []
+    }
+}
+
+pub fn Pool.len(p: Pool) -> u64 { p.by_txid.len() }
+
+pub fn Pool.memory(p: Pool) -> u64 { p.memory }
+
+/// The position of a transaction, for [[Pool.entry]].
+pub fn Pool.find(p: Pool, txid: bitcoin.Hash256) -> Option<u32> { p.by_txid.get_cloned(txid) }
+
+pub fn Pool.find_wtxid(p: Pool, wtxid: bitcoin.Hash256) -> Option<u32> { p.by_wtxid.get_cloned(wtxid) }
+
+/// Which transaction in the pool spends an output.
+pub fn Pool.spender(p: Pool, outpoint: bitcoin.OutPoint) -> Option<u32> { p.spent.get_cloned(outpoint) }
+
+/// The entry at a position that a transaction has.
+pub fn Pool.entry(p: Pool, id: u32) -> view Entry from { p } {
+    p.slots[id.to_u64()]
+}
+
+/// The position of every transaction, in no order.
+pub fn Pool.ids(p: Pool) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0..p.slots.len() { if p.slots[i].live { ids.push(i.to_u32()) } }
+    ids
+}
+
+/// The cluster of a transaction.
+pub fn Pool.cluster_of(p: Pool, id: u32) -> Cluster {
+    p.clusters.lookup(p.entry(id).cluster) ?? Cluster { order: [], chunks: [] }
+}
+
+/// What entered since `sequence`, and the next one to ask for.
+pub fn Pool.sequence(p: Pool) -> u64 { p.next_sequence }
+
+/// What left the pool since the last call.
+pub fn Pool.take_removed(mut p: Pool) -> Vec<Removed> { std.mem.replace(mut p.removed, []) }
+
+priv fn walk(p: Pool, from: [u32], up: bool) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for id in from { if seen.insert(id) { found.push(id) } }
+    let next: u64 = 0
+    while next < found.len() {
+        let e = p.entry(found[next])
+        next += 1
+        let near: [u32] = if up { e.parents } else { e.children }
+        for id in near { if seen.insert(id) { found.push(id) } }
+    }
+    found
+}
+
+/// These transactions and everything in the pool that they depend on.
+pub fn Pool.ancestors(p: Pool, ids: [u32]) -> Vec<u32> { walk(p, ids, true) }
+
+/// These transactions and everything in the pool that depends on them.
+pub fn Pool.descendants(p: Pool, ids: [u32]) -> Vec<u32> { walk(p, ids, false) }
+
+/// The transactions in the pool that `tx` spends from.
+pub fn Pool.parents_of(p: Pool, tx: bitcoin.Tx) -> Vec<u32> {
+    let parents: Vec<u32> = []
+    for input in tx.inputs {
+        if p.find(input.prevout.txid) is .Some(id) { if !parents.contains(id) { parents.push(id) } }
+    }
+    parents
+}
+
+/// A transaction that may enter the pool.
+priv struct Candidate {
+    priv tx: bitcoin.Tx
+    priv txid: bitcoin.Hash256
+    priv wtxid: bitcoin.Hash256
+    priv fee: i64
+    priv modified_fee: i64
+    priv weight: i64
+    priv sigops: u64
+    priv spends_coinbase: bool
+}
+
+/// A cluster as it would be after a change. Positions below `kept.len()` are transactions in the pool.
+priv struct Group {
+    priv order: Vec<u64>
+    priv chunks: Vec<Chunk>
+}
+
+/// What a change would do to the clusters it touches.
+priv struct Change {
+    // The clusters to replace.
+    priv old: Vec<u32>
+    // The transactions that stay from those clusters. The new ones have the positions after them.
+    priv kept: Vec<u32>
+    priv groups: Vec<Group>
+}
+
+/// Splits transactions into clusters and sorts each one, or gives `.None` if one is too large.
+/// `parents` has positions in the same list.
+priv fn arrange(rates: [Rate], parents: [Vec<u64>]) -> Option<Vec<Group>> {
+    let count = rates.len()
+    // `root` leads from each one to the one that stands for its cluster.
+    let root: Vec<u64> = [i for i in 0..count]
+    for i in 0..count {
+        for given in parents[i] {
+            let a = i
+            while root[a] != a { a = root[a] }
+            let b = given
+            while root[b] != b { b = root[b] }
+            root[std.num.max(a, b)] = std.num.min(a, b)
+        }
+    }
+    let group_of: Vec<u64> = Vec.filled(count, 0u64)
+    let place: Vec<u64> = Vec.filled(count, 0u64)
+    let lists: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let r = i
+        while root[r] != r { r = root[r] }
+        // The one that stands for a cluster is always its first.
+        if r == i {
+            group_of[i] = lists.len()
+            lists.push([])
+        }
+        group_of[i] = group_of[r]
+        place[i] = lists[group_of[r]].len()
+        lists[group_of[r]].push(i)
+    }
+    for list in lists {
+        let weight: i64 = 0
+        for i in list { weight += rates[i].size }
+        if list.len() > MAX_CLUSTER || weight > MAX_CLUSTER_WEIGHT { return .None }
+    }
+    let groups: Vec<Group> = []
+    for list in lists {
+        let sets: Vec<u64> = []
+        for i in list {
+            let set: u64 = 0
+            for parent in parents[i] { set = set | (1 << place[parent]) }
+            sets.push(set)
+        }
+        let linear = linearize([rates[i] for i in list], sets)
+        groups.push(Group { order: [list[k] for k in linear.order], chunks: linear.chunks.clone() })
+    }
+    .Some(groups)
+}
+
+/// Works out what the pool would look like without `removed` and with `added`, where each one can spend
+/// from the ones before it. `.None` if a cluster would be too large.
+priv fn plan(p: Pool, removed: [u32], added: [Candidate]) -> Option<Change> {
+    let gone: Set<u32> = Set.new()
+    for id in removed { let _ = gone.insert(id) }
+    let old: Vec<u32> = []
+    let touched: Set<u32> = Set.new()
+    for id in removed {
+        let c = p.entry(id).cluster
+        if touched.insert(c) { old.push(c) }
+    }
+    let links: Vec<Vec<u32>> = []
+    for a in added {
+        let parents: Vec<u32> = []
+        for id in p.parents_of(a.tx) {
+            if gone.contains(id) { continue }
+            parents.push(id)
+            let c = p.entry(id).cluster
+            if touched.insert(c) { old.push(c) }
+        }
+        // Each parent is one more in the cluster.
+        if parents.len() >= MAX_CLUSTER { return .None }
+        links.push(parents)
+    }
+
+    let kept: Vec<u32> = []
+    let place: Map<u32, u64> = Map.new()
+    for c in old {
+        let .Some(cluster) = p.clusters.get_view(c) else { continue }
+        for id in cluster.order {
+            if gone.contains(id) { continue }
+            place.insert(id, kept.len())
+            kept.push(id)
+        }
+    }
+    let rates: Vec<Rate> = []
+    let parents: Vec<Vec<u64>> = []
+    for id in kept {
+        let e = p.entry(id)
+        rates.push(e.rate())
+        let list: Vec<u64> = []
+        for parent in e.parents { if place.lookup(parent) is .Some(k) { list.push(k) } }
+        parents.push(list)
+    }
+    for i in 0..added.len() {
+        rates.push(Rate { fee: added[i].modified_fee, size: added[i].weight })
+        let list: Vec<u64> = [place.lookup(id) ?? 0 for id in links[i]]
+        for before in 0..i {
+            for input in added[i].tx.inputs {
+                if input.prevout.txid == added[before].txid {
+                    list.push(kept.len() + before)
+                    break
+                }
+            }
+        }
+        parents.push(list)
+    }
+    let groups = arrange(rates, parents)?
+    .Some(Change { old, kept, groups })
+}
+
+priv fn sort_rates(mut rates: Vec<Rate>) { rates.sort_by { a, b => b.compare(a) } }
+
+/// Whether a change makes the pool worth more to miners at some size, and less at none.
+priv fn improves(p: Pool, change: Change) -> bool {
+    let before: Vec<Rate> = []
+    for c in change.old {
+        if p.clusters.get_view(c) is .Some(cluster) { for chunk in cluster.chunks { before.push(chunk.rate) } }
+    }
+    let after: Vec<Rate> = []
+    for group in change.groups { for chunk in group.chunks { after.push(chunk.rate) } }
+    sort_rates(mut before)
+    sort_rates(mut after)
+    compare_diagrams(after, before) == .FirstBetter
+}
+
+// Roughly what an entry takes in memory, besides its scripts.
+priv const ENTRY_MEMORY: u64 = 640
+priv const INPUT_MEMORY: u64 = 200
+priv const OUTPUT_MEMORY: u64 = 64
+priv const ITEM_MEMORY: u64 = 40
+
+priv fn memory_of(tx: bitcoin.Tx) -> u64 {
+    let total = ENTRY_MEMORY
+    for input in tx.inputs {
+        total += INPUT_MEMORY + input.script_sig.len()
+        for item in input.witness { total += ITEM_MEMORY + item.len() }
+    }
+    for output in tx.outputs { total += OUTPUT_MEMORY + output.script_pubkey.len() }
+    total
+}
+
+priv fn drop_cluster(mut p: Pool, c: u32) {
+    let .Some(old) = p.clusters.remove(c) else { return }
+    if !old.chunks.is_empty() { let _ = p.worst.remove(Place { rate: old.chunks[old.chunks.len() - 1].rate, cluster: c }) }
+}
+
+priv fn put_cluster(mut p: Pool, order: Vec<u32>, chunks: Vec<Chunk>) {
+    let c = p.next_cluster
+    p.next_cluster += 1
+    for id in order { p.slots[id.to_u64()].cluster = c }
+    let _ = p.worst.insert(Place { rate: chunks[chunks.len() - 1].rate, cluster: c })
+    p.clusters.insert(c, Cluster { order: order.clone(), chunks: chunks.clone() })
+}
+
+/// Takes entries out without sorting their clusters again.
+priv fn take_out(mut p: Pool, ids: [u32], why: Removal) {
+    for id in ids {
+        let e = std.mem.replace(mut p.slots[id.to_u64()], empty_entry())
+        if !e.live { continue }
+        for parent in e.parents {
+            p.slots[parent.to_u64()].children.retain { c => c != id }
+        }
+        for child in e.children {
+            p.slots[child.to_u64()].parents.retain { c => c != id }
+        }
+        let _ = p.by_txid.remove(e.txid)
+        let _ = p.by_wtxid.remove(e.wtxid)
+        for input in e.tx.inputs { let _ = p.spent.remove(input.prevout) }
+        p.memory -= e.memory
+        p.total_fee -= e.fee
+        p.total_vsize -= e.vsize()
+        p.free.push(id)
+        p.removed.push(Removed { tx: e.tx.clone(), txid: e.txid, why, fee: e.fee, vsize: e.vsize(), height: e.height })
+    }
+}
+
+/// Takes transactions out of the pool. The ones that depend on them stay.
+priv fn remove(mut p: Pool, ids: [u32], why: Removal) {
+    if ids.is_empty() { return }
+    // A smaller cluster is never too large.
+    let change = plan(p, ids, []) ?? Change { old: [], kept: [], groups: [] }
+    for c in change.old { drop_cluster(mut p, c) }
+    take_out(mut p, ids, why)
+    for group in change.groups { put_cluster(mut p, [change.kept[k] for k in group.order], group.chunks) }
+}
+
+/// Takes transactions out, and everything that depends on them.
+priv fn remove_all(mut p: Pool, ids: [u32], why: Removal) { remove(mut p, p.descendants(ids), why) }
+
+/// Makes a change that [[plan]] worked out.
+priv fn apply(mut p: Pool, change: Change, removed: [u32], added: [Candidate], height: u32, now: i64, reorganized: bool) {
+    for c in change.old { drop_cluster(mut p, c) }
+    take_out(mut p, removed, .Replaced)
+    let ids = change.kept.clone()
+    for a in added {
+        let parents = p.parents_of(a.tx)
+        let id: u32 = if p.free.is_empty() { p.slots.len().to_u32() } else { p.free[p.free.len() - 1] }
+        if p.free.is_empty() { p.slots.push(empty_entry()) } else { p.free.truncate(p.free.len() - 1) }
+        for parent in parents { p.slots[parent.to_u64()].children.push(id) }
+        for input in a.tx.inputs { p.spent.insert(input.prevout, id) }
+        p.by_txid.insert(a.txid, id)
+        p.by_wtxid.insert(a.wtxid, id)
+        let memory = memory_of(a.tx)
+        p.memory += memory
+        p.total_fee += a.fee
+        p.total_vsize += vsize_of(a.weight)
+        // What comes back from a block counts as old, so it's before anything that spends it.
+        let sequence = if reorganized { 0 } else { p.next_sequence }
+        p.next_sequence += 1
+        p.slots[id.to_u64()] = Entry {
+            tx: a.tx.clone()
+            txid: a.txid
+            wtxid: a.wtxid
+            fee: a.fee
+            modified_fee: a.modified_fee
+            weight: a.weight
+            sigops: a.sigops
+            time: now
+            height
+            spends_coinbase: a.spends_coinbase
+            sequence
+            parents
+            children: []
+            cluster: 0
+            memory
+            live: true
+        }
+        ids.push(id)
+    }
+    for group in change.groups { put_cluster(mut p, [ids[k] for k in group.order], group.chunks) }
+}
+
+/// Adds to what a transaction counts as paying, without anyone paying it.
+pub fn Pool.prioritise(mut p: Pool, txid: bitcoin.Hash256, delta: i64) {
+    let total = p.delta(txid) + delta
+    if total == 0 { let _ = p.deltas.remove(txid) } else { p.deltas.insert(txid, total) }
+    let .Some(id) = p.find(txid) else { return }
+    let cluster = p.entry(id).cluster
+    p.slots[id.to_u64()].modified_fee += delta
+    let _ = resort(mut p, [cluster])
+}
+
+pub fn Pool.delta(p: Pool, txid: bitcoin.Hash256) -> i64 { p.deltas.get_cloned(txid) ?? 0 }
+
+/// Sorts clusters again, when fees or links changed. Returns whether it could.
+priv fn resort(mut p: Pool, old: [u32]) -> bool {
+    let kept: Vec<u32> = []
+    let place: Map<u32, u64> = Map.new()
+    for c in old {
+        let .Some(cluster) = p.clusters.get_view(c) else { continue }
+        for id in cluster.order {
+            place.insert(id, kept.len())
+            kept.push(id)
+        }
+    }
+    let parents: Vec<Vec<u64>> = [[place.lookup(q) ?? 0 for q in p.entry(id).parents] for id in kept]
+    let .Some(groups) = arrange([p.entry(id).rate() for id in kept], parents) else { return false }
+    for c in old { drop_cluster(mut p, c) }
+    for group in groups { put_cluster(mut p, [kept[k] for k in group.order], group.chunks) }
+    true
+}
+
+/// A transaction in line to stay, while [[leftovers]] works.
+@derive(Copy)
+priv struct Waiting {
+    priv rate: Rate
+    priv id: u32
+}
+
+priv fn goes_before(a: Waiting, b: Waiting) -> bool {
+    match a.rate.compare(b.rate) {
+        .Greater => true,
+        .Less => false,
+        .Equal => if a.rate.size != b.rate.size { a.rate.size < b.rate.size } else { a.id < b.id },
+    }
+}
+
+/// Which transactions to throw out when new links join clusters into some that are too large. As
+/// Bitcoin Core does, it takes each cluster in its order, the best chunk of any of them first, and
+/// leaves out what doesn't fit and what comes after that in the same cluster.
+priv fn leftovers(p: Pool, clusters: [u32]) -> Vec<u32> {
+    let rate_of: Map<u32, Rate> = Map.new()
+    let after: Map<u32, Vec<u32>> = Map.new()
+    let before: Map<u32, Vec<u32>> = Map.new()
+    let all: Vec<u32> = []
+    for c in clusters {
+        let .Some(cluster) = p.clusters.get_view(c) else { continue }
+        let at: u64 = 0
+        for chunk in cluster.chunks {
+            for _ in 0..chunk.count {
+                let id = cluster.order[at]
+                all.push(id)
+                rate_of.insert(id, chunk.rate)
+                let needs: Vec<u32> = p.entry(id).parents.clone()
+                if at > 0 && !needs.contains(cluster.order[at - 1]) { needs.push(cluster.order[at - 1]) }
+                for need in needs { after.push_entry(need, id) }
+                before.insert(id, needs)
+                at += 1
+            }
+        }
+    }
+    let line: Vec<Waiting> = []
+    let left: Map<u32, u64> = Map.new()
+    for id in all {
+        let count = (before.lookup(id) ?? []).len()
+        left.insert(id, count)
+        if count == 0 { line.push(Waiting { rate: rate_of.lookup(id) ?? Rate.ZERO, id }) }
+    }
+    // What stays, by the one that stands for its cluster, and how large each cluster is.
+    let root: Map<u32, u32> = Map.new()
+    let size: Map<u32, (u64, i64)> = Map.new()
+    let kept: Vec<u32> = []
+    while !line.is_empty() {
+        let best: u64 = 0
+        for k in 1..line.len() { if goes_before(line[k], line[best]) { best = k } }
+        let id = line[best].id
+        line[best] = line[line.len() - 1]
+        line.truncate(line.len() - 1)
+        let roots: Vec<u32> = []
+        let total: (u64, i64) = (1, p.entry(id).weight)
+        for need in before.lookup(id) ?? [] {
+            let r = root.lookup(need) ?? need
+            if roots.contains(r) { continue }
+            roots.push(r)
+            let s = size.lookup(r) ?? (0u64, 0i64)
+            total = (total.0 + s.0, total.1 + s.1)
+        }
+        if total.0 > MAX_CLUSTER || total.1 > MAX_CLUSTER_WEIGHT { continue }
+        root.insert(id, id)
+        for other in kept { if root.lookup(other) is .Some(r) { if roots.contains(r) { root.insert(other, id) } } }
+        size.insert(id, total)
+        kept.push(id)
+        for child in after.lookup(id) ?? [] {
+            let count = (left.lookup(child) ?? 1) - 1
+            left.insert(child, count)
+            if count == 0 { line.push(Waiting { rate: rate_of.lookup(child) ?? Rate.ZERO, id: child }) }
+        }
+    }
+    let out: Vec<u32> = []
+    for id in all { if !kept.contains(id) { out.push(id) } }
+    out
+}
+
+/// Links transactions that came back from blocks to the ones in the pool that spend them. If that makes
+/// a cluster too large, throws out the worst until it fits.
+priv fn link_children(mut p: Pool, ids: [u32]) {
+    let touched: Vec<u32> = []
+    for id in ids {
+        if !p.slots[id.to_u64()].live { continue }
+        let txid = p.entry(id).txid
+        for index in 0..p.entry(id).tx.outputs.len() {
+            let .Some(child) = p.spender(bitcoin.OutPoint { txid, index: index.to_u32() }) else { continue }
+            if p.entry(child).parents.contains(id) { continue }
+            p.slots[child.to_u64()].parents.push(id)
+            p.slots[id.to_u64()].children.push(child)
+            for c in [p.entry(id).cluster, p.entry(child).cluster] { if !touched.contains(c) { touched.push(c) } }
+        }
+    }
+    if touched.is_empty() || resort(mut p, touched) { return }
+
+    let out = leftovers(p, touched)
+    let all: Vec<u32> = []
+    for c in touched { if p.clusters.get_view(c) is .Some(cluster) { all.append_copy(cluster.order) } }
+    for c in touched { drop_cluster(mut p, c) }
+    take_out(mut p, out, .NoSpace)
+    let kept: Vec<u32> = []
+    for id in all { if !out.contains(id) { kept.push(id) } }
+    let place: Map<u32, u64> = Map.new()
+    for k in 0..kept.len() { place.insert(kept[k], k) }
+    let parents: Vec<Vec<u64>> = [[place.lookup(q) ?? 0 for q in p.entry(id).parents] for id in kept]
+    let groups = arrange([p.entry(id).rate() for id in kept], parents) ?? []
+    for group in groups { put_cluster(mut p, [kept[k] for k in group.order], group.chunks) }
+}
+
+/// The least that a transaction must pay now to enter, in satoshis per 1000 virtual bytes, besides
+/// [[MIN_RELAY_RATE]]. It's over 0 for a while after the pool was full.
+pub fn Pool.floor(mut p: Pool, now: i64) -> i64 {
+    if !p.block_since_floor || p.floor_rate == 0.0 { return p.floor_rate.round().to_i64() }
+    if now > p.floor_updated + 10 {
+        let half_life = HALF_LIFE
+        if p.memory < p.max_memory / 4 { half_life /= 4.0 } else if p.memory < p.max_memory / 2 { half_life /= 2.0 }
+        p.floor_rate /= std.f64.pow(2.0, (now - p.floor_updated).to_f64() / half_life)
+        p.floor_updated = now
+        if p.floor_rate < INCREMENTAL_RATE.to_f64() / 2.0 {
+            p.floor_rate = 0.0
+            return 0
+        }
+    }
+    std.num.max(p.floor_rate.round().to_i64(), INCREMENTAL_RATE)
+}
+
+/// Throws out old transactions, and then the worst ones until the pool fits in its memory.
+pub fn Pool.trim(mut p: Pool, now: i64) {
+    let old: Vec<u32> = []
+    // Entries aren't in order of time, but this is cheap next to checking one signature.
+    if now >= p.next_expiry {
+        p.next_expiry = now + 60
+        for id in p.ids() { if p.entry(id).time < now - EXPIRY { old.push(id) } }
+        remove_all(mut p, old, .Expired)
+    }
+    while p.memory > p.max_memory {
+        let .Some(place) = p.worst.first_cloned() else { return }
+        let cluster = p.clusters.lookup(place.cluster) ?? Cluster { order: [], chunks: [] }
+        let last = cluster.chunks[cluster.chunks.len() - 1]
+        // What comes next must pay for passing it on, over what this one paid.
+        let rate = Rate { fee: last.rate.fee, size: vsize_of(last.rate.size) }.per_thousand() + INCREMENTAL_RATE
+        if rate.to_f64() > p.floor_rate {
+            p.floor_rate = rate.to_f64()
+            p.block_since_floor = false
+        }
+        remove(mut p, cluster.order.slice(cluster.order.len() - last.count, cluster.order.len()), .NoSpace)
+    }
+}
+
+/// Takes out what a new block at the tip has, and what can't be mined after it.
+pub fn Pool.block_connected(mut p: Pool, block: bitcoin.Block, now: i64) {
+    let mined: Vec<u32> = []
+    for tx in block.txs {
+        let txid = tx.txid()
+        if p.find(txid) is .Some(id) { mined.push(id) }
+        let _ = p.deltas.remove(txid)
+    }
+    remove(mut p, mined, .Mined)
+    let conflicts: Vec<u32> = []
+    for tx in block.txs {
+        for input in tx.inputs {
+            if p.spender(input.prevout) is .Some(id) { if !conflicts.contains(id) { conflicts.push(id) } }
+        }
+    }
+    remove_all(mut p, conflicts, .Conflict)
+    p.floor_updated = now
+    p.block_since_floor = true
+}

@@ -1,0 +1,16 @@
+/// `mempool`: the transactions that wait for a block, the rules to take one, and what fee is enough. It
+/// follows Bitcoin Core v32.2's policy, so both should keep the same transactions.
+Package {
+    name: "mempool"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Random]
+    test_caps: [.Env, .Fs, .Random]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

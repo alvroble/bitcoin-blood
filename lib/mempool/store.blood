@@ -1,0 +1,84 @@
+namespace mempool
+
+priv const STORE_VERSION: u64 = 1
+
+/// Every transaction in the pool, in the format of Bitcoin Core's `mempool.dat`, version 1.
+pub fn Pool.encode(p: Pool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(STORE_VERSION)
+    out.push_u64_le(p.len())
+    let ids = p.ids()
+    // Parents enter first when it's read.
+    ids.sort_by { a, b => p.entry(a).sequence.cmp(p.entry(b).sequence) }
+    let written: Set<u32> = Set.new()
+    for id in ids { write_with_parents(p, id, mut written, mut out) }
+    let deltas = p.deltas.keys()
+    let absent: Vec<bitcoin.Hash256> = []
+    for txid in deltas { if p.find(txid) is .None { absent.push(txid) } }
+    bitcoin.push_size(mut out, absent.len())
+    for txid in absent {
+        out.push_bytes(txid.bytes)
+        out.push_u64_le(p.delta(txid).cast_unsigned())
+    }
+    // The ones that nobody has asked for yet, which we don't keep.
+    bitcoin.push_size(mut out, 0)
+    out
+}
+
+priv fn write_with_parents(p: Pool, id: u32, mut written: Set<u32>, mut out: std.bytes.Bytes) {
+    if !written.insert(id) { return }
+    let e = p.entry(id)
+    for parent in e.parents { write_with_parents(p, parent, mut written, mut out) }
+    e.tx.write(mut out, .Include)
+    out.push_u64_le(e.time.cast_unsigned())
+    out.push_u64_le((e.modified_fee - e.fee).cast_unsigned())
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    Decode(bitcoin.DecodeError)
+    /// Another version of the format.
+    Version
+    Chain(chain.ChainError)
+}
+
+/// Puts back what [[Pool.encode]] wrote, except what's too old or no longer fits. Returns how many
+/// transactions entered.
+pub fn Pool.load(
+    mut p: Pool,
+    mut c: chain.Chain,
+    bytes: [u8],
+    now: i64,
+) -> u64 needs { std.sys.Fs, secp.Native } fails { LoadError } {
+    let d = bitcoin.Decoder.new(bytes)
+    if read_i64(mut d)? != STORE_VERSION.to_i64() { fail .Version }
+    let count = read_i64(mut d)?
+    let entered: u64 = 0
+    for _ in 0..count {
+        let tx = bitcoin.Tx.read(mut d) catch { e => fail .Decode(e) }
+        let time = read_i64(mut d)?
+        let delta = read_i64(mut d)?
+        if delta != 0 { p.prioritise(tx.txid(), delta) }
+        if time <= now - EXPIRY { continue }
+        match try check_one(mut p, mut c, tx, now, Mode {}) {
+            .Ok(ready) => {
+                enter(mut p, c, ready, time, false)
+                p.trim(now)
+                entered += 1
+            }
+            .Err(.Refused(_)) => {}
+            .Err(.Chain(e)) => fail .Chain(e),
+        }
+    }
+    let deltas = d.read_size() catch { e => fail .Decode(e) }
+    for _ in 0..deltas {
+        let txid = d.read_hash() catch { e => fail .Decode(e) }
+        p.prioritise(txid, read_i64(mut d)?)
+    }
+    entered
+}
+
+priv fn read_i64(mut d: bitcoin.Decoder) -> i64 fails { LoadError } {
+    let n = d.read_u64() catch { e => fail .Decode(e) }
+    n.cast_signed()
+}

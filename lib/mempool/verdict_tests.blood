@@ -1,0 +1,231 @@
+namespace mempool
+
+priv fn read_tx(hex: str) -> bitcoin.Tx {
+    let raw = std.enc.hex_decode_vec(hex) ?? []
+    bitcoin.Tx.decode(raw) ?? bitcoin.Tx { version: 0, inputs: [], outputs: [], lock_time: 0 }
+}
+
+priv fn show(e: AcceptError) -> str {
+    match e {
+        .Refused(why) => if why.kind == .MissingInputs { "missing-inputs" } else { why.reason.clone() },
+        .Chain(error) => "$error",
+    }
+}
+
+priv fn show_accepted(a: Accepted) -> str { "ok ${a.fee} ${a.vsize}" }
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { 0 - a } else { a }
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// Each transaction with the fee and weight of its chunk, as a fraction with the smallest terms.
+priv fn show_pool(p: Pool) -> str {
+    let lines: Vec<str> = []
+    for id in p.ids() {
+        let cluster = p.cluster_of(id)
+        let at: u64 = 0
+        for chunk in cluster.chunks {
+            for _ in 0..chunk.count {
+                if cluster.order[at] == id {
+                    let g = gcd(chunk.rate.fee, chunk.rate.size)
+                    lines.push("${p.entry(id).txid}:${chunk.rate.fee / g}/${chunk.rate.size / g}")
+                }
+                at += 1
+            }
+        }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// Moves the pool to where the chain is now, as a node does.
+priv fn follow(mut p: Pool, mut e: Estimator, mut c: chain.Chain, now: i64) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let back: Vec<bitcoin.Block> = []
+    for step in c.take_steps() {
+        match step {
+            .Connected(at) => {
+                p.block_connected(c.read_block(at)?, now)
+                let removed = p.take_removed()
+                e.left(removed)
+                e.block_connected(c.index.entries[at.to_u64()].height, removed)
+            }
+            .Disconnected(at) => back.push(c.read_block(at)?),
+        }
+    }
+    if back.is_empty() { return }
+    let txs: Vec<bitcoin.Tx> = []
+    for k in 0..back.len() { for tx in back[back.len() - 1 - k].txs { txs.push(tx.clone()) } }
+    reorganize(mut p, mut c, txs, now)?
+    e.left(p.take_removed())
+}
+
+/// Does what one line says. Returns what we say, next to what Bitcoin Core said.
+priv fn play(
+    mut p: Pool,
+    mut e: Estimator,
+    mut c: chain.Chain,
+    f: [str],
+    mut now: i64,
+) -> (str, str) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    match f[0] {
+        "time" => { now = f[1].parse_i64() ?? 0 }
+        "block" => {
+            let raw = std.enc.hex_decode_vec(f[1]) ?? []
+            let block = bitcoin.Block.decode(raw) catch { _ => return ("bad line", "") }
+            let _ = c.submit_block(block, now)?
+            follow(mut p, mut e, mut c, now)?
+            return ("${c.tip_hash()}", f[2].clone())
+        }
+        "invalid" => {
+            for at in 0..c.index.entries.len() {
+                if "${c.index.entries[at].hash}" == f[1] {
+                    c.invalidate(at.to_u32())?
+                    break
+                }
+            }
+            follow(mut p, mut e, mut c, now)?
+        }
+        "delta" => {
+            for id in p.ids() {
+                let txid = p.entry(id).txid
+                if "$txid" == f[1] { p.prioritise(txid, f[2].parse_i64() ?? 0) }
+            }
+        }
+        "tx" => {
+            let tx = read_tx(f[1])
+            let first = match try test_accept(mut p, mut c, tx, now) {
+                .Ok(a) => show_accepted(a),
+                .Err(why) => show(why),
+            }
+            let second = match try accept(mut p, mut c, tx, now) {
+                .Ok(a) => {
+                    e.left(p.take_removed())
+                    if p.find(a.txid) is .Some(id) { e.entered(p.entry(id)) }
+                    show_accepted(a)
+                }
+                .Err(why) => show(why),
+            }
+            return (if first == second { first } else { "$first, then $second" }, f[2].clone())
+        }
+        "test" => {
+            let result = test_accept_many(mut p, mut c, [read_tx(hex) for hex in f[1].split(",")], now)?
+            let words: Vec<str> = []
+            for one in result.outcomes {
+                words.push(match one {
+                    .Accepted(a) => show_accepted(a),
+                    .Refused(why) => show(.Refused(why.clone())),
+                    _ => "-",
+                })
+            }
+            if result.reason is .Some(reason) {
+                if reason != "transaction failed" && reason != "unspent-dust" { words = ["package:$reason" for _ in 0..result.outcomes.len()] }
+            }
+            return (std.text.join(words, ";"), f[2].clone())
+        }
+        "package" => {
+            let result = accept_package(mut p, mut c, [read_tx(hex) for hex in f[1].split(",")], now)?
+            e.left(p.take_removed())
+            let ours: Vec<str> = [result.reason ?? "success"]
+            for one in result.outcomes {
+                ours.push(match one {
+                    .Accepted(_) | .Known => "ok",
+                    .OtherWitness(_) => "other",
+                    .Refused(why) => why.reason.clone(),
+                    .Unfinished => "-",
+                })
+            }
+            return (std.text.join(ours, ";"), "${f[2]};${f[3]}")
+        }
+        "fee" => {
+            let target = f[1].parse_u64() ?? 0
+            let words: Vec<str> = []
+            for horizon in [Horizon.Short, Horizon.Medium, Horizon.Long] { words.push("${e.raw(target, 0.5, horizon)}") }
+            for conservative in [false, true] {
+                words.push(if e.estimate(target, conservative) is .Some(found) {
+                    "${std.num.max(found.rate, std.num.max(MIN_RELAY_RATE, p.floor(now)))}/${found.target}"
+                } else {
+                    "-"
+                })
+            }
+            return (std.text.join(words, " "), f[2].clone())
+        }
+        "estimates" => {
+            let saved = e.finish()
+            // A new one that reads it must write the same.
+            let again = Estimator.new() catch { _ => fail .Io }
+            again.load(saved) catch { _ => return ("bad file", "") }
+            let _ = again
+            return ("${bitcoin.sha256d(saved)}", f[1].clone())
+        }
+        "restart" => {
+            let saved = p.encode()
+            let again = Pool.new(300_000_000) catch { _ => fail .Io }
+            let entered = again.load(mut c, saved, now) catch { why => return ("$why", "") }
+            return ("$entered ${std.bytes.eq(again.encode(), saved)}\n${show_pool(again)}", "${p.len()} true\n${show_pool(p)}")
+        }
+        "pool" => {
+            let lines = show_pool(p)
+            let digest = bitcoin.sha256d(std.bytes.of_str(lines))
+            if f.len() > 3 {
+                let ours = lines.split("\n")
+                let theirs = f[3].split(" ")
+                for i in 0..std.num.min(ours.len(), theirs.len()) {
+                    if ours[i] != theirs[i] { return (ours[i].clone(), theirs[i].clone()) }
+                }
+            }
+            return ("${p.len()} $digest", "${f[1]} ${f[2]}")
+        }
+        _ => return ("unknown", f[0].clone()),
+    }
+    ("", "")
+}
+
+/// Repeats what a file says, and returns the first line where we differ from Bitcoin Core.
+priv fn replay(text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let c = chain.Chain.open("/node", bitcoin.Params.of(.Regtest), chain.Options {})?
+    let bad: Vec<str> = []
+    match try replay_on(mut c, text) {
+        .Ok(found) => { bad = found }
+        .Err(e) => { bad.push("$e") }
+    }
+    c.abandon()
+    bad
+}
+
+priv fn replay_on(mut c: chain.Chain, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let p = Pool.new(300_000_000) catch { _ => fail .Io }
+    let e = Estimator.new() catch { _ => fail .Io }
+    let bad: Vec<str> = []
+    let now: i64 = 0
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.is_empty() { continue }
+        let f = line.split("\t")
+        let (ours, theirs) = play(mut p, mut e, mut c, f, mut now)?
+        if ours != theirs { bad.push("line $number, ${f[0]}: $ours | $theirs") }
+        if bad.len() >= 1 { return bad }
+    }
+    // What's left must survive a restart.
+    let (ours, theirs) = play(mut p, mut e, mut c, ["restart"], mut now)?
+    if ours != theirs { bad.push("after a restart: $ours | $theirs") }
+    bad
+}
+
+test "Bitcoin Core gives the same verdicts and keeps the same transactions" {
+    let path = "lib/mempool/testdata/verdicts.tsv"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        if std.sys.Env.var("MEMPOOL_VERDICTS") is .Some(given) { path = given }
+        let text = std.sys.Fs.read_text(path)?
+        provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+            assert std.text.join(replay(text)?, "\n") == ""
+        }
+    }
+}

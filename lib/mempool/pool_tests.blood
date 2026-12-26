@@ -1,0 +1,78 @@
+namespace mempool
+
+priv const NOW: i64 = 1_800_000_000
+
+/// A transaction that pays `fee` for about `size` virtual bytes. `tag` makes it unlike the others.
+priv fn candidate(tag: u8, spends: [bitcoin.OutPoint], fee: i64, size: u64) -> Candidate {
+    let inputs: Vec<bitcoin.TxIn> = []
+    for prevout in spends { inputs.push(bitcoin.TxIn { prevout }) }
+    if inputs.is_empty() {
+        let txid = bitcoin.Hash256.ZERO
+        txid.bytes[0] = tag
+        inputs.push(bitcoin.TxIn { prevout: bitcoin.OutPoint { txid, index: 0 } })
+    }
+    let output = bitcoin.TxOut { value: 1000, script_pubkey: Vec.filled(size - 60, tag) }
+    let tx = bitcoin.Tx { version: 2, inputs, outputs: [output.clone(), output], lock_time: 0 }
+    Candidate {
+        txid: tx.txid()
+        wtxid: tx.wtxid()
+        weight: tx.weight().to_i64()
+        tx
+        fee
+        modified_fee: fee
+        sigops: 0
+        spends_coinbase: false
+    }
+}
+
+priv fn put(mut p: Pool, a: Candidate) {
+    let .Some(change) = plan(p, [], [a.clone()]) else { return }
+    apply(mut p, change, [], [a.clone()], 100, NOW, false)
+}
+
+test "a full pool throws out the worst chunk, and asks for more than it paid for a while" {
+    provide { std.sys.Random.Fixed } {
+        let p = Pool.new(1_000_000)?
+        let cheap = candidate(1, [], 100, 1000)
+        let child = candidate(2, [bitcoin.OutPoint { txid: cheap.txid, index: 0 }], 30_000, 1000)
+        let lone = candidate(3, [], 2000, 1000)
+        let rich = candidate(4, [], 50_000, 1000)
+        for a in [cheap.clone(), child.clone(), lone.clone(), rich.clone()] { put(mut p, a) }
+        assert p.len() == 4 && p.floor(NOW) == 0
+        // The child pays for its parent, so the one that goes is the one that nobody helps.
+        p.max_memory = p.memory() - 1
+        p.trim(NOW)
+        assert p.len() == 3 && p.find(lone.txid) is .None
+        let removed = p.take_removed()
+        assert removed.len() == 1 && removed[0].why == .NoSpace && removed[0].txid == lone.txid
+        let paid = Rate { fee: 2000, size: vsize_of(lone.weight) }.per_thousand()
+        assert p.floor(NOW) == paid + INCREMENTAL_RATE
+        // Next are the parent and its child, together.
+        p.max_memory = p.memory() - 1
+        p.trim(NOW)
+        assert p.len() == 1 && p.find(rich.txid) is .Some(_)
+
+        // The floor stays until there's a block, and then halves in twelve hours, or sooner with room.
+        p.max_memory = p.memory() + 1
+        let high = p.floor(NOW)
+        assert p.floor(NOW + 100_000) == high
+        p.block_connected(bitcoin.genesis_block(.Regtest), NOW)
+        let later = p.floor(NOW + 43_200)
+        assert later * 2 - high <= 1 && high - later * 2 <= 1
+        assert p.floor(NOW + 43_200 * 12) == 0
+    }
+}
+
+test "transactions leave after two weeks, with what depends on them" {
+    provide { std.sys.Random.Fixed } {
+        let p = Pool.new(1_000_000)?
+        let parent = candidate(1, [], 1000, 200)
+        put(mut p, parent)
+        put(mut p, candidate(2, [bitcoin.OutPoint { txid: parent.txid, index: 1 }], 1000, 200))
+        p.trim(NOW + EXPIRY)
+        assert p.len() == 2
+        p.trim(NOW + EXPIRY + 61)
+        assert p.len() == 0 && p.memory() == 0 && p.total_fee == 0 && p.total_vsize == 0
+        assert p.ids().is_empty() && p.worst.is_empty() && p.spent.len() == 0
+    }
+}

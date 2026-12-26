@@ -1,0 +1,60 @@
+namespace mempool
+
+/// The best rate of any set that has the parents of everything in it, trying them all. The smallest set
+/// wins a tie.
+priv fn best_by_force(given: [Rate], parents: [u64], left: u64) -> Rate {
+    let best: Option<Rate> = .None
+    for set in 1..(1u64 << given.len()) {
+        if set & ~left != 0 { continue }
+        let total = Rate.ZERO
+        let closed = true
+        for i in 0..given.len() {
+            if set >> i.to_u32() & 1 == 0 { continue }
+            if parents[i] & left & ~set != 0 { closed = false }
+            total = total.plus(given[i])
+        }
+        if !closed { continue }
+        if best is .Some(b) { if !total.is_over(b) { continue } }
+        best = .Some(total)
+    }
+    best ?? Rate.ZERO
+}
+
+test "the first chunk is always the best that can be mined first" {
+    let state: u64 = 12345
+    let next = 0u64
+    for round in 0..400u64 {
+        let count = 1 + round % 9
+        let given: Vec<Rate> = []
+        let parents: Vec<u64> = []
+        for i in 0..count {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            next = state >> 33
+            // Few different rates, so that there are ties, and some below zero.
+            given.push(Rate { fee: (next % 12).to_i64() - 1, size: 1 + (next / 16 % 4).to_i64() })
+            let set: u64 = 0
+            for k in 0..i { if next >> (8 + k.to_u32()) & 3 == 0 { set = set | (1 << k) } }
+            parents.push(set)
+        }
+        let linear = linearize(given, parents)
+        assert linear.order.len() == count
+        let left: u64 = (1 << count) - 1
+        let at: u64 = 0
+        for chunk in linear.chunks {
+            let best = best_by_force(given, parents, left)
+            let total = Rate.ZERO
+            for _ in 0..chunk.count {
+                let i = linear.order[at]
+                at += 1
+                // Parents go first, and nothing twice.
+                assert parents[i] & left == 0
+                assert left >> i.to_u32() & 1 == 1
+                left = left & ~(1 << i)
+                total = total.plus(given[i])
+            }
+            assert total.compare(best) == Ordering.Equal
+            assert total.compare(chunk.rate) == Ordering.Equal
+        }
+        assert left == 0 && at == count
+    }
+}

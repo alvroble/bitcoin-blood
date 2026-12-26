@@ -1,0 +1,404 @@
+/// What fee gets a transaction into a block within some time, from how long others took (Bitcoin Core's
+/// `CBlockPolicyEstimator`).
+namespace mempool
+
+priv const MIN_BUCKET: f64 = 100.0
+priv const MAX_BUCKET: f64 = 10_000_000.0
+priv const BUCKET_STEP: f64 = 1.05
+priv const TOP_BUCKET: f64 = 1e99
+priv const OLDEST_HISTORY: u32 = 6 * 1008
+priv const ENOUGH_TXS: f64 = 0.1
+priv const ENOUGH_TXS_SHORT: f64 = 0.5
+priv const HALF_TARGET_SUCCESS: f64 = 0.6
+priv const TARGET_SUCCESS: f64 = 0.85
+priv const DOUBLE_TARGET_SUCCESS: f64 = 0.95
+priv const FILE_VERSION: u32 = 309_900
+
+/// Averages over recent blocks, which count less the older they are. Lists by period and bucket have all
+/// the buckets of the first period, then those of the second, and so on.
+priv struct Stats {
+    priv decay: f64
+    // How many blocks each period has.
+    priv scale: u64
+    priv periods: u64
+    priv buckets: u64
+    // The transactions in each bucket, and the sum of their rates.
+    priv count: Vec<f64>
+    priv rates: Vec<f64>
+    // How many confirmed within each period, and how many left without confirming after it.
+    priv confirmed: Vec<f64>
+    priv failed: Vec<f64>
+    // The ones still waiting, by the height when they came, in a ring. The older ones are together.
+    priv waiting: Vec<i64>
+    priv waiting_long: Vec<i64>
+}
+
+priv fn Stats.new(decay: f64, scale: u64, periods: u64, buckets: u64) -> Stats {
+    Stats {
+        decay
+        scale
+        periods
+        buckets
+        count: Vec.filled(buckets, 0.0)
+        rates: Vec.filled(buckets, 0.0)
+        confirmed: Vec.filled(periods * buckets, 0.0)
+        failed: Vec.filled(periods * buckets, 0.0)
+        waiting: Vec.filled(scale * periods * buckets, 0i64)
+        waiting_long: Vec.filled(buckets, 0i64)
+    }
+}
+
+/// The most blocks that it can tell about.
+priv fn Stats.span(s: Stats) -> u64 { s.scale * s.periods }
+
+priv fn Stats.slot(s: Stats, height: u32, bucket: u64) -> u64 { height.to_u64() % s.span() * s.buckets + bucket }
+
+/// Gets ready for the transactions of a new block.
+priv fn Stats.start_block(mut s: Stats, height: u32) {
+    for b in 0..s.buckets {
+        let k = s.slot(height, b)
+        s.waiting_long[b] += s.waiting[k]
+        s.waiting[k] = 0
+        s.count[b] *= s.decay
+        s.rates[b] *= s.decay
+    }
+    for k in 0..s.confirmed.len() {
+        s.confirmed[k] *= s.decay
+        s.failed[k] *= s.decay
+    }
+}
+
+priv fn Stats.record(mut s: Stats, blocks: u64, rate: f64, bucket: u64) {
+    for period in (blocks + s.scale - 1) / s.scale..s.periods + 1 { s.confirmed[(period - 1) * s.buckets + bucket] += 1.0 }
+    s.count[bucket] += 1.0
+    s.rates[bucket] += rate
+}
+
+priv fn Stats.remove(mut s: Stats, entered: u32, best: u32, bucket: u64, mined: bool) {
+    let ago = if best < entered { 0u64 } else { (best - entered).to_u64() }
+    if ago >= s.span() {
+        if s.waiting_long[bucket] > 0 { s.waiting_long[bucket] -= 1 }
+    } else {
+        let k = s.slot(entered, bucket)
+        if s.waiting[k] > 0 { s.waiting[k] -= 1 }
+    }
+    if !mined && ago >= s.scale {
+        for period in 0..std.num.min(ago / s.scale, s.periods) { s.failed[period * s.buckets + bucket] += 1.0 }
+    }
+}
+
+/// The rate of the cheapest buckets whose transactions made it within `target` blocks often enough.
+priv fn Stats.estimate(s: Stats, target: u64, enough: f64, success: f64, best: u32) -> Option<f64> {
+    let period = (target + s.scale - 1) / s.scale - 1
+    let confirmed = 0.0
+    let total = 0.0
+    let failed = 0.0
+    let waiting: i64 = 0
+    let partial = 0.0
+    // The range of buckets that adds up to enough transactions, from the highest rate down.
+    let high = s.buckets - 1
+    let start_new = true
+    let found: Option<(u64, u64)> = .None
+    for back in 0..s.buckets {
+        let b = s.buckets - 1 - back
+        if start_new {
+            high = b
+            start_new = false
+        }
+        confirmed += s.confirmed[period * s.buckets + b]
+        partial += s.count[b]
+        total += s.count[b]
+        failed += s.failed[period * s.buckets + b]
+        for ago in target..s.span() {
+            // Bitcoin Core subtracts in 32 bits, which matters while the chain is shorter than this.
+            let height = best.wrapping_sub(ago.to_u32())
+            waiting += s.waiting[s.slot(height, b)]
+        }
+        waiting += s.waiting_long[b]
+        if partial < enough / (1.0 - s.decay) { continue }
+        partial = 0.0
+        if confirmed / (total + failed + waiting.to_f64()) < success { continue }
+        found = .Some((b, high))
+        confirmed = 0.0
+        total = 0.0
+        failed = 0.0
+        waiting = 0
+        start_new = true
+    }
+    let (low, top) = found?
+    let half = 0.0
+    for b in low..top + 1 { half += s.count[b] }
+    if half == 0.0 { return .None }
+    half /= 2.0
+    for b in low..top + 1 {
+        if s.count[b] >= half { return .Some(s.rates[b] / s.count[b]) }
+        half -= s.count[b]
+    }
+    .None
+}
+
+/// Over how much time to look back.
+@derive(Copy, Eq, Show)
+pub enum Horizon {
+    Short
+    Medium
+    Long
+}
+
+priv struct Tracked {
+    priv height: u32
+    priv bucket: u64
+}
+
+/// A fee, and the target that it's for if there wasn't enough to tell about the one that was asked for.
+@derive(Copy, Eq, Show)
+pub struct Estimate {
+    /// In satoshis per 1000 virtual bytes.
+    pub rate: i64
+    pub target: u64
+}
+
+pub struct Estimator {
+    // The highest rate in each bucket.
+    priv buckets: Vec<f64>
+    priv short: Stats
+    priv medium: Stats
+    priv long: Stats
+    priv tracked: std.SecureMap<bitcoin.Hash256, Tracked>
+    priv best: u32
+    priv first: u32
+    // What an earlier run saw.
+    priv old_first: u32
+    priv old_best: u32
+}
+
+pub fn Estimator.new() -> Estimator needs { std.sys.Random } fails { std.sys.IoError } {
+    let buckets: Vec<f64> = []
+    let bound = MIN_BUCKET
+    while bound <= MAX_BUCKET {
+        buckets.push(bound)
+        bound *= BUCKET_STEP
+    }
+    buckets.push(TOP_BUCKET)
+    let count = buckets.len()
+    Estimator {
+        buckets
+        short: Stats.new(0.962, 1, 12, count)
+        medium: Stats.new(0.9952, 2, 24, count)
+        long: Stats.new(0.99931, 24, 42, count)
+        tracked: std.SecureMap.new<bitcoin.Hash256, Tracked>()?
+        best: 0
+        first: 0
+        old_first: 0
+        old_best: 0
+    }
+}
+
+priv fn Estimator.bucket_of(e: Estimator, rate: f64) -> u64 {
+    let low: u64 = 0
+    let high = e.buckets.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        if e.buckets[middle] < rate { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Follows a transaction that entered the pool by itself, while the chain is up to date. It must not
+/// depend on others in the pool, because then its own fee doesn't tell when it's mined.
+pub fn Estimator.entered(mut e: Estimator, entry: Entry) {
+    if entry.height != e.best || !entry.parents.is_empty() || e.tracked.contains(entry.txid) { return }
+    let bucket = e.bucket_of(Rate { fee: entry.fee, size: entry.vsize() }.per_thousand().to_f64())
+    e.tracked.insert(entry.txid, Tracked { height: entry.height, bucket })
+    e.short.waiting[e.short.slot(entry.height, bucket)] += 1
+    e.medium.waiting[e.medium.slot(entry.height, bucket)] += 1
+    e.long.waiting[e.long.slot(entry.height, bucket)] += 1
+}
+
+priv fn Estimator.forget(mut e: Estimator, txid: bitcoin.Hash256, mined: bool) -> Option<u64> {
+    let t = e.tracked.remove(txid)?
+    e.short.remove(t.height, e.best, t.bucket, mined)
+    e.medium.remove(t.height, e.best, t.bucket, mined)
+    e.long.remove(t.height, e.best, t.bucket, mined)
+    .Some(t.bucket)
+}
+
+/// Learns from what left the pool without being mined.
+pub fn Estimator.left(mut e: Estimator, removed: [Removed]) {
+    for r in removed { if r.why != .Mined { let _ = e.forget(r.txid, false) } }
+}
+
+/// Learns from a new block at `height`, and what it took from the pool.
+pub fn Estimator.block_connected(mut e: Estimator, height: u32, removed: [Removed]) {
+    // After a reorganization, waits until the chain is as long as it was.
+    if height <= e.best { return }
+    e.best = height
+    e.short.start_block(height)
+    e.medium.start_block(height)
+    e.long.start_block(height)
+    let counted = false
+    for r in removed {
+        if r.why != .Mined { continue }
+        let .Some(bucket) = e.forget(r.txid, true) else { continue }
+        if r.height >= height { continue }
+        let blocks = (height - r.height).to_u64()
+        let rate = Rate { fee: r.fee, size: r.vsize }.per_thousand().to_f64()
+        e.short.record(blocks, rate, bucket)
+        e.medium.record(blocks, rate, bucket)
+        e.long.record(blocks, rate, bucket)
+        counted = true
+    }
+    if e.first == 0 && counted { e.first = height }
+}
+
+priv fn Estimator.span(e: Estimator) -> u32 { if e.first == 0 { 0 } else { e.best - e.first } }
+
+priv fn Estimator.old_span(e: Estimator) -> u32 {
+    if e.old_first == 0 || e.best.wrapping_sub(e.old_best) > OLDEST_HISTORY { 0 } else { e.old_best - e.old_first }
+}
+
+/// The estimate from one horizon alone, or 0 if it can't tell.
+pub fn Estimator.raw(e: Estimator, target: u64, success: f64, horizon: Horizon) -> i64 {
+    let most = match horizon {
+        .Short => e.short.span(),
+        .Medium => e.medium.span(),
+        .Long => e.long.span(),
+    }
+    if target == 0 || target > most { return 0 }
+    let rate = match horizon {
+        .Short => e.short.estimate(target, ENOUGH_TXS_SHORT, success, e.best),
+        .Medium => e.medium.estimate(target, ENOUGH_TXS, success, e.best),
+        .Long => e.long.estimate(target, ENOUGH_TXS, success, e.best),
+    }
+    (rate ?? 0.0).round().to_i64()
+}
+
+priv fn cheaper(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(y) = b else { return a }
+    let .Some(x) = a else { return b }
+    .Some(if y < x { y } else { x })
+}
+
+priv fn dearer(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(y) = b else { return a }
+    let .Some(x) = a else { return b }
+    .Some(if y > x { y } else { x })
+}
+
+/// From the shortest horizon that has the target. A shorter one can lower it, with its longest target.
+priv fn Estimator.combined(e: Estimator, target: u64, success: f64, shorter: bool) -> Option<f64> {
+    let short = e.short.span()
+    let medium = e.medium.span()
+    if target == 0 || target > e.long.span() { return .None }
+    if target <= short { return e.short.estimate(target, ENOUGH_TXS_SHORT, success, e.best) }
+    let rate = if target <= medium {
+        e.medium.estimate(target, ENOUGH_TXS, success, e.best)
+    } else {
+        e.long.estimate(target, ENOUGH_TXS, success, e.best)
+    }
+    if !shorter { return rate }
+    if target > medium { rate = cheaper(rate, e.medium.estimate(medium, ENOUGH_TXS, success, e.best)) }
+    cheaper(rate, e.short.estimate(short, ENOUGH_TXS_SHORT, success, e.best))
+}
+
+/// The fee to be in one of the next `target` blocks. A conservative one doesn't follow short dips.
+pub fn Estimator.estimate(e: Estimator, target: u64, conservative: bool) -> Option<Estimate> {
+    if target == 0 || target > e.long.span() { return .None }
+    let usable = std.num.min(e.long.span(), (std.num.max(e.span(), e.old_span()) / 2).to_u64())
+    let wanted = std.num.min(std.num.max(target, 2), usable)
+    if wanted <= 1 { return .None }
+    let rate = e.combined(wanted / 2, HALF_TARGET_SUCCESS, true)
+    rate = dearer(rate, e.combined(wanted, TARGET_SUCCESS, true))
+    let double = 2 * wanted
+    rate = dearer(rate, e.combined(double, DOUBLE_TARGET_SUCCESS, !conservative))
+    if conservative || rate is .None {
+        if double <= e.short.span() { rate = dearer(rate, e.medium.estimate(double, ENOUGH_TXS, DOUBLE_TARGET_SUCCESS, e.best)) }
+        if double <= e.medium.span() { rate = dearer(rate, e.long.estimate(double, ENOUGH_TXS, DOUBLE_TARGET_SUCCESS, e.best)) }
+    }
+    .Some(Estimate { rate: rate?.round().to_i64(), target: wanted })
+}
+
+priv fn write_list(mut out: std.bytes.Bytes, list: [f64]) {
+    bitcoin.push_size(mut out, list.len())
+    for x in list { out.push_u64_le(x.to_bits()) }
+}
+
+priv fn write_stats(mut out: std.bytes.Bytes, s: Stats) {
+    out.push_u64_le(s.decay.to_bits())
+    out.push_u32_le(s.scale.to_u32())
+    write_list(mut out, s.rates)
+    write_list(mut out, s.count)
+    bitcoin.push_size(mut out, s.periods)
+    for k in 0..s.periods { write_list(mut out, s.confirmed.slice(k * s.buckets, (k + 1) * s.buckets)) }
+    bitcoin.push_size(mut out, s.periods)
+    for k in 0..s.periods { write_list(mut out, s.failed.slice(k * s.buckets, (k + 1) * s.buckets)) }
+}
+
+/// What it knows, in the format of Bitcoin Core's `fee_estimates.dat`. Forgets the transactions that
+/// still wait, so it's for when the program ends.
+pub fn Estimator.finish(mut e: Estimator) -> std.bytes.Bytes {
+    let waiting = e.tracked.keys()
+    for txid in waiting { let _ = e.forget(txid, false) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(FILE_VERSION)
+    out.push_u32_le(e.best)
+    let new = e.span() > e.old_span() / 2
+    out.push_u32_le(if new { e.first } else { e.old_first })
+    out.push_u32_le(if new { e.best } else { e.old_best })
+    write_list(mut out, e.buckets)
+    write_stats(mut out, e.medium)
+    write_stats(mut out, e.short)
+    write_stats(mut out, e.long)
+    out
+}
+
+priv fn read_list(mut d: bitcoin.Decoder, count: u64) -> Vec<f64> fails { bitcoin.DecodeError, BadEstimates } {
+    if d.read_size()? != count { fail BadEstimates {} }
+    let list = Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let x = std.f64.from_bits(d.read_u64()?)
+        // Also refuses what isn't a number.
+        if !(x >= 0.0 && x <= TOP_BUCKET) { fail BadEstimates {} }
+        list.push(x)
+    }
+    list
+}
+
+priv fn read_stats(mut d: bitcoin.Decoder, mut s: Stats) fails { bitcoin.DecodeError, BadEstimates } {
+    if d.read_u64()? != s.decay.to_bits() || d.read_u32()?.to_u64() != s.scale { fail BadEstimates {} }
+    s.rates = read_list(mut d, s.buckets)?
+    s.count = read_list(mut d, s.buckets)?
+    for which in 0..2u64 {
+        if d.read_size()? != s.periods { fail BadEstimates {} }
+        let all: Vec<f64> = []
+        for _ in 0..s.periods { all.append_copy(read_list(mut d, s.buckets)?) }
+        if which == 0 { s.confirmed = all } else { s.failed = all }
+    }
+}
+
+/// The file isn't one that [[Estimator.finish]] wrote.
+pub struct BadEstimates {}
+
+/// Goes on from what [[Estimator.finish]] gave.
+pub fn Estimator.load(mut e: Estimator, bytes: [u8]) fails { bitcoin.DecodeError, BadEstimates } {
+    let d = bitcoin.Decoder.new(bytes)
+    if d.read_u32()? != FILE_VERSION { fail BadEstimates {} }
+    let best = d.read_u32()?
+    let old_first = d.read_u32()?
+    let old_best = d.read_u32()?
+    if old_first > old_best || old_best > best { fail BadEstimates {} }
+    let buckets = read_list(mut d, e.buckets.len())?
+    for i in 0..buckets.len() { if buckets[i] != e.buckets[i] { fail BadEstimates {} } }
+    let medium = Stats.new(e.medium.decay, e.medium.scale, e.medium.periods, e.medium.buckets)
+    let short = Stats.new(e.short.decay, e.short.scale, e.short.periods, e.short.buckets)
+    let long = Stats.new(e.long.decay, e.long.scale, e.long.periods, e.long.buckets)
+    read_stats(mut d, mut medium)?
+    read_stats(mut d, mut short)?
+    read_stats(mut d, mut long)?
+    e.medium = medium
+    e.short = short
+    e.long = long
+    e.best = best
+    e.old_first = old_first
+    e.old_best = old_best
+}

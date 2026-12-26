@@ -1,0 +1,88 @@
+namespace mempool
+
+/// A fee and the size it pays for, in any unit of size. Compares by fee per size, exactly.
+@derive(Copy)
+pub struct Rate {
+    pub fee: i64
+    pub size: i64
+}
+
+pub const Rate.ZERO: Rate = Rate { fee: 0, size: 0 }
+
+/// Division that rounds down, also below zero.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Which of two rates is higher. Both sizes must be positive. The products could be over 64 bits, so
+/// this compares whole parts and then what's left.
+pub fn Rate.compare(a: Rate, b: Rate) -> Ordering {
+    let x = floor_div(a.fee, a.size)
+    let y = floor_div(b.fee, b.size)
+    if x != y { return x.cmp(y) }
+    ((a.fee - x * a.size) * b.size).cmp((b.fee - y * b.size) * a.size)
+}
+
+pub fn Rate.is_over(a: Rate, b: Rate) -> bool { a.compare(b) == Ordering.Greater }
+
+pub fn Rate.plus(a: Rate, b: Rate) -> Rate { Rate { fee: a.fee + b.fee, size: a.size + b.size } }
+
+pub fn Rate.minus(a: Rate, b: Rate) -> Rate { Rate { fee: a.fee - b.fee, size: a.size - b.size } }
+
+/// The fee per thousand units, rounded down.
+pub fn Rate.per_thousand(r: Rate) -> i64 {
+    if r.size == 0 { return 0 }
+    let whole = floor_div(r.fee, r.size)
+    whole * 1000 + (r.fee - whole * r.size) * 1000 / r.size
+}
+
+/// The fee for `size` bytes at `rate` satoshis per thousand bytes, rounded up.
+pub fn fee_at(rate: i64, size: i64) -> i64 {
+    let whole = floor_div(rate, 1000)
+    whole * size + ((rate - whole * 1000) * size + 999) / 1000
+}
+
+/// How two ways to fill blocks compare.
+@derive(Copy, Eq, Show)
+pub enum DiagramOrder {
+    Same
+    FirstBetter
+    SecondBetter
+    /// Each one is better at some size.
+    Mixed
+}
+
+/// Compares the total fee that two lists of chunks give for every possible size (Bitcoin Core's
+/// `CompareChunks`). Each list goes from the highest rate to the lowest.
+pub fn compare_diagrams(a: [Rate], b: [Rate]) -> DiagramOrder {
+    let at: [u64; 2] = [0, 0]
+    let total: [Rate; 2] = [Rate.ZERO, Rate.ZERO]
+    let better: [bool; 2] = [false, false]
+    while at[0] < a.len() || at[1] < b.len() {
+        let done_a = at[0] == a.len()
+        let done_b = at[1] == b.len()
+        let next_a = if done_a { total[0] } else { total[0].plus(a[at[0]]) }
+        let next_b = if done_b { total[1] } else { total[1].plus(b[at[1]]) }
+        // The side whose next point comes first. The other side's line passes over or under that point.
+        let side: u64 = if done_a || (!done_b && next_a.size > next_b.size) { 1 } else { 0 }
+        let other = 1 - side
+        let point = if side == 0 { next_a } else { next_b }
+        let far = if side == 0 { next_b } else { next_a }
+        let slope = point.minus(total[other])
+        let line = if done_a || done_b { Rate { fee: 0, size: 1 } } else { far.minus(total[other]) }
+        match slope.compare(line) {
+            .Greater => { better[side] = true }
+            .Less => { better[other] = true }
+            .Equal => {}
+        }
+        if !done_a && !done_b && far.size == point.size {
+            total[other] = far
+            at[other] += 1
+        }
+        total[side] = point
+        at[side] += 1
+        if better[0] && better[1] { return .Mixed }
+    }
+    if better[0] { .FirstBetter } else if better[1] { .SecondBetter } else { .Same }
+}

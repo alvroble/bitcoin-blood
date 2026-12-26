@@ -1,0 +1,233 @@
+/// The rules for a transaction by itself. They aren't about what's valid in a block, but about what's
+/// worth passing on (Bitcoin Core's `src/policy`).
+namespace mempool
+
+priv const MAX_TX_WEIGHT: u64 = 400_000
+priv const MIN_TX_SIZE: u64 = 65
+priv const MAX_SCRIPT_SIG: u64 = 1650
+/// The most signature operations in a transaction, in witness units.
+priv const MAX_SIGOPS_COST: u64 = bitcoin.MAX_BLOCK_SIGOPS_COST / 5
+priv const MAX_LEGACY_SIGOPS: u64 = 2500
+priv const MAX_P2SH_SIGOPS: u64 = 15
+priv const WEIGHT_PER_SIGOP: u64 = 20
+priv const MAX_DUST_OUTPUTS: u64 = 1
+priv const DUST_RATE: i64 = 3000
+priv const MAX_WITNESS_ITEMS: u64 = 100
+priv const MAX_WITNESS_ITEM: u64 = 80
+priv const MAX_WITNESS_SCRIPT: u64 = 3600
+priv const MAX_DATA: u64 = MAX_TX_WEIGHT / bitcoin.WITNESS_SCALE
+priv const ANNEX_TAG: u8 = 0x50
+priv const TAPSCRIPT_LEAF: u8 = 0xc0
+// For `MAX_STACK_SIZE` see the interpreter: a script can't have more items at once.
+
+/// What kind of output a script makes.
+@derive(Copy, Eq, Show)
+pub enum ScriptKind {
+    Unknown
+    Anchor
+    Key
+    KeyHash
+    ScriptHash
+    /// With how many signatures it needs, out of how many keys.
+    Multisig { needed: u64, keys: u64 }
+    Data
+    WitnessKeyHash
+    WitnessScriptHash
+    Taproot
+    WitnessUnknown
+}
+
+priv fn is_key(data: [u8]) -> bool {
+    if data.is_empty() { return false }
+    match data[0] {
+        2 | 3 => data.len() == 33,
+        4 | 6 | 7 => data.len() == 65,
+        _ => false,
+    }
+}
+
+pub fn is_anchor(s: [u8]) -> bool { s.len() == 4 && s[0] == 0x51 && s[1] == 2 && s[2] == 0x4e && s[3] == 0x73 }
+
+/// Tells the standard kinds of output apart (Bitcoin Core's `Solver`).
+pub fn script_kind(s: [u8]) -> ScriptKind {
+    let len = s.len()
+    if script.is_p2sh(s) { return .ScriptHash }
+    if script.witness_version(s) is .Some(version) {
+        let program = len - 2
+        if version == 0 { return if program == 20 { .WitnessKeyHash } else if program == 32 { .WitnessScriptHash } else { .Unknown } }
+        if version == 1 && program == 32 { return .Taproot }
+        return if is_anchor(s) { .Anchor } else { .WitnessUnknown }
+    }
+    if len >= 1 && s[0] == script.OP_RETURN && script.is_push_only(s[1..len]) { return .Data }
+    if (len == 35 || len == 67) && s[len - 1] == script.OP_CHECKSIG && s[0].to_u64() == len - 2 && is_key(s[1..len - 1]) { return .Key }
+    if len == 25 && s[0] == script.OP_DUP && s[1] == script.OP_HASH160 && s[2] == 20 && s[23] == script.OP_EQUALVERIFY && s[24] == script.OP_CHECKSIG {
+        return .KeyHash
+    }
+    multisig_kind(s) ?? .Unknown
+}
+
+/// A number of signatures or keys in a multisig script, between 1 and 20.
+priv fn small_count(s: [u8], ins: script.Instruction) -> Option<u64> {
+    if ins.op >= script.OP_1 && ins.op <= script.OP_16 { return .Some((ins.op - script.OP_1 + 1).to_u64()) }
+    // 17 to 20 need a push of one byte. Smaller numbers would have a shorter form.
+    if ins.op != 1 || ins.end - ins.start != 1 { return .None }
+    let n = s[ins.start].to_u64()
+    if n >= 17 && n <= 20 { .Some(n) } else { .None }
+}
+
+priv fn multisig_kind(s: [u8]) -> Option<ScriptKind> {
+    if s.is_empty() || s[s.len() - 1] != script.OP_CHECKMULTISIG { return .None }
+    let at: u64 = 0
+    let first = script.next_instruction(s, mut at)?
+    let needed = small_count(s, first)?
+    let keys: u64 = 0
+    loop {
+        let ins = script.next_instruction(s, mut at)?
+        if is_key(s[ins.start..ins.end]) {
+            keys += 1
+            continue
+        }
+        let count = small_count(s, ins)?
+        if count != keys || count < needed || at + 1 != s.len() { return .None }
+        return .Some(.Multisig { needed, keys })
+    }
+}
+
+/// Whether an output is worth less than what it costs to spend.
+pub fn is_dust(output: bitcoin.TxOut) -> bool {
+    if chain.is_unspendable(output.script_pubkey) { return false }
+    let len = output.script_pubkey.len()
+    let size = 8 + bitcoin.size_len(len) + len
+    size += if script.witness_version(output.script_pubkey) is .Some(_) { 67 } else { 148 }
+    output.value < fee_at(DUST_RATE, size.to_i64())
+}
+
+pub fn dust_count(tx: bitcoin.Tx) -> u64 {
+    let count: u64 = 0
+    for output in tx.outputs { if is_dust(output) { count += 1 } }
+    count
+}
+
+/// Bitcoin Core's name for what isn't standard in a transaction, looking at it alone.
+pub fn nonstandard_reason(tx: bitcoin.Tx) -> Option<str> {
+    if tx.version < 1 || tx.version > 3 { return .Some("version") }
+    if tx.weight() > MAX_TX_WEIGHT { return .Some("tx-size") }
+    for input in tx.inputs {
+        if input.script_sig.len() > MAX_SCRIPT_SIG { return .Some("scriptsig-size") }
+        if !script.is_push_only(input.script_sig) { return .Some("scriptsig-not-pushonly") }
+    }
+    let data_left = MAX_DATA
+    for output in tx.outputs {
+        match script_kind(output.script_pubkey) {
+            .Unknown => return .Some("scriptpubkey"),
+            .Multisig { keys, .. } => { if keys > 3 { return .Some("scriptpubkey") } }
+            .Data => {
+                let size = output.script_pubkey.len()
+                if size > data_left { return .Some("datacarrier") }
+                data_left -= size
+            }
+            _ => {}
+        }
+    }
+    if dust_count(tx) > MAX_DUST_OUTPUTS { return .Some("dust") }
+    .None
+}
+
+/// What a script that only pushes leaves on the stack, or `.None` if running it fails.
+priv fn pushed_items(s: [u8]) -> Option<Vec<Vec<u8>>> {
+    let items: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let ins = script.next_instruction(s, mut at)?
+        if ins.op == script.OP_RESERVED || ins.op > script.OP_16 { return .None }
+        if ins.op <= script.OP_PUSHDATA4 {
+            if ins.end - ins.start > script.MAX_ITEM_SIZE { return .None }
+            items.push(s[ins.start..ins.end].to_vec())
+        } else if ins.op == script.OP_1NEGATE {
+            items.push([0x81])
+        } else {
+            items.push([ins.op - script.OP_1 + 1])
+        }
+        if items.len() > script.MAX_STACK_SIZE { return .None }
+    }
+    .Some(items)
+}
+
+/// The script inside a P2SH input, if there is one.
+priv fn redeem_script(script_sig: [u8]) -> Option<Vec<u8>> {
+    let items = pushed_items(script_sig)?
+    if items.is_empty() { return .None }
+    .Some(items[items.len() - 1].clone())
+}
+
+/// Whether the outputs that a transaction spends are of kinds we know and cheap to check.
+pub fn inputs_are_standard(tx: bitcoin.Tx, spent: [chain.Coin]) -> bool {
+    let sigops: u64 = 0
+    for i in 0..tx.inputs.len() {
+        let output: [u8] = spent[i].output.script_pubkey
+        sigops += script.count_sigops(tx.inputs[i].script_sig)
+        sigops += if script.is_p2sh(output) { script.p2sh_sigops(tx.inputs[i].script_sig, output) } else { script.count_sigops(output) }
+        if sigops > MAX_LEGACY_SIGOPS { return false }
+    }
+    for i in 0..tx.inputs.len() {
+        match script_kind(spent[i].output.script_pubkey) {
+            .Unknown | .WitnessUnknown => return false,
+            .ScriptHash => {
+                let .Some(redeem) = redeem_script(tx.inputs[i].script_sig) else { return false }
+                if script.count_sigops(redeem) > MAX_P2SH_SIGOPS { return false }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether the witnesses are within the usual sizes.
+pub fn witness_is_standard(tx: bitcoin.Tx, spent: [chain.Coin]) -> bool {
+    for i in 0..tx.inputs.len() {
+        let stack: [Vec<u8>] = tx.inputs[i].witness
+        if stack.is_empty() { continue }
+        let output = spent[i].output.script_pubkey.clone()
+        if is_anchor(output) { return false }
+        let nested = script.is_p2sh(output)
+        if nested {
+            let .Some(redeem) = redeem_script(tx.inputs[i].script_sig) else { return false }
+            output = redeem
+        }
+        let .Some(version) = script.witness_version(output) else { return false }
+        let program = output.len() - 2
+        let last = stack.len() - 1
+        if version == 0 && program == 32 {
+            if last > MAX_WITNESS_ITEMS || stack[last].len() > MAX_WITNESS_SCRIPT { return false }
+            for k in 0..last { if stack[k].len() > MAX_WITNESS_ITEM { return false } }
+        }
+        if version == 1 && program == 32 && !nested && stack.len() >= 2 {
+            if stack[last].is_empty() || stack[last][0] == ANNEX_TAG { return false }
+            if stack[last][0] & 0xfe == TAPSCRIPT_LEAF {
+                for k in 0..last - 1 { if stack[k].len() > MAX_WITNESS_ITEM { return false } }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the transaction needs a witness. If one is missing, someone may have taken it off.
+priv fn spends_witness(tx: bitcoin.Tx, spent: [chain.Coin]) -> bool {
+    for i in 0..tx.inputs.len() {
+        let output: [u8] = spent[i].output.script_pubkey
+        if script.witness_version(output) is .Some(_) && !is_anchor(output) { return true }
+        if script.is_p2sh(output) {
+            let .Some(redeem) = redeem_script(tx.inputs[i].script_sig) else { continue }
+            if script.witness_version(redeem) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// The weight for fees: a transaction with many signature operations counts as a larger one.
+pub fn adjusted_weight(weight: u64, sigops_cost: u64) -> i64 {
+    std.num.max(weight, sigops_cost * WEIGHT_PER_SIGOP).to_i64()
+}
+
+/// Rounds a weight up to virtual bytes.
+pub fn vsize_of(weight: i64) -> i64 { (weight + 3) / 4 }

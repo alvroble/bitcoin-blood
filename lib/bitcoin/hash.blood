@@ -9,6 +9,12 @@ pub struct Hash256 {
 
 pub const Hash256.ZERO: Hash256 = Hash256 { bytes: [0; 32] }
 
+/// For a `std.SecureMap`, when the hash is of something that anyone can choose.
+impl std.SipHash for Hash256 {
+    @inline
+    fn sip_hash(h: Self, key: std.crypto.SipKey) -> u64 { key.hash13(h.bytes) }
+}
+
 impl std.Show for Hash256 {
     fn show(h: Self, mut s: str) {
         let shown: [u8; 32] = [0; 32]

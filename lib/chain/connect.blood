@@ -61,7 +61,23 @@ priv fn undo_txs(
     clean
 }
 
-/// The coins that `tx` spends and its fee (Bitcoin Core's `CheckTxInputs`).
+/// The fee of a transaction in a block at `height` that spends these coins, which are in the order of
+/// its inputs (Bitcoin Core's `CheckTxInputs`).
+pub fn check_spent(tx: bitcoin.Tx, spent: [Coin], height: u32) -> i64 fails { bitcoin.Reject } {
+    let total: i64 = 0
+    for coin in spent {
+        if coin.coinbase && height - coin.height < COINBASE_MATURITY { fail .ImmatureCoinbase }
+        // Neither can happen with outputs that passed `check_tx`, but nothing after this looks again.
+        if coin.output.value < 0 || coin.output.value > bitcoin.MAX_MONEY { fail .InputValuesOutOfRange }
+        total += coin.output.value
+        if total > bitcoin.MAX_MONEY { fail .InputValuesOutOfRange }
+    }
+    for output in tx.outputs { total -= output.value }
+    if total < 0 { fail .InputsBelowOutputs }
+    total
+}
+
+/// The coins that `tx` spends and its fee.
 priv fn check_inputs(
     mut coins: Coins,
     mut db: kv.KvDb,
@@ -73,21 +89,12 @@ priv fn check_inputs(
         let .Some(coin) = find_coin(mut coins, mut db, input.prevout)? else { fail rule(.InputsMissing) }
         spent.push(coin)
     }
-    let total: i64 = 0
-    for coin in spent {
-        if coin.coinbase && height - coin.height < COINBASE_MATURITY { fail rule(.ImmatureCoinbase) }
-        // Neither can happen with outputs that passed `check_tx`, but nothing after this looks again.
-        if coin.output.value < 0 || coin.output.value > bitcoin.MAX_MONEY { fail rule(.InputValuesOutOfRange) }
-        total += coin.output.value
-        if total > bitcoin.MAX_MONEY { fail rule(.InputValuesOutOfRange) }
-    }
-    for output in tx.outputs { total -= output.value }
-    if total < 0 { fail rule(.InputsBelowOutputs) }
-    (spent, total)
+    let fee = check_spent(tx, spent, height) catch { e => fail rule(e) }
+    (spent, fee)
 }
 
 /// What the signature operations of a transaction cost, in witness units.
-priv fn sigops_cost(tx: bitcoin.Tx, spent: [Coin], flags: script.Flags) -> u64 {
+pub fn sigops_cost(tx: bitcoin.Tx, spent: [Coin], flags: script.Flags) -> u64 {
     let legacy: u64 = 0
     for input in tx.inputs { legacy += bitcoin.legacy_sigops(input.script_sig) }
     for output in tx.outputs { legacy += bitcoin.legacy_sigops(output.script_pubkey) }
