@@ -1,0 +1,509 @@
+namespace p2p
+
+priv const LISTENER: u64 = 1 << 62
+priv const CONNECT_TIMEOUT: i64 = 5 * SECOND
+priv const DIAL_INTERVAL: i64 = 500
+priv const RETRY_INTERVAL: i64 = 5 * SECOND
+priv const SEEDS_INTERVAL: i64 = 5 * MIN_MS
+priv const READ_SIZE: u64 = 256 * 1024
+// Stop reading from a peer that doesn't read what we send, once it has this much waiting.
+priv const MAX_OUTPUT: u64 = 1_000_000
+// How long to connect blocks before looking at the network again.
+priv const WORK_SLICE: i64 = 100
+priv const BLOCKS_PER_STEP: u64 = 8
+
+/// How a [[Server]] uses the network.
+pub struct ServerOptions {
+    /// Where to accept connections.
+    pub listen: Vec<Address> = []
+    /// Nodes to stay connected to.
+    pub connect: Vec<Address> = []
+    /// Encrypt connections with nodes that can (BIP324).
+    pub encrypt: bool = true
+}
+
+priv struct Connection {
+    priv id: u64
+    priv fd: i32
+    priv address: Address
+    priv kind: Kind
+    priv transport: Transport
+    // Until the other side accepts.
+    priv is_dialing: bool
+    priv started: i64
+    // Whether `transport` may hold messages that the node hasn't taken.
+    priv has_input: bool
+    // Whether the node still owes answers to requests.
+    priv has_requests: bool
+    // Send what's left and close.
+    priv is_closing: bool
+    priv is_dead: bool
+    priv watches: std.sys.Interest
+}
+
+/// The network connections of a [[Node]].
+pub struct Server {
+    priv options: ServerOptions
+    priv magic: [u8; 4]
+    priv poller: std.sys.Poller
+    priv listeners: Vec<i32>
+    priv connections: Vec<Connection>
+    priv next_id: u64
+    priv events: Vec<std.sys.PollEvent>
+    // Nodes that didn't understand the encryption, to connect to without it.
+    priv plain: Vec<Dial>
+    priv next_dial: i64
+    priv next_retry: i64
+    priv next_seeds: i64
+    priv next_tick: i64
+    priv last_real: u64
+    priv ms: i64
+}
+
+/// Opens the listening sockets.
+pub fn Server.open(
+    move options: ServerOptions,
+    magic: [u8; 4],
+) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let s = Server {
+        options
+        magic
+        poller: std.sys.Poll.open()?
+        listeners: []
+        connections: []
+        next_id: 1
+        events: []
+        plain: []
+        next_dial: 0
+        next_retry: 0
+        next_seeds: 0
+        next_tick: 0
+        last_real: std.sys.Clock.now()
+        ms: 0
+    }
+    for k in 0..s.options.listen.len() {
+        let address = s.options.listen[k]
+        // An IPv6 socket would also take the IPv4 port on some systems.
+        let only: Option<bool> = if address.family() == Family.V6 { .Some(true) } else { .None }
+        let opened = try std.sys.Net.listen(address.to_socket(), std.sys.ListenOptions { v6_only: only })
+        match move opened {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let raw = std.os.into_raw(move fd)
+                s.listeners.push(raw)
+                std.sys.Poll.register(mut s.poller, raw, std.sys.Token { raw: LISTENER + k }, std.sys.Interest.of(.Readable))?
+            }
+            .Err(e) => {
+                s.close()
+                fail e
+            }
+        }
+    }
+    s
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// The port of the first listening socket.
+pub fn Server.port(s: Server) -> Option<u16> needs { std.sys.Net } {
+    if s.listeners.is_empty() { return .None }
+    let fd = std.os.from_raw(s.listeners[0])
+    let port = try std.sys.Net.local_port(fd)
+    let _ = std.os.into_raw(move fd)
+    port.ok()
+}
+
+/// Closes every socket.
+pub fn Server.close(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    for c in s.connections { close_raw(c.fd) }
+    for fd in s.listeners { close_raw(fd) }
+    s.connections = []
+    s.listeners = []
+    let _ = try std.sys.Poll.close(mut s.poller)
+}
+
+/// The time. Long pauses while we validate or save don't count as waiting for a peer.
+pub fn Server.now(mut s: Server) -> Now needs { std.sys.Clock } {
+    let real = std.sys.Clock.now()
+    let passed = ((real - s.last_real) / 1_000_000).to_i64()
+    if passed > 0 {
+        s.last_real += passed.to_u64() * 1_000_000
+        s.ms += std.num.min(passed, SECOND)
+    }
+    Now { wall: std.sys.Clock.wall().ns / 1_000_000_000, ms: s.ms }
+}
+
+priv fn interest_of(read: bool, write: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if read { i = i.with(.Readable) }
+    if write { i = i.with(.Writable) }
+    i
+}
+
+/// The C function that says who is at the other end of a socket. `std` only has it for IPv4.
+pub shareable extern service Sockets {
+    priv fn getpeername(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 = "getpeername";
+}
+
+priv fn remote_address(fd: i32) -> Address needs { Sockets } {
+    let raw: [u8; 28] = [0; 28]
+    let len: [u32; 1] = [28]
+    if Sockets.getpeername(fd, mut raw, mut len) != 0 { return Address.NONE }
+    let port = (raw[2].to_u16() << 8) | raw[3].to_u16()
+    // The length says which kind of address it is on every system.
+    if len[0] == 16 { return Address.v4(raw[4], raw[5], raw[6], raw[7], port) }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16u64 { ip[i] = raw[8 + i] }
+    Address { ip, port }
+}
+
+/// Starts to track a connected or connecting socket.
+priv fn Server.track(
+    mut s: Server,
+    fd: i32,
+    address: Address,
+    kind: Kind,
+    move transport: Option<Transport>,
+    is_dialing: bool,
+    now: Now,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(ready) = move transport else {
+        close_raw(fd)
+        return .None
+    }
+    let id = s.next_id
+    s.next_id += 1
+    let watches = interest_of(!is_dialing, is_dialing)
+    if (try std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: id }, watches)) is .Err(_) {
+        close_raw(fd)
+        return .None
+    }
+    s.connections.push(Connection {
+        id
+        fd
+        address
+        kind
+        transport: ready
+        is_dialing
+        started: now.ms
+        has_input: false
+        has_requests: false
+        is_closing: false
+        is_dead: false
+        watches
+    })
+    .Some(id)
+}
+
+priv fn Server.accept_all(
+    mut s: Server,
+    mut n: Node,
+    listener: i32,
+    now: Now,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native, Sockets } {
+    // A limit, so that a flood of connections can't keep us here.
+    for _ in 0..32u64 {
+        let l = std.os.from_raw(listener)
+        let next = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                let address = remote_address(raw)
+                if !n.make_room(address, now) {
+                    close_raw(raw)
+                    continue
+                }
+                let transport = (try Transport.incoming(s.magic)).ok()
+                if s.track(raw, address, .Inbound, move transport, false, now) is .Some(id) { n.connected(id, address, .Inbound, now) }
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Starts a connection.
+priv fn Server.dial(
+    mut s: Server,
+    mut n: Node,
+    dial: Dial,
+    encrypt: bool,
+    now: Now,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native } {
+    let transport: Option<Transport> = if encrypt { (try Transport.encrypted(s.magic)).ok() } else { .Some(Transport.plain(s.magic)) }
+    match move try std.sys.Net.connect_start(dial.address.to_socket()) {
+        .Ok(.Connected { fd }) => {
+            let raw = std.os.into_raw(move fd)
+            if s.track(raw, dial.address, dial.kind, move transport, false, now) is .Some(id) { n.connected(id, dial.address, dial.kind, now) }
+        }
+        .Ok(.InProgress { fd }) => {
+            let _ = s.track(std.os.into_raw(move fd), dial.address, dial.kind, move transport, true, now)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn Server.find(s: Server, id: u64) -> Option<u64> {
+    for k in 0..s.connections.len() { if s.connections[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// A socket is closed for good. Tells the node, and tries again without encryption if that was the problem.
+priv fn Server.lost(mut s: Server, mut n: Node, k: u64, now: Now) {
+    if s.connections[k].is_dead { return }
+    s.connections[k].is_dead = true
+    let dialed = s.connections[k].kind != Kind.Inbound && !s.connections[k].is_dialing
+    let t = s.connections[k].transport
+    // An older node hangs up when it sees bytes that aren't a version message.
+    if dialed && !s.connections[k].is_closing && t.is_encrypted() && !t.heard {
+        s.plain.push(Dial { address: s.connections[k].address, kind: s.connections[k].kind })
+    }
+    if !s.connections[k].is_closing { n.disconnected(s.connections[k].id, now) }
+}
+
+priv fn Server.read(mut s: Server, mut n: Node, k: u64, now: Now) needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.connections[k].fd)
+    let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let got = try std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => s.lost(mut n, k, now),
+        .Ok(_) => {
+            s.connections[k].transport.receive(buffer)
+            s.connections[k].has_input = true
+        }
+        .Err(e) => { if !is_temporary(e) { s.lost(mut n, k, now) } }
+    }
+}
+
+priv fn is_temporary(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Gives a peer's messages to the node, until it has enough to do.
+priv fn Server.take_messages(
+    mut s: Server,
+    mut n: Node,
+    k: u64,
+    now: Now,
+) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let id = s.connections[k].id
+    loop {
+        if s.connections[k].is_closing || s.connections[k].is_dead {
+            s.connections[k].has_input = false
+            return
+        }
+        if n.is_busy(id) || s.connections[k].transport.output.len() > MAX_OUTPUT { return }
+        match try s.connections[k].transport.next() {
+            .Ok(.Some(envelope)) => {
+                n.receive(id, envelope, now)?
+                s.deliver(mut n)
+            }
+            .Ok(.None) => {
+                s.connections[k].has_input = false
+                return
+            }
+            .Err(e) => {
+                s.connections[k].has_input = false
+                n.events.push("closed ${s.connections[k].address}: $e")
+                n.disconnected(id, now)
+                s.connections[k].is_closing = true
+                return
+            }
+        }
+    }
+}
+
+/// Hands the node's messages to the connections.
+priv fn Server.deliver(mut s: Server, mut n: Node) {
+    if n.output.is_empty() { return }
+    for item in std.mem.replace(mut n.output, []) {
+        match item {
+            .Send { peer, command, payload } => {
+                if s.find(peer) is .Some(k) { s.connections[k].transport.send(command, payload) }
+            }
+            .Disconnect { peer, why } => {
+                if s.find(peer) is .Some(k) {
+                    s.connections[k].is_closing = true
+                    n.events.push("dropped ${s.connections[k].address}: $why")
+                }
+            }
+        }
+    }
+}
+
+/// Writes as much as the socket takes.
+priv fn Server.flush(mut s: Server, mut n: Node, k: u64, now: Now) needs { std.sys.Net } {
+    if s.connections[k].is_dead || s.connections[k].is_dialing { return }
+    let total = s.connections[k].transport.output.len()
+    let sent: u64 = 0
+    let fd = std.os.from_raw(s.connections[k].fd)
+    let failed = false
+    while sent < total {
+        match try std.sys.Net.send_from(fd, s.connections[k].transport.output, sent) {
+            .Ok(count) => { sent += count }
+            .Err(e) => {
+                failed = !is_temporary(e)
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    s.connections[k].transport.output.consume(sent)
+    if failed { s.lost(mut n, k, now) } else if s.connections[k].is_closing { s.connections[k].is_dead = true }
+}
+
+/// Watches each socket for what we can use, and forgets the closed ones.
+priv fn Server.sweep(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let k = s.connections.len()
+    while k > 0 {
+        k -= 1
+        let fd = s.connections[k].fd
+        if s.connections[k].is_dead {
+            let _ = try std.sys.Poll.deregister(mut s.poller, fd)
+            close_raw(fd)
+            let _ = try s.connections.remove(k)
+            continue
+        }
+        let waiting = s.connections[k].transport.output.len()
+        let is_dialing = s.connections[k].is_dialing
+        let read = !is_dialing && !s.connections[k].has_input && waiting <= MAX_OUTPUT
+        let wants = interest_of(read, is_dialing || waiting > 0)
+        if wants == s.connections[k].watches { continue }
+        let _ = try std.sys.Poll.modify(mut s.poller, fd, std.sys.Token { raw: s.connections[k].id }, wants)
+        s.connections[k].watches = wants
+    }
+}
+
+priv fn Server.handle_event(
+    mut s: Server,
+    mut n: Node,
+    event: std.sys.PollEvent,
+    now: Now,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native, Sockets } {
+    if event.token.raw >= LISTENER {
+        s.accept_all(mut n, s.listeners[event.token.raw - LISTENER], now)
+        return
+    }
+    let .Some(k) = s.find(event.token.raw) else { return }
+    if s.connections[k].is_dialing {
+        let fd = std.os.from_raw(s.connections[k].fd)
+        let done = try std.sys.Net.connect_finish(fd)
+        let _ = std.os.into_raw(move fd)
+        if done is .Err(_) {
+            s.connections[k].is_dead = true
+            return
+        }
+        s.connections[k].is_dialing = false
+        n.connected(s.connections[k].id, s.connections[k].address, s.connections[k].kind, now)
+        return
+    }
+    if event.readable || event.hangup || event.error { s.read(mut n, k, now) }
+}
+
+priv fn Server.dial_more(
+    mut s: Server,
+    mut n: Node,
+    now: Now,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, secp.Native } {
+    for dial in std.mem.replace(mut s.plain, []) { s.dial(mut n, dial, false, now) }
+    for k in 0..s.connections.len() {
+        if s.connections[k].is_dialing && now.ms - s.connections[k].started > CONNECT_TIMEOUT { s.connections[k].is_dead = true }
+    }
+    if now.ms >= s.next_retry {
+        s.next_retry = now.ms + RETRY_INTERVAL
+        for address in s.options.connect.clone() {
+            let open = false
+            for c in s.connections { if c.address == address && c.kind == Kind.Manual { open = true } }
+            if !open { s.dial(mut n, Dial { address, kind: .Manual }, s.options.encrypt, now) }
+        }
+    }
+    if n.needs_seeds() && now.ms >= s.next_seeds {
+        s.next_seeds = now.ms + SEEDS_INTERVAL
+        ask_seeds(mut n, now)
+    }
+    if now.ms < s.next_dial { return }
+    s.next_dial = now.ms + DIAL_INTERVAL
+    let pending: Vec<Dial> = []
+    for c in s.connections { if c.is_dialing { pending.push(Dial { address: c.address, kind: c.kind }) } }
+    let .Some(dial) = n.next_dial(pending, now) else { return }
+    let offers = if n.book.find(dial.address) is .Some(known) { known.services & NODE_P2P_V2 != 0 } else { false }
+    s.dial(mut n, dial, s.options.encrypt && offers, now)
+}
+
+/// Asks the DNS seeds for nodes that have the whole chain with witness data.
+priv fn ask_seeds(mut n: Node, now: Now) needs { std.sys.Dns } {
+    let port = n.chain.params.port
+    for k in 0..n.chain.params.dns_seeds.len() {
+        let seed = n.chain.params.dns_seeds[k].clone()
+        let .Ok(hosts) = try std.sys.Dns.resolve("x9.$seed") else {
+            n.events.push("no answer from $seed")
+            continue
+        }
+        // Each seed counts as one source, so none can fill the book.
+        let source = Address { ip: [0xfd, 0, 0, 0, k.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port }
+        let added: u64 = 0
+        for host in hosts {
+            let .Some(address) = Address.parse(host, port) else { continue }
+            let entry = PeerAddress { address, services: NODE_NETWORK | NODE_WITNESS, time: (now.wall - 3 * DAY).to_u32() }
+            if n.book.add(entry, source, now.wall) { added += 1 }
+        }
+        n.events.push("$added addresses from $seed")
+    }
+}
+
+/// Moves everything forward once. Waits at most `max_wait` milliseconds if there is nothing to do.
+pub fn Server.step(
+    mut s: Server,
+    mut n: Node,
+    max_wait: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, secp.Native, Sockets } fails { chain.ChainError } {
+    let is_busy = n.has_work
+    for c in s.connections {
+        if c.has_input && !n.is_busy(c.id) && c.transport.output.len() <= MAX_OUTPUT { is_busy = true }
+        if c.has_requests && c.transport.output.len() <= MAX_OUTPUT { is_busy = true }
+    }
+    let events = std.mem.replace(mut s.events, [])
+    let _ = try std.sys.Poll.wait(mut s.poller, mut events, .Some(if is_busy { 0 } else { max_wait * 1_000_000 }))
+    let now = s.now()
+    for event in events { s.handle_event(mut n, event, now) }
+    s.events = move events
+    s.deliver(mut n)
+
+    for k in 0..s.connections.len() {
+        if s.connections[k].has_input { s.take_messages(mut n, k, now)? }
+    }
+    for k in 0..s.connections.len() {
+        if s.connections[k].is_closing || s.connections[k].is_dead { continue }
+        s.connections[k].has_requests = false
+        while n.is_busy(s.connections[k].id) {
+            if s.connections[k].transport.output.len() > MAX_OUTPUT {
+                s.connections[k].has_requests = true
+                break
+            }
+            let _ = n.serve(s.connections[k].id, now)?
+            s.deliver(mut n)
+        }
+    }
+
+    let started = s.now().ms
+    while n.has_work {
+        n.connect_blocks(BLOCKS_PER_STEP, now)?
+        if s.now().ms - started >= WORK_SLICE { break }
+    }
+    if now.ms >= s.next_tick || !events_are_quiet(s) {
+        s.next_tick = now.ms + SECOND
+        n.tick(now)
+    }
+    s.dial_more(mut n, now)
+    s.deliver(mut n)
+    for k in 0..s.connections.len() { s.flush(mut n, k, now) }
+    s.sweep()
+}
+
+/// Whether the last wait brought nothing.
+priv fn events_are_quiet(s: Server) -> bool { s.events.is_empty() }

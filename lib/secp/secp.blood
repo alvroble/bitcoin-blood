@@ -1,11 +1,13 @@
 namespace secp
 
-/// The four C functions in `shim.c`. Wire it with `provide { secp.Native }` in a `main` or a test.
+/// The C functions in `shim.c`. Wire it with `provide { secp.Native }` in a `main` or a test.
 pub shareable extern service Native {
     priv fn ecdsa_verify(@ptr sig64: [u8], @ptr hash32: [u8], key: [u8]) -> i32 = "bitcoin_blood_ecdsa_verify";
     priv fn ecdsa_is_low_s(@ptr sig64: [u8]) -> i32 = "bitcoin_blood_ecdsa_is_low_s";
     priv fn schnorr_verify(@ptr sig64: [u8], @ptr hash32: [u8], @ptr key32: [u8]) -> i32 = "bitcoin_blood_schnorr_verify";
     priv fn tweak_check(@ptr output32: [u8], parity: i32, @ptr internal32: [u8], @ptr tweak32: [u8]) -> i32 = "bitcoin_blood_tweak_check";
+    priv fn ellswift_create(@ptr mut out64: [u8], @ptr seckey32: [u8], @ptr entropy32: [u8], @ptr blind32: [u8]) -> i32 = "bitcoin_blood_ellswift_create";
+    priv fn ellswift_xdh(@ptr mut out32: [u8], @ptr initiator64: [u8], @ptr responder64: [u8], @ptr seckey32: [u8], is_responder: i32) -> i32 = "bitcoin_blood_ellswift_xdh";
 }
 
 /// Reads a length in a DER signature and moves `at` past it. It accepts longer forms than DER allows.
@@ -98,4 +100,27 @@ pub fn schnorr_verify(sig: [u8], key: [u8], hash: [u8; 32]) -> bool needs { Nati
 pub fn tweak_check(output: [u8], odd: bool, internal: [u8], tweak: [u8; 32]) -> bool needs { Native } {
     if output.len() != 32 || internal.len() != 32 { return false }
     Native.tweak_check(output, if odd { 1 } else { 0 }, internal, tweak) == 1
+}
+
+/// The public key of `secret` as 64 bytes that look random (ElligatorSwift, BIP324). `entropy` and
+/// `blind` are random bytes: the first picks one of the key's many forms, and the second hides the
+/// secret from someone who measures the computer. Fails only if `secret` isn't a valid key, which random
+/// bytes practically never do.
+pub fn ellswift_create(secret: [u8; 32], entropy: [u8; 32], blind: [u8; 32]) -> Option<[u8; 64]> needs { Native } {
+    let out: [u8; 64] = [0; 64]
+    if Native.ellswift_create(mut out, secret, entropy, blind) != 1 { return .None }
+    .Some(out)
+}
+
+/// The secret that both ends of an encrypted connection can work out (BIP324). `secret` belongs to the
+/// responder if `is_responder`, and to the initiator otherwise.
+pub fn ellswift_shared_secret(
+    initiator: [u8; 64],
+    responder: [u8; 64],
+    secret: [u8; 32],
+    is_responder: bool,
+) -> Option<[u8; 32]> needs { Native } {
+    let out: [u8; 32] = [0; 32]
+    if Native.ellswift_xdh(mut out, initiator, responder, secret, if is_responder { 1 } else { 0 }) != 1 { return .None }
+    .Some(out)
 }

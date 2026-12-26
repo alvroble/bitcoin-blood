@@ -1,0 +1,172 @@
+namespace bitcoind
+
+priv const LOG_INTERVAL: i64 = 10_000
+priv const SAVE_INTERVAL: i64 = 60 * 60_000
+priv const BOOK_INTERVAL: i64 = 15 * 60_000
+
+/// Why the node couldn't start or go on, in words for the person who ran it.
+pub struct Failure { message: str }
+
+priv fn say(text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.eprintln("$time $text")
+}
+
+/// Reads the address book, or starts an empty one.
+priv fn open_book(path: str) -> p2p.Book needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+        if p2p.Book.decode(bytes)? is .Some(book) { return book }
+    }
+    p2p.Book.new()?
+}
+
+priv fn save_book(book: p2p.Book, path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    // Losing the book only makes the next start slower.
+    if (try std.sys.Fs.write_atomic(path, book.encode())) is .Err(e) { say("can't save the address book: $e") }
+}
+
+priv fn progress(n: p2p.Node) -> str {
+    let tip = n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64()
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: tip * 1_000_000_000 })
+    let presync = n.presync_height()
+    let extra = if presync > n.header_height() { ", first look at headers at $presync" } else { "" }
+    "height ${n.chain.height()} of ${n.header_height()}$extra, $time, ${n.peers.len()} peers"
+}
+
+priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match try std.sys.Signals.try_recv(watcher) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Runs until someone stops it or it reaches the height in the settings.
+priv fn run_node(
+    mut n: p2p.Node,
+    mut s: p2p.Server,
+    settings: Settings,
+    book_path: str,
+    watcher: std.sys.SignalWatcher,
+) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    secp.Native, p2p.Sockets
+} fails { chain.ChainError } {
+    let next_log = s.now().ms + LOG_INTERVAL
+    let next_save = s.now().ms + SAVE_INTERVAL
+    let next_book = s.now().ms + BOOK_INTERVAL
+    let last_line = ""
+    loop {
+        s.step(mut n, 250)?
+        for event in std.mem.replace(mut n.events, []) { say(event) }
+        let now = s.now()
+        let stop = stop_requested(watcher)
+        if settings.stop_at_height > 0 && n.chain.height() >= settings.stop_at_height { stop = true }
+        if now.ms >= next_log || stop {
+            next_log = now.ms + LOG_INTERVAL
+            let line = progress(n)
+            if line != last_line { say(line) }
+            last_line = line
+        }
+        if stop { return }
+        if now.ms >= next_save {
+            next_save = now.ms + SAVE_INTERVAL
+            n.chain.save()?
+        }
+        if now.ms >= next_book {
+            next_book = now.ms + BOOK_INTERVAL
+            save_book(n.book, book_path)
+        }
+    }
+}
+
+priv fn explain(e: chain.ChainError, dir: str) -> str {
+    match e {
+        .Locked => "another program is using $dir",
+        .WrongNetwork => "$dir has the chain of another network",
+        .Corrupt => "the files in $dir are damaged",
+        .Io => "can't read or write $dir",
+        .Invalid(why) => why.reason(),
+    }
+}
+
+priv fn start(settings: Settings) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    secp.Native, p2p.Sockets
+} fails { Failure } {
+    let params = bitcoin.Params.of(settings.network)
+    if settings.min_chain_work is .Some(work) { params.min_chain_work = work }
+    let dir = settings.dir
+    let c = chain.Chain.open(dir, params.clone(), chain.Options { cache_limit: settings.cache_limit }) catch {
+        e => fail Failure { message: explain(e, dir) }
+    }
+    let book_path = "$dir/peers.dat"
+    let opened = try open_book(book_path)
+    let .Ok(book) = opened else {
+        c.abandon()
+        fail Failure { message: "the system has no random numbers" }
+    }
+    let options = p2p.ServerOptions {
+        listen: settings.listen.clone()
+        connect: settings.connect.clone()
+        encrypt: settings.encrypt
+    }
+    let served = match try p2p.Server.open(options, params.magic) {
+        .Ok(s) => s,
+        .Err(e) => {
+            c.abandon()
+            fail Failure { message: "can't listen for connections: $e" }
+        }
+    }
+    let config = p2p.Config { find_peers: settings.connect.is_empty() && settings.network != bitcoin.Network.Regtest }
+    let n = match move try p2p.Node.new(move c, book, config, served.now()) {
+        .Ok(n) => n,
+        .Err(_) => {
+            served.close()
+            fail Failure { message: "the system has no random numbers" }
+        }
+    }
+    let watcher = match move try std.sys.Signals.open([.Int, .Term]) {
+        .Ok(w) => w,
+        .Err(e) => {
+            served.close()
+            n.abandon()
+            fail Failure { message: "can't wait for signals: $e" }
+        }
+    }
+    say("started on ${settings.network} in $dir: ${progress(n)}")
+    let result = try run_node(mut n, mut served, settings, book_path, watcher)
+    let _ = try watcher.close()
+    served.close()
+    if result is .Err(e) {
+        n.abandon()
+        fail Failure { message: explain(e, dir) }
+    }
+    // `tools/sync-test.sh` compares this with the hash that Bitcoin Core has.
+    let shown = if settings.stop_at_height > 0 { std.num.min(settings.stop_at_height, n.chain.height()) } else { n.chain.height() }
+    say("block $shown is ${n.chain.index.entries[n.chain.at_height(shown).to_u64()].hash}")
+    say("saving")
+    save_book(n.book, book_path)
+    match try n.close() {
+        .Ok(_) => say("stopped"),
+        .Err(e) => fail Failure { message: explain(e, dir) },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals } {
+    let settings = match try read_settings(std.os.args(), std.sys.Env.var("HOME") ?? ".") {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            return 1
+        }
+    }
+    provide { secp.Native, p2p.Sockets } {
+        match try start(settings) {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bitcoind: ${e.message}")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,225 @@
+/// The rows come from Bitcoin Core. `tools/gen-p2p-vectors.py` explains them.
+namespace p2p
+
+priv fn rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<str>> = []
+    for line in std.sys.Fs.read_text("lib/p2p/testdata/$name")?.lines() { out.push(line.split("\t")) }
+    out
+}
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn array_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn array_64(bytes: [u8]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64u64 { out[i] = bytes[i] }
+    out
+}
+
+/// A cipher that reads what `row` sends.
+priv fn vector_cipher(row: [str], reader: bool) -> Cipher needs { secp.Native } {
+    let ours = array_64(hex(row[2]))
+    let theirs = array_64(hex(row[3]))
+    let secret = array_32(hex(row[1]))
+    let shared = if row[4] == "true" {
+        secp.ellswift_shared_secret(ours, theirs, secret, false)
+    } else {
+        secp.ellswift_shared_secret(theirs, ours, secret, true)
+    }
+    Cipher.new(shared ?? [0; 32], [0xf9, 0xbe, 0xb4, 0xd9], (row[4] == "true") != reader)
+}
+
+test "encrypted packets are the same as Bitcoin Core's, and only the right ones can be read" {
+    provide { std.sys.SystemFs, secp.Native } {
+        let none: [u8] = []
+        let count: u64 = 0
+        for row in rows("bip324.tsv")? {
+            let writer = vector_cipher(row, false)
+            let reader = vector_cipher(row, true)
+            assert std.bytes.eq(writer.send_terminator, hex(row[9]))
+            assert std.bytes.eq(writer.receive_terminator, hex(row[10]))
+            assert std.bytes.eq(writer.session_id, hex(row[11]))
+            assert std.bytes.eq(reader.receive_terminator, hex(row[9]))
+
+            let before = std.bytes.Bytes.new()
+            for _ in 0..row[0].parse_u64()? {
+                before.clear()
+                writer.encrypt(none, none, true, mut before)
+                assert reader.decrypt_length([before.byte(0), before.byte(1), before.byte(2)]) == 0
+                let .Some(packet) = reader.decrypt(before.view_range(3, before.len()), none) else { fail std.Malformed { at: 0 } }
+                assert packet.ignore && packet.contents.is_empty()
+            }
+            let contents = std.bytes.Bytes.new()
+            let piece = hex(row[5])
+            for _ in 0..row[6].parse_u64()? { contents.push_bytes(piece) }
+            let aad = hex(row[7])
+            let sealed = std.bytes.Bytes.new()
+            writer.encrypt(contents, aad, row[8] == "true", mut sealed)
+            assert sealed.len() == contents.len() + PACKET_OVERHEAD
+            if row[12] == "" {
+                assert std.bytes.ends_with(sealed, hex(row[13]))
+            } else {
+                assert std.bytes.eq(sealed, hex(row[12]))
+            }
+
+            assert reader.decrypt_length([sealed.byte(0), sealed.byte(1), sealed.byte(2)]) == contents.len()
+            sealed.consume(3)
+            // A failed attempt doesn't move the reader forward.
+            for at in [0u64, sealed.len() / 2, sealed.len() - 1] {
+                sealed.set(at, sealed.byte(at) ^ 4)
+                assert reader.decrypt(sealed, aad) is .None
+                sealed.set(at, sealed.byte(at) ^ 4)
+            }
+            let longer = aad.clone()
+            longer.push(0)
+            assert reader.decrypt(sealed, longer) is .None
+            let .Some(packet) = reader.decrypt(sealed, aad) else { fail std.Malformed { at: 0 } }
+            assert std.bytes.eq(packet.contents, contents)
+            assert packet.ignore == (row[8] == "true")
+            count += 1
+        }
+        assert count == 7
+    }
+}
+
+test "messages are the same as Bitcoin Core's" {
+    provide { std.sys.SystemFs } {
+        for row in rows("messages.tsv")? {
+            let payload = hex(row[1])
+            let again = match decode(row[0], payload)? {
+                .Version(v) => {
+                    assert v.user_agent == "/test:1.0/" && v.height == 900_000 && !v.relay
+                    assert "${v.receiver}" == "1.2.3.4:8333"
+                    encode_version(v)
+                }
+                .Addresses { list, sent } => {
+                    assert "${list[0].address}" == "8.8.4.4:38333"
+                    if row[0] == "addrv2" {
+                        // The third is a Tor address.
+                        assert sent == 3 && list.len() == 2
+                        assert "${list[1].address}" == "[2a01:4f8::1]:38333"
+                        assert list[1].services == 1 << 40
+                        let same = encode_addresses(list, true)
+                        assert std.bytes.eq(same.view_range(1, same.len()), payload.view_of()[1..same.len()])
+                        continue
+                    }
+                    encode_addresses(list, false)
+                }
+                .GetHeaders { locator, stop } => {
+                    let bytes = encode_getheaders(locator, stop)
+                    // The sender's version, which nobody reads.
+                    for i in 0..4u64 { bytes.set(i, payload[i]) }
+                    bytes
+                }
+                .Headers(headers) => encode_headers(headers),
+                .Inv(list) => encode_inventory(list),
+                .GetData(list) => encode_inventory(list),
+                .Ping(nonce) => encode_nonce(nonce),
+                _ => std.bytes.Bytes.new(),
+            }
+            assert std.bytes.eq(again, payload)
+        }
+    }
+}
+
+test "lists over the limit and cut messages are errors, not crashes" {
+    let long = std.bytes.Bytes.new()
+    bitcoin.push_size(mut long, 2001)
+    assert (try decode("headers", long)).err() == .Some(MessageError.TooLong)
+    assert (try decode("addr", long)).err() == .Some(MessageError.TooLong)
+    provide { std.sys.SystemFs } {
+        for row in rows("messages.tsv")? {
+            let payload = hex(row[1])
+            for len in 0..payload.len() { let _ = try decode(row[0], payload.view_of()[0..len]) }
+        }
+    }
+}
+
+priv const MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda]
+
+/// Moves bytes between two ends, `step` at a time, and returns what each one read.
+priv fn exchange(mut a: Transport, mut b: Transport, step: u64) -> (Vec<str>, Vec<str>) needs { secp.Native } fails { TransportError } {
+    let at_a: Vec<str> = []
+    let at_b: Vec<str> = []
+    while !a.output.is_empty() || !b.output.is_empty() {
+        let n = std.num.min(step, a.output.len())
+        b.receive(a.output.view_range(0, n))
+        a.output.consume(n)
+        while b.next()? is .Some(m) { at_b.push("${m.command} ${m.payload.len()}") }
+        n = std.num.min(step, b.output.len())
+        a.receive(b.output.view_range(0, n))
+        b.output.consume(n)
+        while a.next()? is .Some(m) { at_a.push("${m.command} ${m.payload.len()}") }
+    }
+    (at_a, at_b)
+}
+
+test "both protocols carry messages in pieces of any size" {
+    provide { std.sys.Random.Live, secp.Native } {
+        let big = std.bytes.Bytes.zeroed(300_000)
+        for encrypted in [true, false] {
+            for step in [1u64, 7, 1000, 1_000_000] {
+                let a = if encrypted { Transport.encrypted(MAGIC)? } else { Transport.plain(MAGIC) }
+                let b = Transport.incoming(MAGIC)?
+                a.send("version", [1, 2, 3])
+                a.send("newcommand", [1])
+                let first = exchange(mut a, mut b, step)?
+                assert first.1 == ["version 3", "newcommand 1"]
+                assert first.0.is_empty()
+                assert a.is_ready() && b.is_ready()
+                assert b.is_encrypted() == encrypted
+                // The keys change every 224 packets.
+                for i in 0..500u64 {
+                    a.send("ping", [1, 2, 3, 4, 5, 6, 7, 8])
+                    if i % 2 == 0 { b.send("inv", []) }
+                }
+                if step > 7 { b.send("block", big) }
+                let second = exchange(mut a, mut b, step)?
+                assert second.1.len() == 500
+                assert second.0.len() == if step > 7 { 251 } else { 250 }
+                if step > 7 { assert second.0[250] == "block 300000" }
+            }
+        }
+    }
+}
+
+priv fn failure(mut a: Transport, mut b: Transport) -> Option<TransportError> needs { secp.Native } {
+    (try exchange(mut a, mut b, 100)).err()
+}
+
+test "connections to another network, or with changed bytes, end" {
+    provide { std.sys.Random.Live, secp.Native } {
+        let other: [u8; 4] = [1, 2, 3, 4]
+        let a = Transport.encrypted(MAGIC)?
+        let b = Transport.incoming(other)?
+        // Each waits for an end of the random bytes that never comes. The server's time limit ends that.
+        let _ = failure(mut a, mut b)
+        assert !a.is_ready() && !b.is_ready()
+
+        // A plain connection to another network looks like a key, and then never makes sense.
+        let c = Transport.plain(other)
+        c.send("version", std.bytes.Bytes.zeroed(5000))
+        let d = Transport.incoming(MAGIC)?
+        d.receive(c.output)
+        assert (try d.next()) is .Err(.NoTerminator)
+
+        let e = Transport.encrypted(MAGIC)?
+        let f = Transport.incoming(MAGIC)?
+        let _ = exchange(mut e, mut f, 100)?
+        e.send("ping", [1, 2, 3, 4, 5, 6, 7, 8])
+        e.output.set(10, e.output.byte(10) ^ 1)
+        assert failure(mut e, mut f) == .Some(TransportError.BadPacket)
+
+        let g = Transport.plain(MAGIC)
+        let h = Transport.incoming(MAGIC)?
+        g.send("version", [1])
+        g.send("ping", [1])
+        g.output.set(g.output.len() - 1, 9)
+        assert failure(mut g, mut h) == .Some(TransportError.BadChecksum)
+    }
+}

@@ -1,0 +1,158 @@
+namespace p2p
+
+/// How many peers of each kind we look for, like Bitcoin Core.
+pub const MAX_OUTBOUND: u64 = 8
+pub const MAX_BLOCKS_ONLY: u64 = 2
+pub const MAX_INBOUND: u64 = 114
+priv const FEELER_INTERVAL: i64 = 2 * MIN_MS
+priv const EXTRA_CHECK_INTERVAL: i64 = 45 * SECOND
+priv const STALE_TIP: i64 = 30 * MIN_MS
+
+/// When to look for more peers.
+@derive(Copy)
+priv struct Dialer {
+    priv next_feeler: i64 = 0
+    priv next_extra_check: i64 = 0
+}
+
+@derive(Copy)
+pub struct Dial {
+    pub address: Address
+    pub kind: Kind
+}
+
+priv fn Node.count(n: Node, kind: Kind) -> u64 {
+    let count: u64 = 0
+    for p in n.peers { if p.kind == kind { count += 1 } }
+    count
+}
+
+/// Whether no block has come for so long that our peers may be hiding them.
+priv fn Node.is_tip_stale(n: Node, now: Now) -> bool {
+    n.in_flight.is_empty() && now.ms - n.tip_changed > STALE_TIP * n.chain.params.pow_spacing / 600
+}
+
+/// Whether to ask the DNS seeds for addresses.
+pub fn Node.needs_seeds(n: Node) -> bool { n.config.find_peers && n.book.len() < 10 }
+
+/// The next address to connect to, if we want another peer. Call [[Node.connected]] once it answers.
+/// `pending` are the connections that are being made.
+pub fn Node.next_dial(mut n: Node, pending: [Dial], now: Now) -> Option<Dial> {
+    if !n.config.find_peers { return .None }
+    let outbound = n.count(.Outbound)
+    let blocks_only = n.count(.BlocksOnly)
+    let feelers = n.count(.Feeler)
+    for dial in pending {
+        match dial.kind {
+            .Outbound => { outbound += 1 }
+            .BlocksOnly => { blocks_only += 1 }
+            .Feeler => { feelers += 1 }
+            _ => {}
+        }
+    }
+    let kind: Kind = .Outbound
+    if outbound < MAX_OUTBOUND || (outbound == MAX_OUTBOUND && n.is_tip_stale(now)) {
+        kind = .Outbound
+    } else if blocks_only < MAX_BLOCKS_ONLY {
+        kind = .BlocksOnly
+    } else if feelers == 0 && now.ms >= n.dialer.next_feeler {
+        kind = .Feeler
+        n.dialer.next_feeler = now.ms + FEELER_INTERVAL / 2 + n.random.below(FEELER_INTERVAL.to_u64()).to_i64()
+    } else {
+        return .None
+    }
+    n.book.resolve_collisions(now.wall)
+    if kind == Kind.Feeler {
+        if n.book.pick_collision() is .Some(old) {
+            if !n.is_taken(old.address, pending, false) {
+                n.book.attempt(old.address, now.wall)
+                return .Some(Dial { address: old.address, kind })
+            }
+        }
+    }
+    for tries in 0..100u64 {
+        let .Some(k) = n.book.pick(kind == Kind.Feeler, now.wall) else { return .None }
+        // An address that failed lately only has a chance if there is little else.
+        if now.wall - k.last_try < 10 * MINUTE && tries < 30 { continue }
+        if n.is_discouraged(k.address) || n.is_taken(k.address, pending, kind != Kind.Feeler) { continue }
+        if kind != Kind.Feeler && (k.services & NODE_WITNESS == 0 || (n.is_syncing && k.services & NODE_NETWORK == 0)) { continue }
+        n.book.attempt(k.address, now.wall)
+        return .Some(Dial { address: k.address, kind })
+    }
+    .None
+}
+
+/// Whether we're connected to an address or, if `by_group`, to one in the same group.
+priv fn Node.is_taken(n: Node, address: Address, pending: [Dial], by_group: bool) -> bool {
+    for p in n.peers {
+        if p.address.host() == address.host() { return true }
+        if by_group && is_outbound(p) && p.address.group() == address.group() { return true }
+    }
+    for dial in pending {
+        if dial.address.host() == address.host() { return true }
+        if by_group && dial.address.group() == address.group() { return true }
+    }
+    false
+}
+
+/// If we made an extra connection because the tip looked stale, drops the peer that told us of a new block
+/// the longest ago.
+priv fn drop_extra(mut n: Node, now: Now) {
+    if now.ms < n.dialer.next_extra_check { return }
+    n.dialer.next_extra_check = now.ms + EXTRA_CHECK_INTERVAL
+    if n.count(.Outbound) <= MAX_OUTBOUND { return }
+    let worst: Option<u64> = .None
+    for i in 0..n.peers.len() {
+        let p = n.peers[i].kind == Kind.Outbound && n.peers[i].is_ready && !n.peers[i].is_protected
+            && n.peers[i].in_flight.is_empty() && now.ms - n.peers[i].connected > 30 * SECOND
+        if !p { continue }
+        if worst is .Some(w) { if n.peers[w].last_news <= n.peers[i].last_news { continue } }
+        worst = .Some(i)
+    }
+    if worst is .Some(i) { drop_peer(mut n, i, "one more peer than we need", now) }
+}
+
+// Takes the last `count` out of those who may have to go.
+priv fn keep_last(mut list: Vec<u64>, count: u64) { list.truncate(list.len() - std.num.min(count, list.len())) }
+
+/// Makes room for someone who wants to connect to us, and returns whether there is any.
+///
+/// If all places are taken, someone has to go. An attacker could fill them all, so peers with something
+/// that's hard to fake are safe: a short ping, recent blocks, different networks or a long connection. Of
+/// the rest, the last to come from the group with the most peers goes.
+pub fn Node.make_room(mut n: Node, address: Address, now: Now) -> bool {
+    let inbound: Vec<u64> = []
+    for i in 0..n.peers.len() { if n.peers[i].kind == Kind.Inbound { inbound.push(i) } }
+    if inbound.len() < MAX_INBOUND { return inbound.len() + 1 < MAX_INBOUND || !n.is_discouraged(address) }
+    if n.is_discouraged(address) { return false }
+
+    inbound.sort_by { a, b => n.peers[b].best_ping.cmp(n.peers[a].best_ping) }
+    keep_last(mut inbound, 8)
+    inbound.sort_by { a, b => n.peers[a].last_block.cmp(n.peers[b].last_block) }
+    keep_last(mut inbound, 4)
+    // One from each of a few networks, by an order that nobody else knows.
+    let safe: Vec<[u8; 5]> = []
+    n.random.shuffle(mut inbound)
+    let rest: Vec<u64> = []
+    for i in inbound {
+        let group = n.peers[i].address.group()
+        if safe.len() < 4 && !safe.contains(group) { safe.push(group) } else { rest.push(i) }
+    }
+    rest.sort_by { a, b => n.peers[b].connected.cmp(n.peers[a].connected) }
+    keep_last(mut rest, rest.len() / 2)
+    if rest.is_empty() { return false }
+
+    let out = rest[0]
+    let largest: u64 = 0
+    for i in rest {
+        let size: u64 = 0
+        for k in rest { if n.peers[k].address.group() == n.peers[i].address.group() { size += 1 } }
+        // `rest` has the newest first.
+        if size > largest {
+            out = i
+            largest = size
+        }
+    }
+    drop_peer(mut n, out, "made room for another", now)
+    true
+}

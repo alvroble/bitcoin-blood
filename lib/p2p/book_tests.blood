@@ -1,0 +1,94 @@
+namespace p2p
+
+priv const T0: i64 = 1_700_000_000
+
+priv fn told(n: u64) -> PeerAddress {
+    // Different /16 groups first, then different hosts.
+    let a = Address.v4((20 + n % 80).to_u8(), (n / 80 % 256).to_u8(), (n / 20480 % 256).to_u8(), 7, 8333)
+    PeerAddress { address: a, services: NODE_NETWORK, time: T0.to_u32() }
+}
+
+/// Whether the tables, the entries and the counts agree with each other.
+priv fn is_consistent(b: Book) -> bool {
+    let places: Vec<u32> = Vec.filled(b.entries.len(), 0u32)
+    for at in b.fresh { if at != EMPTY { places[at.to_u64()] += 1 } }
+    let tried: u64 = 0
+    for place in 0..b.tried.len() {
+        let at = b.tried[place]
+        if at == EMPTY { continue }
+        tried += 1
+        if !b.entries[at.to_u64()].tried || tried_place(b, b.entries[at.to_u64()].address) != place { return false }
+    }
+    for at in b.by_address.values() {
+        let k = b.entries[at.to_u64()]
+        if k.places != places[at.to_u64()] { return false }
+        if k.tried == (k.places > 0) { return false }
+    }
+    tried == b.tried_count && b.by_address.len() + b.free.len() == b.entries.len()
+}
+
+test "the address book keeps what works, and survives being stored" {
+    provide { std.sys.Random.Fixed } {
+        let b = Book.new()?
+        assert b.pick(false, T0) is .None
+        for n in 0..5000u64 { let _ = b.add(told(n), told(n * 7 + 1).address, T0) }
+        assert b.len() > 4000
+        assert is_consistent(b)
+        for n in 0..1500u64 {
+            b.attempt(told(n).address, T0 + 100)
+            if n % 3 != 0 { b.good(told(n).address, NODE_NETWORK | NODE_WITNESS, T0 + 100) }
+        }
+        assert b.tried_len() > 700
+        assert !b.collisions.is_empty()
+        assert is_consistent(b)
+
+        let .Some(again) = Book.decode(b.encode())? else { fail std.os.Errno { code: 1 } }
+        assert is_consistent(again)
+        assert again.len() == b.len() && again.tried_len() == b.tried_len()
+        let known = again.find(told(1).address)
+        assert known is .Some(_)
+        if known is .Some(k) { assert k.services == NODE_NETWORK | NODE_WITNESS && k.last_success == T0 + 100 }
+        assert std.bytes.eq(again.encode(), b.encode())
+
+        let bytes = b.encode()
+        bytes.set(500, bytes.byte(500) ^ 1)
+        assert Book.decode(bytes)? is .None
+
+        // Half the picks have worked before, though few of the addresses have.
+        let worked: u64 = 0
+        for _ in 0..1000u64 {
+            let .Some(k) = b.pick(false, T0 + 5000) else { continue }
+            if k.last_success > 0 { worked += 1 }
+        }
+        assert worked > 400 && worked < 620
+        assert b.sample(1000, T0).len() == 1000
+
+        // An old address that doesn't answer loses its place. One that answered lately keeps it.
+        let waiting = b.collisions.clone()
+        b.resolve_collisions(T0 + 200)
+        assert b.collisions.is_empty()
+        for address in waiting { b.good(address, NODE_NETWORK, T0 + 5 * HOUR) }
+        let .Some(old) = b.pick_collision() else { fail std.os.Errno { code: 2 } }
+        b.attempt(old.address, T0 + 5 * HOUR)
+        b.resolve_collisions(T0 + 5 * HOUR + 120)
+        assert is_consistent(b)
+        let .Some(after) = b.find(old.address) else { return }
+        assert !after.tried
+    }
+}
+
+test "one peer can't fill the address book" {
+    provide { std.sys.Random.Fixed } {
+        let b = Book.new()?
+        let source = Address.v4(50, 60, 1, 1, 8333)
+        for n in 0..60_000u64 { let _ = b.add(told(n), source, T0) }
+        assert is_consistent(b)
+        // 64 of the 1024 buckets.
+        assert b.len() <= NEW_BUCKETS_PER_SOURCE * BUCKET_SIZE
+        // Private and reserved addresses never get in.
+        for bad in ["10.0.0.1:8333", "127.0.0.1:8333", "192.168.1.1:8333", "[::1]:8333", "[fe80::1]:8333", "[2001:db8::1]:8333", "8.8.8.8:0"] {
+            let .Some(address) = Address.parse(bad, 1) else { continue }
+            assert !b.add(PeerAddress { address, services: 1, time: T0.to_u32() }, source, T0)
+        }
+    }
+}

@@ -107,3 +107,46 @@ pub fn Index.median_time(ix: Index, at: u32) -> i64 {
     times.sort()
     times[times.len() / 2].to_i64()
 }
+
+/// The last block that the chains ending at `a` and `b` share.
+pub fn Index.common_ancestor(ix: Index, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    let height = std.num.min(ix.entries[x.to_u64()].height, ix.entries[y.to_u64()].height)
+    x = ix.ancestor(x, height)
+    y = ix.ancestor(y, height)
+    while x != y {
+        // Take the long steps together while they lead to different blocks.
+        let skip_x = ix.entries[x.to_u64()].skip
+        let skip_y = ix.entries[y.to_u64()].skip
+        if skip_x != skip_y {
+            x = skip_x
+            y = skip_y
+        } else {
+            x = ix.entries[x.to_u64()].parent
+            y = ix.entries[y.to_u64()].parent
+        }
+    }
+    x
+}
+
+/// Whether the chain that ends at `tip` has the block at `at`.
+pub fn Index.has(ix: Index, tip: u32, at: u32) -> bool {
+    let height = ix.entries[at.to_u64()].height
+    height <= ix.entries[tip.to_u64()].height && ix.ancestor(tip, height) == at
+}
+
+/// Hashes that tell another node which chain ends at `at`: the last ten blocks, then further and further
+/// apart, down to the genesis block.
+pub fn Index.locator(ix: Index, at: u32) -> Vec<bitcoin.Hash256> {
+    let out: Vec<bitcoin.Hash256> = []
+    let next = at
+    let step: u32 = 1
+    loop {
+        out.push(ix.entries[next.to_u64()].hash)
+        let height = ix.entries[next.to_u64()].height
+        if height == 0 { return out }
+        if out.len() > 10 { step *= 2 }
+        next = ix.ancestor(next, if height > step { height - step } else { 0 })
+    }
+}

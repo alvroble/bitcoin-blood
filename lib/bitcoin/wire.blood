@@ -67,10 +67,10 @@ pub fn Decoder.read_hash(mut d: Decoder) -> Hash256 fails { DecodeError } {
     Hash256 { bytes }
 }
 
-/// Reads a CompactSize, the variable-length integer in front of lists and byte strings.
-pub fn Decoder.read_size(mut d: Decoder) -> u64 fails { DecodeError } {
+/// Reads a CompactSize that isn't a length, so it can have any value.
+pub fn Decoder.read_compact(mut d: Decoder) -> u64 fails { DecodeError } {
     let first = d.read_u8()?
-    let size: u64 = match first {
+    match first {
         253 => {
             let n = d.read_u16()?.to_u64()
             if n < 253 { fail .NonCanonicalSize }
@@ -88,6 +88,11 @@ pub fn Decoder.read_size(mut d: Decoder) -> u64 fails { DecodeError } {
         }
         _ => first.to_u64(),
     }
+}
+
+/// Reads a CompactSize, the variable-length integer in front of lists and byte strings.
+pub fn Decoder.read_size(mut d: Decoder) -> u64 fails { DecodeError } {
+    let size = d.read_compact()?
     if size > MAX_SIZE { fail .SizeTooLarge }
     size
 }

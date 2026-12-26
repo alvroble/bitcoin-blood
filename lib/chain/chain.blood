@@ -290,6 +290,9 @@ pub fn Chain.tip_hash(c: Chain) -> bitcoin.Hash256 { c.index.entries[c.tip().to_
 /// The height of the best chain.
 pub fn Chain.height(c: Chain) -> u32 { (c.active.len() - 1).to_u32() }
 
+/// The best chain's block at `height`, which can't be over [[Chain.height]].
+pub fn Chain.at_height(c: Chain, height: u32) -> u32 { c.active[height.to_u64()] }
+
 /// Whether the best chain has the block at this position.
 pub fn Chain.is_active(c: Chain, at: u32) -> bool {
     let height = c.index.entries[at.to_u64()].height.to_u64()
@@ -299,6 +302,16 @@ pub fn Chain.is_active(c: Chain, at: u32) -> bool {
 /// The output at `outpoint`, if the best chain has it and nothing has spent it.
 pub fn Chain.coin(mut c: Chain, outpoint: bitcoin.OutPoint) -> Option<Coin> needs { std.sys.Fs } fails { ChainError } {
     find_coin(mut c.coins, mut c.db, outpoint)?
+}
+
+/// The bytes of a block that has data, as nodes send them.
+pub fn Chain.read_raw_block(c: Chain, at: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { ChainError } {
+    let .Some(place) = c.index.entries[at.to_u64()].data else { fail .Corrupt }
+    let raw = files_read(c.blocks, place)?
+    let d = bitcoin.Decoder.new(raw)
+    let header = bitcoin.BlockHeader.read(mut d) catch { _ => fail .Corrupt }
+    if header != c.index.entries[at.to_u64()].header { fail .Corrupt }
+    raw
 }
 
 /// Reads a block that has data.
@@ -336,12 +349,9 @@ pub fn Chain.submit_header(mut c: Chain, header: bitcoin.BlockHeader, now: i64) 
     at
 }
 
-/// Adds a block and moves to the best chain, which may or may not have it. `now` is the current Unix
-/// time.
-///
-/// Fails with `.Invalid` if this block turns out to break a rule. The chain is still usable then. An
-/// earlier block may be the one at fault: see [[Chain.take_failures]].
-pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
+/// Stores a block without moving to the best chain: [[Chain.advance]] does that. `now` is the current Unix
+/// time. Fails with `.Invalid` if the block breaks a rule that needs no unspent outputs.
+pub fn Chain.store_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
     // These rules don't mark the block as failed: the header may be good and someone may have changed
     // the transactions on the way.
     bitcoin.check_block(block, c.params) catch { e => fail rule(e) }
@@ -359,13 +369,31 @@ pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 n
         fail rule(e)
     }
     c.store(at, block)?
+    at
+}
+
+/// Adds a block and moves to the best chain, which may or may not have it. `now` is the current Unix
+/// time.
+///
+/// Fails with `.Invalid` if this block turns out to break a rule. The chain is still usable then. An
+/// earlier block may be the one at fault: see [[Chain.take_failures]].
+pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let had_data = c.index.find(block.header.hash()) is .Some(old) && c.index.entries[old.to_u64()].data is .Some(_)
+    let at = c.store_block(block, now)?
+    if had_data { return at }
     let before = c.failures.len()
     c.activate()?
     for f in before..c.failures.len() {
         if c.failures[f].block == at { fail .Invalid(c.failures[f].why) }
     }
-    if c.index.entries[i].failed { fail .Invalid(.BadParent) }
+    if c.index.entries[at.to_u64()].failed { fail .Invalid(.BadParent) }
     at
+}
+
+/// Moves towards the best chain, but connects at most `max` blocks. Returns whether there are more to
+/// connect. In between, the tip can have less work than before.
+pub fn Chain.advance(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    c.connect_up_to(max)?
 }
 
 /// The blocks that failed to join the best chain since the last call, and why.
@@ -430,6 +458,11 @@ priv fn Chain.find_candidates(mut c: Chain) {
 
 /// Moves to the best chain. Blocks that turn out to be invalid go in `failures`.
 priv fn Chain.activate(mut c: Chain) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let _ = c.connect_up_to(std.u64.MAX)?
+}
+
+priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let left = max
     loop {
         // The tip may be halfway to a chain that failed, so it's only a candidate if it's in the list.
         let best: Option<u32> = .None
@@ -451,6 +484,8 @@ priv fn Chain.activate(mut c: Chain) needs { std.sys.Fs, secp.Native } fails { C
         }
         while c.tip() != next { c.disconnect_tip()? }
         while !path.is_empty() {
+            if left == 0 { return true }
+            left -= 1
             let at = path[path.len() - 1]
             path.truncate(path.len() - 1)
             match try c.connect(at) {
@@ -470,6 +505,7 @@ priv fn Chain.activate(mut c: Chain) needs { std.sys.Fs, secp.Native } fails { C
         if !c.index.entries[at.to_u64()].failed && !c.is_better(tip, at) { kept.push(at) }
     }
     c.candidates = kept
+    false
 }
 
 /// Applies the block after the tip.

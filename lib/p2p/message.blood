@@ -1,0 +1,328 @@
+namespace p2p
+
+/// The protocol version this node speaks.
+pub const PROTOCOL_VERSION: u32 = 70016
+// Older nodes can't be used.
+priv const MIN_PEER_VERSION: u32 = 31800
+// From here on a node may know `sendaddrv2`.
+priv const ADDRV2_VERSION: u32 = 70016
+priv const SENDHEADERS_VERSION: u32 = 70012
+priv const PING_NONCE_VERSION: u32 = 60000
+
+/// The most bytes a message can have after its header.
+pub const MAX_PAYLOAD: u64 = 4_000_000
+pub const MAX_HEADERS: u64 = 2000
+priv const MAX_INVENTORY: u64 = 50_000
+priv const MAX_ADDRESSES: u64 = 1000
+priv const MAX_LOCATOR: u64 = 101
+priv const MAX_USER_AGENT: u64 = 256
+// The longest address that BIP155 allows.
+priv const MAX_ADDRESS_LEN: u64 = 512
+
+/// What a node offers, as bits.
+pub const NODE_NETWORK: u64 = 1
+pub const NODE_WITNESS: u64 = 1 << 3
+pub const NODE_NETWORK_LIMITED: u64 = 1 << 10
+pub const NODE_P2P_V2: u64 = 1 << 11
+
+pub struct Version {
+    pub version: u32
+    pub services: u64
+    pub time: i64
+    /// The address the sender connected to, or thinks the other side has.
+    pub receiver: Address
+    pub nonce: u64
+    pub user_agent: str
+    pub height: i32
+    /// Whether the sender wants to hear about transactions.
+    pub relay: bool
+}
+
+/// A node that someone told us about.
+@derive(Copy, Eq)
+pub struct PeerAddress {
+    pub address: Address
+    pub services: u64
+    /// When it was last seen.
+    pub time: u32
+}
+
+/// What an inventory entry's hash identifies.
+pub const INV_TX: u32 = 1
+pub const INV_BLOCK: u32 = 2
+pub const INV_COMPACT_BLOCK: u32 = 4
+pub const INV_WTX: u32 = 5
+/// Added to a kind to ask for witness data too (BIP144).
+pub const INV_WITNESS: u32 = 1 << 30
+
+@derive(Copy, Eq)
+pub struct Inventory {
+    pub kind: u32
+    pub hash: bitcoin.Hash256
+}
+
+pub enum Message {
+    Version(Version)
+    Verack
+    /// The sender can take `addrv2` (BIP155).
+    SendAddrV2
+    /// The sender wants new blocks announced with `headers` (BIP130).
+    SendHeaders
+    Ping(u64)
+    Pong(u64)
+    GetAddr
+    /// `addr` or `addrv2`, without the addresses this node can't use. `sent` counts those too.
+    Addresses { list: Vec<PeerAddress>, sent: u64 }
+    GetHeaders { locator: Vec<bitcoin.Hash256>, stop: bitcoin.Hash256 }
+    Headers(Vec<bitcoin.BlockHeader>)
+    Inv(Vec<Inventory>)
+    GetData(Vec<Inventory>)
+    NotFound(Vec<Inventory>)
+    Block(bitcoin.Block)
+    /// A message this node has no use for.
+    Other
+}
+
+/// Why a peer's message can't be used.
+@derive(Copy, Eq, Show)
+pub enum MessageError {
+    Malformed(bitcoin.DecodeError)
+    /// A list or text is longer than the protocol allows.
+    TooLong
+}
+
+priv fn read_count(mut d: bitcoin.Decoder, max: u64) -> u64 fails { MessageError } {
+    let count = d.read_size() catch { e => fail .Malformed(e) }
+    if count > max { fail .TooLong }
+    count
+}
+
+priv fn read_port(mut d: bitcoin.Decoder) -> u16 fails { bitcoin.DecodeError } {
+    let high = d.read_u8()?.to_u16()
+    let low = d.read_u8()?.to_u16()
+    (high << 8) | low
+}
+
+/// Reads an address in the first format, which has 16 bytes for any kind.
+priv fn read_address(mut d: bitcoin.Decoder) -> Address fails { bitcoin.DecodeError } {
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16u64 { ip[i] = d.read_u8()? }
+    let port = read_port(mut d)?
+    Address { ip, port }
+}
+
+priv fn write_address(mut out: std.bytes.Bytes, a: Address) {
+    out.push_bytes(a.ip)
+    out.push_u16_be(a.port)
+}
+
+priv fn read_version(mut d: bitcoin.Decoder) -> Version fails { bitcoin.DecodeError, MessageError } {
+    let version = d.read_u32()?
+    let services = d.read_u64()?
+    let time = d.read_u64()?.to_i64()
+    let _ = d.read_u64()?
+    let receiver = read_address(mut d)?
+    let out = Version { version, services, time, receiver, nonce: 1, user_agent: "", height: -1, relay: true }
+    // Every field from here on came in a later version of the protocol.
+    if d.remaining() == 0 { return out }
+    let _ = d.read_u64()?
+    let _ = read_address(mut d)?
+    out.nonce = d.read_u64()?
+    if d.remaining() == 0 { return out }
+    let len = read_count(mut d, MAX_USER_AGENT)?
+    out.user_agent = printable(d.read_exact(len)?)
+    if d.remaining() == 0 { return out }
+    out.height = d.read_u32()?.to_i32()
+    if d.remaining() == 0 { return out }
+    out.relay = d.read_u8()? != 0
+    out
+}
+
+/// A peer's text without anything that could upset a log or a terminal.
+priv fn printable(bytes: [u8]) -> str {
+    let safe = b" .,;-_/:?@()"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || std.bytes.find_byte(safe, 0, safe.len(), b) < safe.len()
+        if ok { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_addresses(mut d: bitcoin.Decoder, v2: bool) -> Message fails { bitcoin.DecodeError, MessageError } {
+    let count = read_count(mut d, MAX_ADDRESSES)?
+    let list: Vec<PeerAddress> = []
+    for _ in 0..count {
+        let time = d.read_u32()?
+        if !v2 {
+            let services = d.read_u64()?
+            let address = read_address(mut d)?
+            list.push(PeerAddress { address, services, time })
+            continue
+        }
+        let services = d.read_compact()?
+        let kind = d.read_u8()?
+        let len = read_count(mut d, MAX_ADDRESS_LEN)?
+        let bytes = d.read_exact(len)?
+        let port = read_port(mut d)?
+        let known: Option<Address> = match kind {
+            1 => {
+                // The number fixes the length, so any other is a mistake and not a new kind.
+                if len != 4 { fail .TooLong }
+                .Some(Address.v4(bytes[0], bytes[1], bytes[2], bytes[3], port))
+            }
+            2 => {
+                if len != 16 { fail .TooLong }
+                let ip: [u8; 16] = [0; 16]
+                for i in 0..16u64 { ip[i] = bytes[i] }
+                let address = Address { ip, port }
+                // IPv4 has its own number.
+                if address.family() == Family.V4 { .None } else { .Some(address) }
+            }
+            _ => .None,
+        }
+        if known is .Some(address) { list.push(PeerAddress { address, services, time }) }
+    }
+    .Addresses { list: move list, sent: count }
+}
+
+priv fn read_inventory(mut d: bitcoin.Decoder) -> Vec<Inventory> fails { bitcoin.DecodeError, MessageError } {
+    let count = read_count(mut d, MAX_INVENTORY)?
+    let list: Vec<Inventory> = []
+    for _ in 0..count {
+        let kind = d.read_u32()?
+        let hash = d.read_hash()?
+        list.push(Inventory { kind, hash })
+    }
+    list
+}
+
+priv fn read_message(command: str, mut d: bitcoin.Decoder) -> Message fails { bitcoin.DecodeError, MessageError } {
+    match command {
+        "version" => .Version(read_version(mut d)?),
+        "verack" => .Verack,
+        "sendaddrv2" => .SendAddrV2,
+        "sendheaders" => .SendHeaders,
+        // The oldest nodes send no number and expect no answer.
+        "ping" => if d.remaining() < 8 { .Other } else { .Ping(d.read_u64()?) },
+        "pong" => if d.remaining() < 8 { .Other } else { .Pong(d.read_u64()?) },
+        "getaddr" => .GetAddr,
+        "addr" => read_addresses(mut d, false)?,
+        "addrv2" => read_addresses(mut d, true)?,
+        "getheaders" => {
+            let _ = d.read_u32()?
+            let count = read_count(mut d, MAX_LOCATOR)?
+            let locator: Vec<bitcoin.Hash256> = []
+            for _ in 0..count { locator.push(d.read_hash()?) }
+            let stop = d.read_hash()?
+            .GetHeaders { locator: move locator, stop }
+        }
+        "headers" => {
+            let count = read_count(mut d, MAX_HEADERS)?
+            let list: Vec<bitcoin.BlockHeader> = []
+            for _ in 0..count {
+                list.push(bitcoin.BlockHeader.read(mut d)?)
+                // How many transactions the block has. It's always sent as zero.
+                let _ = d.read_size()?
+            }
+            .Headers(move list)
+        }
+        "inv" => .Inv(read_inventory(mut d)?),
+        "getdata" => .GetData(read_inventory(mut d)?),
+        "notfound" => .NotFound(read_inventory(mut d)?),
+        "block" => .Block(bitcoin.Block.read(mut d)?),
+        _ => .Other,
+    }
+}
+
+/// Reads a message's payload. Extra bytes at the end are fine: a later version may add fields.
+pub fn decode(command: str, payload: [u8]) -> Message fails { MessageError } {
+    let d = bitcoin.Decoder.new(payload)
+    read_message(command, mut d) catch {
+        MessageError.TooLong => fail .TooLong,
+        MessageError.Malformed(e) => fail .Malformed(e),
+        e => fail .Malformed(e),
+    }
+}
+
+pub fn encode_version(v: Version) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(v.version)
+    out.push_u64_le(v.services)
+    out.push_u64_le(v.time.to_u64())
+    out.push_u64_le(0)
+    write_address(mut out, v.receiver)
+    out.push_u64_le(v.services)
+    write_address(mut out, Address.NONE)
+    out.push_u64_le(v.nonce)
+    bitcoin.push_sized(mut out, std.bytes.of_str(v.user_agent))
+    out.push_u32_le(v.height.to_u32())
+    out.push_byte(if v.relay { 1 } else { 0 })
+    out
+}
+
+/// The payload of `ping` and `pong`.
+pub fn encode_nonce(nonce: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(nonce)
+    out
+}
+
+/// The payload of `addrv2` if `v2`, and of `addr` otherwise.
+pub fn encode_addresses(list: [PeerAddress], v2: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    bitcoin.push_size(mut out, list.len())
+    for entry in list {
+        out.push_u32_le(entry.time)
+        if !v2 {
+            out.push_u64_le(entry.services)
+            write_address(mut out, entry.address)
+            continue
+        }
+        bitcoin.push_size(mut out, entry.services)
+        let ip: [u8] = entry.address.ip
+        match entry.address.family() {
+            .V4 => {
+                out.push_byte(1)
+                bitcoin.push_sized(mut out, ip[12..16])
+            }
+            .V6 => {
+                out.push_byte(2)
+                bitcoin.push_sized(mut out, ip)
+            }
+        }
+        out.push_u16_be(entry.address.port)
+    }
+    out
+}
+
+pub fn encode_getheaders(locator: [bitcoin.Hash256], stop: bitcoin.Hash256) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(PROTOCOL_VERSION)
+    bitcoin.push_size(mut out, locator.len())
+    for hash in locator { out.push_bytes(hash.bytes) }
+    out.push_bytes(stop.bytes)
+    out
+}
+
+pub fn encode_headers(headers: [bitcoin.BlockHeader]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(3 + headers.len() * (bitcoin.HEADER_SIZE + 1))
+    bitcoin.push_size(mut out, headers.len())
+    for header in headers {
+        header.write(mut out)
+        out.push_byte(0)
+    }
+    out
+}
+
+/// The payload of `inv`, `getdata` and `notfound`.
+pub fn encode_inventory(list: [Inventory]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(3 + 36 * list.len())
+    bitcoin.push_size(mut out, list.len())
+    for item in list {
+        out.push_u32_le(item.kind)
+        out.push_bytes(item.hash.bytes)
+    }
+    out
+}

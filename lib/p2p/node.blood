@@ -1,0 +1,1004 @@
+namespace p2p
+
+// Times and sizes from Bitcoin Core's `src/net_processing.cpp`, in milliseconds.
+priv const SECOND: i64 = 1000
+priv const MIN_MS: i64 = 60_000
+priv const HEADERS_TIMEOUT: i64 = 15 * MIN_MS
+priv const HEADERS_ANSWER_TIME: i64 = 2 * MIN_MS
+priv const BEHIND_TIMEOUT: i64 = 20 * MIN_MS
+priv const HANDSHAKE_TIMEOUT: i64 = MIN_MS
+priv const PING_INTERVAL: i64 = 2 * MIN_MS
+priv const PING_TIMEOUT: i64 = 20 * MIN_MS
+priv const ADDRESS_INTERVAL: i64 = 30 * SECOND
+priv const STALLING_MIN: i64 = 2 * SECOND
+priv const STALLING_MAX: i64 = 64 * SECOND
+priv const MAX_IN_FLIGHT: u64 = 16
+priv const DOWNLOAD_WINDOW: u32 = 1024
+priv const MAX_ANNOUNCED: u64 = 8
+priv const MAX_PROTECTED: u64 = 4
+// A node without the whole chain has at least this many blocks.
+priv const LIMITED_BLOCKS: u32 = 288
+// How far past our tip a block that we didn't ask for can be.
+priv const MAX_AHEAD: u32 = 288
+priv const STALE_AGE: i64 = 30 * 86_400
+priv const ADDRESSES_PER_SECOND: f64 = 0.1
+priv const MAX_REQUESTS: u64 = 100_000
+// Stop downloading while this many stored blocks wait to be connected.
+priv const MAX_BACKLOG: u32 = 1024
+
+pub enum Output {
+    Send { peer: u64, command: str, payload: std.bytes.Bytes }
+    /// Close the connection. Nothing more will come for this peer.
+    Disconnect { peer: u64, why: str }
+}
+
+/// What a [[Node]] does besides following the protocol.
+pub struct Config {
+    pub user_agent: str = "/bitcoin-blood:0.1.0/"
+    /// Choose peers from the address book. If not, only connect to the ones we're told to.
+    pub find_peers: bool = true
+}
+
+/// A Bitcoin node without its connections: messages and the time go in, and messages for its peers come out
+/// in `output`. Whoever runs it moves them.
+pub linear struct Node {
+    pub chain: chain.Chain
+    pub book: Book
+    pub peers: Vec<Peer>
+    pub output: Vec<Output>
+    /// What happened, for the log.
+    pub events: Vec<str>
+    pub config: Config
+    // Which peer each block is coming from.
+    priv in_flight: Map<u32, u64>
+    // Which peer sent each block that hasn't been connected yet.
+    priv sources: Map<u32, u64>
+    priv best_header: u32
+    /// Whether we're still catching up. Once we have, it stays false.
+    pub is_syncing: bool
+    /// Whether some stored blocks wait to be connected: call [[Node.connect_blocks]].
+    pub has_work: bool
+    // The tip that peers know about.
+    priv announced: u32
+    priv tip_changed: i64
+    priv stalling_limit: i64
+    priv discouraged: Set<Address>
+    priv dialer: Dialer
+    priv address_answer: Vec<PeerAddress>
+    priv address_answer_until: i64
+    priv random: std.rand.Rng
+}
+
+pub fn Node.new(
+    move c: chain.Chain,
+    move book: Book,
+    move config: Config,
+    now: Now,
+) -> Node needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    let seed: u64 = 0
+    match try std.sys.Random.bytes(8) {
+        .Ok(bytes) => { seed = std.bytes.load_u64_le(bytes, 0) }
+        .Err(e) => {
+            // A linear value can't be left behind.
+            c.abandon()
+            fail e
+        }
+    }
+    let tip = c.tip()
+    let n = Node {
+        chain: c
+        book
+        peers: []
+        output: []
+        events: []
+        config
+        in_flight: Map.new()
+        sources: Map.new()
+        best_header: tip
+        is_syncing: true
+        has_work: false
+        announced: tip
+        tip_changed: now.ms
+        stalling_limit: STALLING_MIN
+        discouraged: Set.new()
+        dialer: Dialer {}
+        address_answer: []
+        address_answer_until: 0
+        random: std.rand.seeded(seed)
+    }
+    n.find_best_header()
+    n.check_synced(now)
+    n
+}
+
+/// Saves the chain and gives back the book.
+pub fn Node.close(move n: Node) -> Book needs { std.sys.Fs } fails { chain.ChainError } {
+    let Node { chain: c, book, .. } = move n
+    c.close()?
+    book
+}
+
+/// Lets go of the files without saving, after something failed.
+pub fn Node.abandon(move n: Node) needs { std.sys.Fs } {
+    let Node { chain: c, .. } = move n
+    c.abandon()
+}
+
+/// Where a peer is in `peers`.
+pub fn Node.find(n: Node, id: u64) -> Option<u64> {
+    for i in 0..n.peers.len() {
+        if n.peers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Node.send(mut n: Node, i: u64, command: str, move payload: std.bytes.Bytes) {
+    n.output.push(.Send { peer: n.peers[i].id, command: command.clone(), payload: move payload })
+}
+
+priv fn Node.send_empty(mut n: Node, i: u64, command: str) { n.send(i, command, std.bytes.Bytes.new()) }
+
+/// Ends a connection. The peer's position in `peers` is free afterwards.
+priv fn drop_peer(mut n: Node, i: u64, why: str, now: Now) {
+    let id = n.peers[i].id
+    n.output.push(.Disconnect { peer: id, why: why.clone() })
+    n.remove_peer(i, now)
+}
+
+/// Ends the connection to a peer that broke the protocol, and avoids its address from now on.
+priv fn Node.punish(mut n: Node, i: u64, why: str, now: Now) {
+    if n.peers[i].kind != Kind.Manual {
+        // Old entries matter less than a bounded size.
+        if n.discouraged.len() >= 50_000 { n.discouraged = Set.new() }
+        let _ = n.discouraged.insert(n.peers[i].address.host())
+    }
+    drop_peer(mut n, i, why, now)
+}
+
+pub fn Node.is_discouraged(n: Node, address: Address) -> bool { n.discouraged.contains(address.host()) }
+
+priv fn Node.remove_peer(mut n: Node, i: u64, now: Now) {
+    for at in n.peers[i].in_flight { let _ = n.in_flight.remove(at) }
+    let .Ok(p) = try n.peers.remove(i) else { return }
+    // For a peer without addresses, the book would tell others that we had this connection.
+    if p.is_ready && p.kind != Kind.Inbound && p.kind != Kind.BlocksOnly { n.book.seen(p.address, now.wall) }
+}
+
+/// A connection is open.
+pub fn Node.connected(mut n: Node, id: u64, address: Address, kind: Kind, now: Now) {
+    let nonce = n.random.next()
+    n.peers.push(Peer { id, address, kind, connected: now.ms, nonce, addresses_counted: now.ms, last_ping: now.ms })
+    if kind != Kind.Inbound { n.send_version(n.peers.len() - 1, now) }
+}
+
+/// A connection ended, and not because of an [[Output.Disconnect]].
+pub fn Node.disconnected(mut n: Node, id: u64, now: Now) {
+    if n.find(id) is .Some(i) { n.remove_peer(i, now) }
+}
+
+priv fn Node.send_version(mut n: Node, i: u64, now: Now) {
+    n.peers[i].version_sent = true
+    let address = n.peers[i].address
+    let payload = encode_version(Version {
+        version: PROTOCOL_VERSION
+        services: NODE_NETWORK | NODE_WITNESS | NODE_NETWORK_LIMITED | NODE_P2P_V2
+        time: now.wall
+        receiver: if address.is_routable() { address } else { Address.NONE }
+        nonce: n.peers[i].nonce
+        user_agent: n.config.user_agent.clone()
+        height: n.chain.height().to_i32()
+        // This node keeps no transactions yet.
+        relay: false
+    })
+    n.send(i, "version", payload)
+}
+
+/// Whether to leave a peer's next messages for later, because it has asked for a lot already.
+pub fn Node.is_busy(n: Node, id: u64) -> bool {
+    let .Some(i) = n.find(id) else { return false }
+    n.peers[i].served < n.peers[i].requests.len()
+}
+
+/// Takes one message from a peer. Fails only if this node can't go on.
+pub fn Node.receive(
+    mut n: Node,
+    id: u64,
+    envelope: Envelope,
+    now: Now,
+) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let .Some(i) = n.find(id) else { return }
+    let message = match try decode(envelope.command, envelope.payload) {
+        .Ok(m) => m,
+        .Err(e) => {
+            n.punish(i, "bad ${envelope.command} message: $e", now)
+            return
+        }
+    }
+    if message is .Version(v) {
+        n.on_version(i, v, now)
+        return
+    }
+    if !n.peers[i].has_version { return }
+    if !n.peers[i].is_ready {
+        match message {
+            .Verack => n.on_verack(i, now),
+            .SendAddrV2 => { n.peers[i].wants_addrv2 = true }
+            _ => {}
+        }
+        return
+    }
+    match message {
+        .SendAddrV2 => drop_peer(mut n, i, "sendaddrv2 after verack", now),
+        .SendHeaders => { n.peers[i].wants_headers = true }
+        .Ping(nonce) => n.send(i, "pong", encode_nonce(nonce)),
+        .Pong(nonce) => n.on_pong(i, nonce, now),
+        .GetAddr => n.on_getaddr(i, now),
+        .Addresses { list, sent } => n.on_addresses(i, list, sent, now),
+        .GetHeaders { locator, stop } => n.on_getheaders(i, locator, stop, now),
+        .Headers(headers) => n.on_headers(i, headers, now)?,
+        .Inv(list) => n.on_inventory(i, list, now),
+        .GetData(list) => {
+            if n.peers[i].requests.len() + list.len() > MAX_REQUESTS {
+                n.punish(i, "too many requests", now)
+                return
+            }
+            n.peers[i].requests.append_copy(list)
+        }
+        .NotFound(list) => n.on_not_found(i, list),
+        .Block(block) => n.on_block(i, block, now)?,
+        _ => {}
+    }
+}
+
+priv fn Node.on_version(mut n: Node, i: u64, v: Version, now: Now) {
+    if n.peers[i].has_version { return }
+    let kind = n.peers[i].kind
+    if v.version < MIN_PEER_VERSION {
+        drop_peer(mut n, i, "old protocol version ${v.version}", now)
+        return
+    }
+    if kind == Kind.Inbound {
+        for other in n.peers {
+            if other.kind != Kind.Inbound && other.nonce == v.nonce {
+                drop_peer(mut n, i, "connected to ourselves", now)
+                return
+            }
+        }
+    }
+    n.peers[i].has_version = true
+    n.peers[i].version = std.num.min(v.version, PROTOCOL_VERSION)
+    n.peers[i].services = v.services
+    n.peers[i].user_agent = v.user_agent.clone()
+    if is_outbound(n.peers[i]) {
+        // Close to the tip, a node that keeps only the last blocks is enough.
+        let useful = if n.is_syncing { has_all_blocks(n.peers[i]) } else { has_blocks(n.peers[i]) }
+        if !useful {
+            drop_peer(mut n, i, "doesn't serve the blocks we need", now)
+            return
+        }
+    }
+    if kind == Kind.Inbound { n.send_version(i, now) }
+    if n.peers[i].version >= ADDRV2_VERSION { n.send_empty(i, "sendaddrv2") }
+    n.send_empty(i, "verack")
+    if kind == Kind.Inbound { return }
+    n.book.good(n.peers[i].address, v.services, now.wall)
+    if kind == Kind.Feeler {
+        drop_peer(mut n, i, "tested the address", now)
+        return
+    }
+    if kind != Kind.BlocksOnly {
+        n.peers[i].shares_addresses = true
+        n.send_empty(i, "getaddr")
+        n.peers[i].sent_getaddr = true
+        n.peers[i].addresses_allowed += MAX_ADDRESSES.to_f64()
+    }
+}
+
+priv fn Node.on_verack(mut n: Node, i: u64, now: Now) {
+    n.peers[i].is_ready = true
+    n.peers[i].last_news = now.ms
+    n.peers[i].next_addresses = now.ms + ADDRESS_INTERVAL
+    if n.peers[i].version >= SENDHEADERS_VERSION { n.send_empty(i, "sendheaders") }
+    if n.peers[i].kind != Kind.Inbound {
+        let p = "${n.peers[i].address} ${n.peers[i].user_agent}"
+        n.events.push("connected to $p (${n.peers[i].kind})")
+    }
+}
+
+priv fn Node.on_pong(mut n: Node, i: u64, nonce: u64, now: Now) {
+    let .Some(ping) = n.peers[i].ping else { return }
+    if ping.0 != nonce { return }
+    n.peers[i].ping = .None
+    n.peers[i].best_ping = std.num.min(n.peers[i].best_ping, now.ms - ping.1)
+}
+
+priv fn Node.on_getaddr(mut n: Node, i: u64, now: Now) {
+    // Others could compare our answers over time to learn who our peers are. So only those who connect to
+    // us get one, once, and for a day everyone gets the same.
+    if n.peers[i].kind != Kind.Inbound || n.peers[i].answered_getaddr { return }
+    n.peers[i].answered_getaddr = true
+    n.peers[i].shares_addresses = true
+    if now.wall >= n.address_answer_until {
+        n.address_answer = n.book.sample(MAX_ADDRESSES, now.wall)
+        n.address_answer_until = now.wall + 21 * HOUR + n.random.below(6 * 3600).to_i64()
+    }
+    n.send_addresses(i, n.address_answer.clone())
+}
+
+priv fn Node.send_addresses(mut n: Node, i: u64, list: [PeerAddress]) {
+    if list.is_empty() { return }
+    let v2 = n.peers[i].wants_addrv2
+    n.send(i, if v2 { "addrv2" } else { "addr" }, encode_addresses(list, v2))
+}
+
+priv fn Node.on_addresses(mut n: Node, i: u64, list: [PeerAddress], sent: u64, now: Now) {
+    if n.peers[i].kind == Kind.BlocksOnly { return }
+    n.peers[i].shares_addresses = true
+    // One address every ten seconds is plenty after the first answer.
+    let max = MAX_ADDRESSES.to_f64()
+    if n.peers[i].addresses_allowed < max {
+        let earned = (now.ms - n.peers[i].addresses_counted).to_f64() / 1000.0 * ADDRESSES_PER_SECOND
+        n.peers[i].addresses_allowed = std.num.min(max, n.peers[i].addresses_allowed + earned)
+    }
+    n.peers[i].addresses_counted = now.ms
+    let source = n.peers[i].address
+    for given in list {
+        if n.peers[i].addresses_allowed < 1.0 { break }
+        n.peers[i].addresses_allowed -= 1.0
+        if given.services & NODE_NETWORK == 0 && given.services & NODE_NETWORK_LIMITED == 0 { continue }
+        if n.is_discouraged(given.address) { continue }
+        let entry = given
+        let time = given.time.to_i64()
+        if time <= 100_000_000 || time > now.wall + 600 { entry.time = (now.wall - 5 * DAY).to_u32() }
+        // A node that tells a few people about itself wants us to pass that on.
+        let recent = entry.time.to_i64() > now.wall - 600
+        if recent && !n.peers[i].sent_getaddr && sent <= 10 && entry.address.is_routable() { n.relay_address(i, entry) }
+        let _ = n.book.add(entry, source, now.wall)
+    }
+    // A full answer means that the peer had more than it told.
+    if sent < MAX_ADDRESSES { n.peers[i].sent_getaddr = false }
+}
+
+/// Passes an address on to two peers.
+priv fn Node.relay_address(mut n: Node, from: u64, entry: PeerAddress) {
+    let able: Vec<u64> = []
+    for i in 0..n.peers.len() {
+        if i != from && n.peers[i].is_ready && n.peers[i].shares_addresses { able.push(i) }
+    }
+    n.random.shuffle(mut able)
+    for i in able.slice(0, std.num.min(2, able.len())) {
+        if n.peers[i].addresses_waiting.len() < MAX_ADDRESSES { n.peers[i].addresses_waiting.push(entry) }
+    }
+}
+
+// Headers.
+
+priv fn Node.work_of(n: Node, at: u32) -> uint.U256 { n.chain.index.entries[at.to_u64()].work }
+
+priv fn Node.height_of(n: Node, at: u32) -> u32 { n.chain.index.entries[at.to_u64()].height }
+
+/// The height of the best header we know.
+pub fn Node.header_height(n: Node) -> u32 { n.height_of(n.best_header) }
+
+/// How far a header chain that isn't trusted yet has got.
+pub fn Node.presync_height(n: Node) -> u32 {
+    let best: u32 = 0
+    for p in n.peers {
+        if p.header_sync is .Some(s) { best = std.num.max(best, s.height()) }
+    }
+    best
+}
+
+priv fn Node.find_best_header(mut n: Node) {
+    let best = n.chain.tip()
+    for i in 0..n.chain.index.entries.len() {
+        if n.chain.index.entries[i].failed { continue }
+        if n.chain.index.entries[i].work > n.work_of(best) { best = i.to_u32() }
+    }
+    n.best_header = best
+}
+
+priv fn Node.check_synced(mut n: Node, now: Now) {
+    if !n.is_syncing { return }
+    let tip = n.chain.tip()
+    if n.work_of(tip) < n.chain.params.min_chain_work { return }
+    if n.chain.index.entries[tip.to_u64()].header.time.to_i64() < now.wall - DAY { return }
+    n.is_syncing = false
+    n.events.push("up to date at height ${n.chain.height()}")
+}
+
+/// The work that a header chain needs before we store it: what the real chain has, or almost our own.
+priv fn Node.needed_work(n: Node) -> uint.U256 {
+    let tip = n.chain.tip()
+    let day = bitcoin.block_work(n.chain.index.entries[tip.to_u64()].header.bits).wrapping_mul_u64(144)
+    let ours = n.work_of(tip)
+    let near = if day > ours { uint.U256.ZERO } else { ours.wrapping_sub(day) }
+    let known = n.chain.params.min_chain_work
+    if near > known { near } else { known }
+}
+
+/// Asks for the headers after `locator`, unless the peer still owes us an answer.
+priv fn Node.ask_headers(mut n: Node, i: u64, locator: [bitcoin.Hash256], now: Now) -> bool {
+    if n.peers[i].asked_headers is .Some(since) {
+        if now.ms - since < HEADERS_ANSWER_TIME { return false }
+    }
+    n.send(i, "getheaders", encode_getheaders(locator, bitcoin.Hash256.ZERO))
+    n.peers[i].asked_headers = .Some(now.ms)
+    true
+}
+
+priv fn Node.ask_headers_after(mut n: Node, i: u64, at: u32, now: Now) -> bool {
+    n.ask_headers(i, n.chain.index.locator(at), now)
+}
+
+/// Asks for the next headers of a chain that we don't trust yet.
+priv fn Node.ask_sync_headers(mut n: Node, i: u64, from: bitcoin.Hash256, start: u32, now: Now) {
+    let locator: Vec<bitcoin.Hash256> = [from]
+    locator.append_copy(n.chain.index.locator(start))
+    // The last answer came, so this isn't a second question.
+    n.peers[i].asked_headers = .None
+    let _ = n.ask_headers(i, locator, now)
+}
+
+/// Notes that a peer has a block.
+priv fn Node.note_block(mut n: Node, i: u64, hash: bitcoin.Hash256) {
+    n.resolve_unknown(i)
+    let .Some(at) = n.chain.index.find(hash) else {
+        n.peers[i].unknown_hash = .Some(hash)
+        return
+    }
+    n.note_known(i, at)
+}
+
+priv fn Node.note_known(mut n: Node, i: u64, at: u32) {
+    if n.peers[i].best_known is .Some(old) {
+        if n.work_of(at) < n.work_of(old) { return }
+    }
+    n.peers[i].best_known = .Some(at)
+}
+
+priv fn Node.resolve_unknown(mut n: Node, i: u64) {
+    let .Some(hash) = n.peers[i].unknown_hash else { return }
+    let .Some(at) = n.chain.index.find(hash) else { return }
+    n.peers[i].unknown_hash = .None
+    n.note_known(i, at)
+}
+
+priv fn Node.on_inventory(mut n: Node, i: u64, list: [Inventory], now: Now) {
+    let news = false
+    for item in list {
+        if item.kind & 0xffff != INV_BLOCK { continue }
+        n.note_block(i, item.hash)
+        if n.chain.index.find(item.hash) is .None { news = true }
+    }
+    if news { let _ = n.ask_headers_after(i, n.best_header, now) }
+}
+
+priv fn Node.on_headers(
+    mut n: Node,
+    i: u64,
+    given: [bitcoin.BlockHeader],
+    now: Now,
+) needs { std.sys.Random } fails { chain.ChainError } {
+    let full = given.len() == MAX_HEADERS
+    if given.is_empty() {
+        n.peers[i].header_sync = .None
+        n.peers[i].asked_headers = .None
+        return
+    }
+    let last_hash = bitcoin.Hash256.ZERO
+    for k in 0..given.len() {
+        if k > 0 && given[k].prev_block != last_hash {
+            n.punish(i, "headers that don't follow each other", now)
+            return
+        }
+        last_hash = given[k].hash()
+        if !bitcoin.check_pow(last_hash, given[k].bits, n.chain.params) {
+            n.punish(i, "header without proof of work", now)
+            return
+        }
+    }
+
+    // Headers that `HeaderSync` gives back have enough work.
+    let trusted: Option<Vec<bitcoin.BlockHeader>> = .None
+    let more = false
+    if std.mem.replace(mut n.peers[i].header_sync, .None) is .Some(old) {
+        let sync = old
+        let progress = sync.process(given, full, n.chain.params)
+        if progress.ok {
+            if progress.more {
+                n.ask_sync_headers(i, sync.next_from(), sync.start, now)
+                n.peers[i].header_sync = .Some(sync)
+                more = true
+            }
+            if progress.ready.is_empty() {
+                if more { return }
+                n.peers[i].asked_headers = .None
+                n.after_last_header(i, .None, now)
+                return
+            }
+            trusted = .Some(progress.ready)
+        }
+        // Otherwise the peer may have changed to another chain. Treat these headers like any others.
+    }
+    let is_trusted = trusted is .Some(_)
+    let headers: Vec<bitcoin.BlockHeader> = trusted ?? given.to_vec()
+
+    let .Some(parent) = n.chain.index.find(headers[0].prev_block) else {
+        // Probably a new block, and we don't have the one before it yet.
+        n.note_block(i, last_hash)
+        let _ = n.ask_headers_after(i, n.best_header, now)
+        return
+    }
+    if !more { n.peers[i].asked_headers = .None }
+
+    let known = n.chain.index.find(headers[headers.len() - 1].hash())
+    if known is .Some(at) {
+        is_trusted = is_trusted || n.chain.index.has(n.best_header, at) || n.chain.is_active(at)
+    }
+    if !is_trusted {
+        let work = n.work_of(parent)
+        for header in headers { work = work.wrapping_add(bitcoin.block_work(header.bits)) }
+        if work < n.needed_work() {
+            // A chain that ends here isn't worth storing.
+            if full { n.start_header_sync(i, parent, headers, now)? } else { n.after_last_header(i, .None, now) }
+            return
+        }
+    }
+
+    let last: u32 = parent
+    for header in headers {
+        match try n.chain.submit_header(header, now.wall) {
+            .Ok(at) => { last = at }
+            .Err(.Invalid(why)) => {
+                // Our clocks may differ.
+                if why == chain.Invalid.Rule(.TimeTooNew) { return }
+                n.punish(i, "invalid header: ${why.reason()}", now)
+                return
+            }
+            .Err(e) => fail e,
+        }
+    }
+    if n.work_of(last) > n.work_of(n.best_header) { n.best_header = last }
+    if known is .None && n.work_of(last) > n.work_of(n.chain.tip()) { n.peers[i].last_news = now.ms }
+    n.note_known(i, last)
+    if full && !more { let _ = n.ask_headers_after(i, last, now) }
+    if !full { n.after_last_header(i, .Some(last), now) }
+}
+
+priv fn Node.start_header_sync(
+    mut n: Node,
+    i: u64,
+    parent: u32,
+    headers: [bitcoin.BlockHeader],
+    now: Now,
+) needs { std.sys.Random } fails { chain.ChainError } {
+    let sync = HeaderSync.new(n.chain.index, parent, n.needed_work(), now.wall, n.chain.params) catch { _ => fail .Io }
+    let progress = sync.process(headers, true, n.chain.params)
+    if !progress.ok || !progress.more { return }
+    n.ask_sync_headers(i, sync.next_from(), parent, now)
+    n.peers[i].header_sync = .Some(sync)
+}
+
+/// The peer has no more headers for us. `last` is its tip, if we stored it.
+priv fn Node.after_last_header(mut n: Node, i: u64, last: Option<u32>, now: Now) {
+    if n.is_syncing && is_outbound(n.peers[i]) {
+        let enough = if last is .Some(at) { n.work_of(at) >= n.chain.params.min_chain_work } else { false }
+        if !enough {
+            drop_peer(mut n, i, "its chain has too little work", now)
+            return
+        }
+    }
+    let .Some(at) = last else { return }
+    if n.peers[i].kind != Kind.Outbound || n.peers[i].is_protected || n.work_of(at) < n.work_of(n.chain.tip()) { return }
+    let count: u64 = 0
+    for p in n.peers { if p.is_protected { count += 1 } }
+    if count < MAX_PROTECTED { n.peers[i].is_protected = true }
+}
+
+priv fn Node.on_getheaders(mut n: Node, i: u64, locator: [bitcoin.Hash256], stop: bitcoin.Hash256, now: Now) {
+    // Our chain may still be a fake one. Say nothing about it, but answer.
+    if n.work_of(n.chain.tip()) < n.chain.params.min_chain_work {
+        n.send(i, "headers", encode_headers([]))
+        return
+    }
+    let headers: Vec<bitcoin.BlockHeader> = []
+    if locator.is_empty() {
+        let .Some(at) = n.chain.index.find(stop) else { return }
+        if !n.may_serve(at, now) { return }
+        headers.push(n.chain.index.entries[at.to_u64()].header.clone())
+        n.send(i, "headers", encode_headers(headers))
+        return
+    }
+    let height: u32 = 0
+    for hash in locator {
+        let .Some(at) = n.chain.index.find(hash) else { continue }
+        if n.chain.is_active(at) {
+            height = n.height_of(at)
+            break
+        }
+    }
+    let last = n.chain.tip()
+    for h in height + 1..n.chain.height() + 1 {
+        let at = n.chain.at_height(h)
+        headers.push(n.chain.index.entries[at.to_u64()].header.clone())
+        if n.chain.index.entries[at.to_u64()].hash == stop || headers.len() == MAX_HEADERS {
+            last = at
+            break
+        }
+    }
+    n.peers[i].best_sent = .Some(last)
+    n.send(i, "headers", encode_headers(headers))
+}
+
+/// Whether to send a block. Old blocks that aren't in the best chain would tell who we are.
+priv fn Node.may_serve(n: Node, at: u32, now: Now) -> bool {
+    let i = at.to_u64()
+    if n.chain.is_active(at) { return true }
+    if n.chain.index.entries[i].failed || !n.chain.index.entries[i].linked { return false }
+    n.chain.index.entries[i].header.time.to_i64() > now.wall - STALE_AGE
+}
+
+/// Answers one of the things a peer asked for. Returns whether there is more. Call it when the peer has
+/// taken most of what we sent.
+pub fn Node.serve(mut n: Node, id: u64, now: Now) -> bool needs { std.sys.Fs } fails { chain.ChainError } {
+    let .Some(i) = n.find(id) else { return false }
+    let missing: Vec<Inventory> = []
+    let sent = false
+    while !sent && n.peers[i].served < n.peers[i].requests.len() {
+        let item = n.peers[i].requests[n.peers[i].served]
+        n.peers[i].served += 1
+        let kind = item.kind & 0xffff
+        if kind != INV_BLOCK && kind != INV_COMPACT_BLOCK {
+            missing.push(item)
+            continue
+        }
+        // Like Bitcoin Core, say nothing about blocks that we don't have.
+        let .Some(at) = n.chain.index.find(item.hash) else { continue }
+        if n.chain.index.entries[at.to_u64()].data is .None || !n.may_serve(at, now) { continue }
+        let with_witness = kind == INV_COMPACT_BLOCK || item.kind & INV_WITNESS != 0
+        let bytes = if with_witness { n.chain.read_raw_block(at)? } else { n.chain.read_block(at)?.encode(.Strip) }
+        n.send(i, "block", bytes)
+        sent = true
+    }
+    if !missing.is_empty() { n.send(i, "notfound", encode_inventory(missing)) }
+    if n.peers[i].served < n.peers[i].requests.len() { return true }
+    n.peers[i].requests = []
+    n.peers[i].served = 0
+    false
+}
+
+// Blocks.
+
+/// Takes a block off the list of a peer. Returns whether it was there.
+priv fn Node.arrived(mut n: Node, i: u64, at: u32, now: Now) -> bool {
+    let list = n.peers[i].in_flight.clone()
+    for k in 0..list.len() {
+        if list[k] != at { continue }
+        // The next one had to wait for this one.
+        if k == 0 { n.peers[i].downloading_since = now.ms }
+        let _ = try n.peers[i].in_flight.remove(k)
+        let _ = n.in_flight.remove(at)
+        n.peers[i].stalling_since = .None
+        return true
+    }
+    false
+}
+
+priv fn Node.on_not_found(mut n: Node, i: u64, list: [Inventory]) {
+    for item in list {
+        if item.kind & 0xffff != INV_BLOCK { continue }
+        let .Some(at) = n.chain.index.find(item.hash) else { continue }
+        // It doesn't have the chain that we thought.
+        if n.peers[i].in_flight.contains(at) { n.peers[i].best_known = .None }
+    }
+}
+
+priv fn Node.on_block(
+    mut n: Node,
+    i: u64,
+    block: bitcoin.Block,
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let hash = block.header.hash()
+    let id = n.peers[i].id
+    let found = n.chain.index.find(hash)
+    let requested = false
+    if found is .Some(at) { requested = n.arrived(i, at, now) }
+    if !requested {
+        let .Some(parent) = n.chain.index.find(block.header.prev_block) else {
+            if !bitcoin.check_pow(hash, block.header.bits, n.chain.params) {
+                n.punish(i, "block without proof of work", now)
+                return
+            }
+            n.note_block(i, hash)
+            let _ = n.ask_headers_after(i, n.best_header, now)
+            return
+        }
+        let work = n.work_of(parent).wrapping_add(bitcoin.block_work(block.header.bits))
+        if work <= n.work_of(n.chain.tip()) || work < n.needed_work() { return }
+        if n.height_of(parent) + 1 > n.chain.height() + MAX_AHEAD { return }
+    }
+    match try n.chain.store_block(block, now.wall) {
+        .Ok(at) => {
+            n.peers[i].last_block = now.ms
+            if n.work_of(at) > n.work_of(n.best_header) { n.best_header = at }
+            n.note_known(i, at)
+            n.sources.insert(at, id)
+            n.has_work = true
+        }
+        .Err(.Invalid(why)) => {
+            n.find_best_header()
+            if why == chain.Invalid.Rule(.TimeTooNew) { return }
+            n.punish(i, "invalid block $hash: ${why.reason()}", now)
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// Connects up to `max` stored blocks to the best chain. `has_work` then says if there are more.
+pub fn Node.connect_blocks(mut n: Node, max: u64, now: Now) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let before = n.chain.tip()
+    n.has_work = n.chain.advance(max)?
+    let failures = n.chain.take_failures()
+    for failure in failures {
+        let entry = n.chain.index.entries[failure.block.to_u64()].hash
+        n.events.push("invalid block $entry: ${failure.why.reason()}")
+        let .Some(id) = n.sources.lookup(failure.block) else { continue }
+        if n.find(id) is .Some(i) { n.punish(i, "invalid block $entry: ${failure.why.reason()}", now) }
+    }
+    if !failures.is_empty() {
+        n.find_best_header()
+        for i in 0..n.peers.len() {
+            if n.peers[i].best_known is .Some(at) {
+                if n.chain.index.entries[at.to_u64()].failed {
+                    n.peers[i].best_known = .None
+                    n.peers[i].last_common = .None
+                }
+            }
+        }
+    }
+    let tip = n.chain.tip()
+    if tip == before { return }
+    n.tip_changed = now.ms
+    n.stalling_limit = std.num.max(STALLING_MIN, n.stalling_limit * 85 / 100)
+    if n.has_work { return }
+    n.sources = Map.new()
+    n.check_synced(now)
+    if n.is_syncing { n.announced = tip } else { n.announce(tip) }
+}
+
+/// Whether a peer already has a block, or got its header from us.
+priv fn Node.peer_has(n: Node, i: u64, at: u32) -> bool {
+    if n.peers[i].best_known is .Some(best) { if n.chain.index.has(best, at) { return true } }
+    if n.peers[i].best_sent is .Some(best) { if n.chain.index.has(best, at) { return true } }
+    false
+}
+
+/// Tells everyone about the new tip.
+priv fn Node.announce(mut n: Node, tip: u32) {
+    let fork = n.height_of(n.chain.index.common_ancestor(n.announced, tip))
+    n.announced = tip
+    let height = n.height_of(tip)
+    if height == fork { return }
+    let hash = n.chain.index.entries[tip.to_u64()].hash
+    for i in 0..n.peers.len() {
+        if !n.peers[i].is_ready || n.peer_has(i, tip) { continue }
+        // Send headers if they follow something that the peer has.
+        let headers: Vec<bitcoin.BlockHeader> = []
+        let follows = false
+        if n.peers[i].wants_headers && (height - fork).to_u64() <= MAX_ANNOUNCED {
+            for h in fork + 1..height + 1 {
+                let at = n.chain.at_height(h)
+                if n.peer_has(i, at) { continue }
+                if headers.is_empty() { follows = n.peer_has(i, n.chain.index.entries[at.to_u64()].parent) }
+                headers.push(n.chain.index.entries[at.to_u64()].header.clone())
+            }
+        }
+        if follows {
+            n.send(i, "headers", encode_headers(headers))
+            n.peers[i].best_sent = .Some(tip)
+        } else {
+            n.send(i, "inv", encode_inventory([Inventory { kind: INV_BLOCK, hash }]))
+        }
+    }
+}
+
+/// Picks up to `count` blocks to ask a peer for. If it can't have any because the window is full, the second
+/// value is the peer that holds the window up.
+priv fn Node.next_blocks(mut n: Node, i: u64, count: u64) -> (Vec<u32>, Option<u64>) {
+    let none: (Vec<u32>, Option<u64>) = ([], .None)
+    n.resolve_unknown(i)
+    let tip = n.chain.tip()
+    let .Some(best) = n.peers[i].best_known else { return none }
+    if n.work_of(best) < n.work_of(tip) || n.work_of(best) < n.chain.params.min_chain_work { return none }
+    let fork = n.chain.index.common_ancestor(best, tip)
+    let last = n.peers[i].last_common ?? fork
+    if n.work_of(fork) > n.work_of(last) || !n.chain.index.has(best, last) { last = fork }
+    n.peers[i].last_common = .Some(last)
+    if last == best { return none }
+    let base = n.height_of(last)
+    if base > n.chain.height() + MAX_BACKLOG { return none }
+
+    let best_height = n.height_of(best)
+    let limited = !has_all_blocks(n.peers[i])
+    let end = base + DOWNLOAD_WINDOW
+    let top = std.num.min(best_height, end + 1)
+    // The blocks from the shared one up to the end of the window, lowest first.
+    let path: Vec<u32> = Vec.filled((top - base).to_u64(), 0u32)
+    let next = n.chain.index.ancestor(best, top)
+    for k in 0..path.len() {
+        path[path.len() - 1 - k] = next
+        next = n.chain.index.entries[next.to_u64()].parent
+    }
+    let picked: Vec<u32> = []
+    let waiting_for: Option<u64> = .None
+    let id = n.peers[i].id
+    for at in path {
+        let k = at.to_u64()
+        if n.chain.index.entries[k].failed { return (picked, .None) }
+        if n.chain.index.entries[k].data is .Some(_) {
+            if n.chain.index.entries[k].linked { n.peers[i].last_common = .Some(at) }
+            continue
+        }
+        if n.in_flight.lookup(at) is .Some(other) {
+            if waiting_for is .None { waiting_for = .Some(other) }
+            continue
+        }
+        let height = n.chain.index.entries[k].height
+        if height > end {
+            if picked.is_empty() && waiting_for != .Some(id) { return (picked, waiting_for) }
+            return (picked, .None)
+        }
+        if limited && best_height - height >= LIMITED_BLOCKS - 2 { continue }
+        picked.push(at)
+        if picked.len() == count { break }
+    }
+    (picked, .None)
+}
+
+priv fn Node.ask_blocks(mut n: Node, i: u64, now: Now) {
+    let busy = n.peers[i].in_flight.len()
+    if busy >= MAX_IN_FLIGHT { return }
+    let next = n.next_blocks(i, MAX_IN_FLIGHT - busy)
+    if !next.0.is_empty() {
+        let list: Vec<Inventory> = []
+        if busy == 0 { n.peers[i].downloading_since = now.ms }
+        let id = n.peers[i].id
+        for at in next.0 {
+            list.push(Inventory { kind: INV_BLOCK | INV_WITNESS, hash: n.chain.index.entries[at.to_u64()].hash })
+            n.peers[i].in_flight.push(at)
+            n.in_flight.insert(at, id)
+        }
+        n.send(i, "getdata", encode_inventory(list))
+        return
+    }
+    if busy > 0 { return }
+    let .Some(slow) = next.1 else { return }
+    let .Some(k) = n.find(slow) else { return }
+    if n.peers[k].stalling_since is .None { n.peers[k].stalling_since = .Some(now.ms) }
+}
+
+/// Does everything that depends on the time or on what changed: asks for headers and blocks, and drops peers
+/// that don't answer. Call it after messages, and at least every second or so.
+pub fn Node.tick(mut n: Node, now: Now) {
+    n.check_synced(now)
+    let ids: Vec<u64> = []
+    for p in n.peers { ids.push(p.id) }
+    let preferred: u64 = 0
+    let started: u64 = 0
+    for p in n.peers {
+        if p.is_ready && is_preferred(p) { preferred += 1 }
+        if p.sync_started { started += 1 }
+    }
+    for id in ids {
+        // Each step can drop the peer.
+        if n.tick_basics(id, now) {
+            let .Some(i) = n.find(id) else { continue }
+            let may_sync = has_blocks(n.peers[i]) && (is_preferred(n.peers[i]) || preferred == 0 || n.in_flight.len() == 0)
+            let recent = n.chain.index.entries[n.best_header.to_u64()].header.time.to_i64() > now.wall - DAY
+            if !n.peers[i].sync_started && has_blocks(n.peers[i]) && ((started == 0 && may_sync) || recent) {
+                n.start_sync(i, now)
+                started += 1
+            }
+            if !n.check_downloads(i, recent, started, preferred, now) { continue }
+            if (may_sync && has_all_blocks(n.peers[i])) || (!n.is_syncing && has_blocks(n.peers[i])) { n.ask_blocks(i, now) }
+        }
+    }
+    drop_extra(mut n, now)
+}
+
+priv fn Node.start_sync(mut n: Node, i: u64, now: Now) {
+    // From one block before our best header, so an up-to-date peer has something to say.
+    let from = n.chain.index.entries[n.best_header.to_u64()].parent
+    if !n.ask_headers_after(i, from, now) { return }
+    n.peers[i].sync_started = true
+    let behind = std.num.max(0, now.wall - n.chain.index.entries[n.best_header.to_u64()].header.time.to_i64())
+    n.peers[i].headers_deadline = .Some(now.ms + HEADERS_TIMEOUT + behind / n.chain.params.pow_spacing)
+}
+
+/// The handshake, pings and addresses. Returns whether the peer is ready for the rest.
+priv fn Node.tick_basics(mut n: Node, id: u64, now: Now) -> bool {
+    let .Some(i) = n.find(id) else { return false }
+    if !n.peers[i].is_ready {
+        if now.ms - n.peers[i].connected > HANDSHAKE_TIMEOUT { drop_peer(mut n, i, "no handshake", now) }
+        return false
+    }
+    if n.peers[i].ping is .Some(ping) {
+        if now.ms - ping.1 > PING_TIMEOUT {
+            drop_peer(mut n, i, "no answer to a ping", now)
+            return false
+        }
+    } else if now.ms - n.peers[i].last_ping > PING_INTERVAL && n.peers[i].version > PING_NONCE_VERSION {
+        let nonce = n.random.next()
+        n.peers[i].ping = .Some((nonce, now.ms))
+        n.peers[i].last_ping = now.ms
+        n.send(i, "ping", encode_nonce(nonce))
+    }
+    if now.ms >= n.peers[i].next_addresses {
+        let list = std.mem.replace(mut n.peers[i].addresses_waiting, [])
+        n.send_addresses(i, list)
+        n.peers[i].next_addresses = now.ms + ADDRESS_INTERVAL / 2 + n.random.below(ADDRESS_INTERVAL.to_u64()).to_i64()
+    }
+    true
+}
+
+/// Drops the peer and returns false if it's too slow.
+priv fn Node.check_downloads(mut n: Node, i: u64, recent: bool, started: u64, preferred: u64, now: Now) -> bool {
+    if n.peers[i].stalling_since is .Some(since) {
+        if now.ms - since > n.stalling_limit {
+            // If the trouble is our own connection, the next peer needs more time.
+            n.stalling_limit = std.num.min(STALLING_MAX, n.stalling_limit * 2)
+            drop_peer(mut n, i, "holds up the block download", now)
+            return false
+        }
+    }
+    if !n.peers[i].in_flight.is_empty() {
+        let others: i64 = -1
+        for p in n.peers { if !p.in_flight.is_empty() { others += 1 } }
+        let limit = n.chain.params.pow_spacing * SECOND
+        if now.ms - n.peers[i].downloading_since > limit + limit * others / 2 {
+            drop_peer(mut n, i, "block took too long", now)
+            return false
+        }
+    }
+    if recent {
+        n.peers[i].headers_deadline = .None
+    } else if n.peers[i].headers_deadline is .Some(deadline) {
+        let others = preferred - if is_preferred(n.peers[i]) { 1 } else { 0 }
+        if now.ms > deadline && started == 1 && others > 0 {
+            drop_peer(mut n, i, "headers took too long", now)
+            return false
+        }
+    }
+    n.check_keeps_up(i, now)
+}
+
+/// Drops peers we chose whose chain stays behind ours: they could be there to hide the real one.
+priv fn Node.check_keeps_up(mut n: Node, i: u64, now: Now) -> bool {
+    if n.peers[i].is_protected || !is_outbound(n.peers[i]) || !n.peers[i].sync_started { return true }
+    let tip = n.chain.tip()
+    let theirs = if n.peers[i].best_known is .Some(at) { n.work_of(at) } else { uint.U256.ZERO }
+    if theirs >= n.work_of(tip) {
+        n.peers[i].behind_deadline = .None
+        return true
+    }
+    let deadline = n.peers[i].behind_deadline ?? 0
+    if deadline == 0 || theirs >= n.peers[i].behind_work {
+        n.peers[i].behind_deadline = .Some(now.ms + BEHIND_TIMEOUT)
+        n.peers[i].behind_work = n.work_of(tip)
+        n.peers[i].behind_block = tip
+        n.peers[i].asked_again = false
+        return true
+    }
+    if now.ms <= deadline { return true }
+    if n.peers[i].asked_again {
+        drop_peer(mut n, i, "its chain is behind", now)
+        return false
+    }
+    let parent = n.chain.index.entries[n.peers[i].behind_block.to_u64()].parent
+    let _ = n.ask_headers_after(i, parent, now)
+    n.peers[i].asked_again = true
+    n.peers[i].behind_deadline = .Some(now.ms + HEADERS_ANSWER_TIME)
+    true
+}

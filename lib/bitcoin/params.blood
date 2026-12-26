@@ -48,6 +48,15 @@ pub struct Params {
     pub p2sh_exception: Hash256 = Hash256.ZERO
     /// The one old block that breaks Taproot and is valid anyway. Zero if there is none.
     pub taproot_exception: Hash256 = Hash256.ZERO
+    /// The real chain has at least this much work. A node ignores blocks from chains with less, so nobody
+    /// can fill its disk with easy ones.
+    pub min_chain_work: uint.U256 = uint.U256.ZERO
+    /// Host names that give the addresses of some nodes.
+    pub dns_seeds: Vec<str> = []
+    /// While a header chain hasn't shown enough work, remember one bit of every this many headers.
+    pub header_commitment_period: u32 = 275
+    /// How many headers to check against those bits before trusting the oldest.
+    pub header_buffer: u64 = 7017
 }
 
 /// How many blocks one difficulty period has.
@@ -60,6 +69,9 @@ priv const EASY_LIMIT: uint.U256 = uint.U256 {
 
 // `Hash256.parse` for the constants below, which the genesis test checks.
 priv fn known_hash(text: str) -> Hash256 { Hash256.parse(text) ?? Hash256.ZERO }
+
+// The same for amounts of work, in the usual hex order.
+priv fn known_work(text: str) -> uint.U256 { known_hash(text).to_number() }
 
 // One signature from either of two keys.
 priv const SIGNET_CHALLENGE: str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"
@@ -80,6 +92,18 @@ pub fn Params.of(network: Network) -> Params {
             segwit_height: 481_824
             p2sh_exception: known_hash("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22")
             taproot_exception: known_hash("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad")
+            min_chain_work: known_work("000000000000000000000000000000000000000145ec036acc5ba740052af1a0")
+            header_commitment_period: 649
+            header_buffer: 15400
+            dns_seeds: [
+                "dnsseed.bluematt.me",
+                "seed.bitcoin.jonasschnelli.ch",
+                "seed.btc.petertodd.net",
+                "seed.bitcoin.sprovoost.nl",
+                "dnsseed.emzy.de",
+                "seed.bitcoin.wiz.biz",
+                "seed.mainnet.achownodes.org",
+            ]
         },
         .Testnet3 => Params {
             network
@@ -95,6 +119,15 @@ pub fn Params.of(network: Network) -> Params {
             csv_height: 770_112
             segwit_height: 834_624
             p2sh_exception: known_hash("00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105")
+            min_chain_work: known_work("0000000000000000000000000000000000000000000017f49f702147f10c0eb6")
+            header_commitment_period: 682
+            header_buffer: 14613
+            dns_seeds: [
+                "testnet-seed.bitcoin.jonasschnelli.ch",
+                "seed.tbtc.petertodd.net",
+                "testnet-seed.bluematt.me",
+                "seed.testnet.achownodes.org",
+            ]
         },
         .Testnet4 => Params {
             network
@@ -104,6 +137,13 @@ pub fn Params.of(network: Network) -> Params {
             pow_limit: EASY_LIMIT
             min_difficulty_blocks: true
             bip94: true
+            min_chain_work: known_work("000000000000000000000000000000000000000000000e346a558455ade8eca9")
+            header_commitment_period: 616
+            header_buffer: 16199
+            dns_seeds: [
+                "seed.testnet4.bitcoin.sprovoost.nl",
+                "seed.testnet4.wiz.biz",
+            ]
         },
         .Signet => Params {
             network
@@ -112,6 +152,13 @@ pub fn Params.of(network: Network) -> Params {
             genesis_hash: known_hash("00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6")
             pow_limit: uint.U256 { limbs: [0, 0, 0, 0x00000377ae000000] }
             signet_challenge: std.enc.hex_decode_vec(SIGNET_CHALLENGE) ?? []
+            min_chain_work: known_work("00000000000000000000000000000000000000000000000000001090e9dc1520")
+            header_commitment_period: 629
+            header_buffer: 15885
+            dns_seeds: [
+                "seed.signet.bitcoin.sprovoost.nl",
+                "seed.signet.achownodes.org",
+            ]
         },
         .Regtest => Params {
             network

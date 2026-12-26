@@ -1,0 +1,164 @@
+namespace p2p
+
+// Each key lasts this many messages. Someone who steals the current key can't read older ones.
+priv const REKEY_INTERVAL: u32 = 224
+/// How many bytes a packet's length takes.
+pub const LENGTH_SIZE: u64 = 3
+/// How many bytes a packet adds to its contents: the length, a header byte and the tag.
+pub const PACKET_OVERHEAD: u64 = LENGTH_SIZE + 1 + 16
+/// What ends the random bytes at the start of a connection.
+pub const TERMINATOR_SIZE: u64 = 16
+// The header bit of a packet to ignore.
+priv const IGNORE_BIT: u8 = 0x80
+// The bytes that one length key encrypts, and then the next key.
+priv const LENGTH_STREAM: u64 = 3 * 224 + 32
+
+priv fn nonce_of(first: u32, second: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..4u64 { out[i] = (first >> (8 * i.to_u32())).to_u8() }
+    for i in 0..8u64 { out[4 + i] = (second >> (8 * i)).to_u8() }
+    out
+}
+
+/// The stream cipher for packet lengths (BIP324's FSChaCha20).
+priv struct LengthCipher {
+    priv stream: std.bytes.Bytes
+    priv used: u64
+    priv rekeys: u64
+}
+
+priv fn length_stream(key: [u8; 32], rekeys: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(LENGTH_STREAM)
+    let zeros = std.bytes.Bytes.zeroed(LENGTH_STREAM)
+    // The only failure is a message of 256 GiB.
+    assert (try std.crypto.chacha20_xor_into(key, 0, nonce_of(0, rekeys), zeros, mut out.slice_mut(0, LENGTH_STREAM))).is_ok()
+    out
+}
+
+priv fn LengthCipher.new(key: [u8; 32]) -> LengthCipher {
+    LengthCipher { stream: length_stream(key, 0), used: 0, rekeys: 0 }
+}
+
+/// Encrypts or decrypts the next length.
+priv fn LengthCipher.apply(mut c: LengthCipher, bytes: [u8; 3]) -> [u8; 3] {
+    let out = bytes
+    for i in 0..LENGTH_SIZE { out[i] ^= c.stream.byte(c.used + i) }
+    c.used += LENGTH_SIZE
+    if c.used == LENGTH_STREAM - 32 {
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32u64 { key[i] = c.stream.byte(c.used + i) }
+        c.rekeys += 1
+        c.used = 0
+        c.stream.zeroize()
+        c.stream = length_stream(key, c.rekeys)
+    }
+    out
+}
+
+/// The cipher for packet contents, which also proves who wrote them (BIP324's FSChaCha20Poly1305).
+priv struct PacketCipher {
+    priv key: [u8; 32]
+    priv packets: u32 = 0
+    priv rekeys: u64 = 0
+}
+
+priv fn PacketCipher.next(mut c: PacketCipher) {
+    c.packets += 1
+    if c.packets < REKEY_INTERVAL { return }
+    let zeros: [u8; 32] = [0; 32]
+    let key: [u8; 32] = [0; 32]
+    assert (try std.crypto.chacha20_xor_into(c.key, 1, nonce_of(0xffffffff, c.rekeys), zeros, mut key)).is_ok()
+    c.key = key
+    c.packets = 0
+    c.rekeys += 1
+}
+
+/// Both directions of an encrypted connection.
+pub struct Cipher {
+    priv send_length: LengthCipher
+    priv send_packet: PacketCipher
+    priv receive_length: LengthCipher
+    priv receive_packet: PacketCipher
+    pub send_terminator: [u8; 16]
+    pub receive_terminator: [u8; 16]
+    /// Two people can compare this to check that nobody sits between their nodes.
+    pub session_id: [u8; 32]
+}
+
+priv fn derive(secret: [u8; 32], info: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    assert (try std.crypto.hkdf_sha256_expand_into(secret, std.bytes.of_str(info), mut out)).is_ok()
+    out
+}
+
+priv fn half(bytes: [u8; 32], from: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = bytes[from + i] }
+    out
+}
+
+/// Makes the keys from the secret that both ends worked out. `magic` stops a node from joining the wrong
+/// network.
+pub fn Cipher.new(shared: [u8; 32], magic: [u8; 4], is_initiator: bool) -> Cipher {
+    let salt = std.bytes.Bytes.new()
+    salt.push_str("bitcoin_v2_shared_secret")
+    salt.push_bytes(magic)
+    let secret = std.crypto.hkdf_sha256_extract(salt, shared)
+    let terminators = derive(secret, "garbage_terminators")
+    let ours = if is_initiator { "initiator" } else { "responder" }
+    let theirs = if is_initiator { "responder" } else { "initiator" }
+    Cipher {
+        send_length: LengthCipher.new(derive(secret, "${ours}_L"))
+        send_packet: PacketCipher { key: derive(secret, "${ours}_P") }
+        receive_length: LengthCipher.new(derive(secret, "${theirs}_L"))
+        receive_packet: PacketCipher { key: derive(secret, "${theirs}_P") }
+        send_terminator: half(terminators, if is_initiator { 0 } else { 16 })
+        receive_terminator: half(terminators, if is_initiator { 16 } else { 0 })
+        session_id: derive(secret, "session_id")
+    }
+}
+
+/// Appends a packet to `out`. `aad` isn't sent, but the other side needs the same bytes to read the packet.
+pub fn Cipher.encrypt(mut c: Cipher, contents: [u8], aad: [u8], ignore: bool, mut out: std.bytes.Bytes) {
+    let n = contents.len()
+    assert n < 1 << 24
+    out.push_bytes(c.send_length.apply([(n & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), (n >> 16).to_u8()]))
+    let header: [u8; 1] = [if ignore { IGNORE_BIT } else { 0 }]
+    let nonce = nonce_of(c.send_packet.packets, c.send_packet.rekeys)
+    let none: [u8] = []
+    // Better to stop than to send something in the clear.
+    let sealed = try std.crypto.chacha20_poly1305_seal_spans(c.send_packet.key, nonce, aad, header, contents, none, mut out)
+    assert sealed.is_ok()
+    c.send_packet.next()
+}
+
+/// Reads the length of the next packet's contents.
+pub fn Cipher.decrypt_length(mut c: Cipher, bytes: [u8; 3]) -> u64 {
+    let n = c.receive_length.apply(bytes)
+    n[0].to_u64() | (n[1].to_u64() << 8) | (n[2].to_u64() << 16)
+}
+
+/// The rest of the packet: its header and contents, or `.None` if someone changed it.
+pub fn Cipher.decrypt(mut c: Cipher, sealed: [u8], aad: [u8]) -> Option<Packet> {
+    if sealed.len() < 17 { return .None }
+    let nonce = nonce_of(c.receive_packet.packets, c.receive_packet.rekeys)
+    let plain = std.bytes.Bytes.zeroed(sealed.len() - 16)
+    let opened = try std.crypto.chacha20_poly1305_open_into(
+        c.receive_packet.key,
+        nonce,
+        aad,
+        sealed,
+        mut plain.slice_mut(0, sealed.len() - 16),
+    )
+    if opened is .Err(_) { return .None }
+    c.receive_packet.next()
+    let ignore = plain.byte(0) & IGNORE_BIT != 0
+    plain.consume(1)
+    .Some(Packet { ignore, contents: plain })
+}
+
+pub struct Packet {
+    /// The packet only hides how much the sender has to say.
+    pub ignore: bool
+    pub contents: std.bytes.Bytes
+}

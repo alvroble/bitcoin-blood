@@ -1,0 +1,19 @@
+/// `p2p`: Bitcoin's network protocol, and a node that downloads the chain from its peers and serves it.
+/// Only `server.blood` touches the network. The rest takes bytes and the time and returns bytes, so tests
+/// can run it without either.
+Package {
+    name: "p2p"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Net, .Random, .Clock, .Process]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+        Dep { name: "uint", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["getpeername"]
+    }
+}

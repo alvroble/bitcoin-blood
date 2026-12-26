@@ -1,4 +1,4 @@
-/// `secp`: the signature checks Bitcoin needs, done by the same `libsecp256k1` that Bitcoin Core uses.
+/// `secp`: the signature checks and key exchange Bitcoin needs, done by the same `libsecp256k1` that Bitcoin Core uses.
 /// Its C source is in `vendor/`, so there is nothing to install. The C code runs outside Blood's
 /// checks, so `secp.blood` checks every length before it calls it.
 Package {
@@ -13,6 +13,8 @@ Package {
             "bitcoin_blood_ecdsa_is_low_s",
             "bitcoin_blood_schnorr_verify",
             "bitcoin_blood_tweak_check",
+            "bitcoin_blood_ellswift_create",
+            "bitcoin_blood_ellswift_xdh",
         ]
         common: Link {
             c_sources: ["shim.c"]

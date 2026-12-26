@@ -1,0 +1,114 @@
+namespace p2p
+
+/// The kinds of address this node can connect to. Peers also send Tor, I2P and CJDNS addresses, which it
+/// skips.
+@derive(Copy, Eq, Ord, Show)
+pub enum Family {
+    V4
+    V6
+}
+
+/// Where a node listens. An IPv4 address is in the last four bytes of `ip`, after the usual IPv6 prefix.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Address {
+    pub ip: [u8; 16]
+    pub port: u16
+}
+
+priv const V4_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+
+pub const Address.NONE: Address = Address { ip: [0; 16], port: 0 }
+
+/// For a `std.SecureMap`: peers pick which addresses they send.
+impl std.SipHash for Address {
+    fn sip_hash(a: Self, key: std.crypto.SipKey) -> u64 { key.hash13(a.key()) }
+}
+
+pub fn Address.v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Address {
+    Address { ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d], port }
+}
+
+pub fn Address.of_socket(at: std.sys.SocketAddr) -> Address {
+    match at.ip() {
+        .V4(ip) => {
+            let o = ip.octets()
+            Address.v4(o[0], o[1], o[2], o[3], at.port())
+        }
+        .V6(ip) => Address { ip: ip.octets(), port: at.port() },
+    }
+}
+
+pub fn Address.to_socket(a: Address) -> std.sys.SocketAddr {
+    match a.family() {
+        .V4 => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([a.ip[12], a.ip[13], a.ip[14], a.ip[15]]), a.port),
+        .V6 => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(a.ip), a.port),
+    }
+}
+
+/// Reads `1.2.3.4`, `1.2.3.4:8333`, `::1` or `[::1]:8333`.
+pub fn Address.parse(text: str, default_port: u16) -> Option<Address> {
+    let bytes = std.bytes.of_str(text)
+    if (try std.sys.SocketAddr.parse_bytes(bytes)) is .Ok(at) { return .Some(Address.of_socket(at)) }
+    match try std.sys.IpAddr.parse_bytes(bytes) {
+        .Ok(ip) => .Some(Address.of_socket(std.sys.SocketAddr.from_ip(ip, default_port))),
+        .Err(_) => .None,
+    }
+}
+
+impl std.Show for Address {
+    fn show(a: Self, mut s: str) { s.push(a.to_socket().text()) }
+}
+
+pub fn Address.family(a: Address) -> Family { if std.bytes.starts_with(a.ip, V4_PREFIX) { .V4 } else { .V6 } }
+
+/// The address and port as bytes, to hash.
+pub fn Address.key(a: Address) -> [u8; 18] {
+    let out: [u8; 18] = [0; 18]
+    for i in 0..16u64 { out[i] = a.ip[i] }
+    out[16] = (a.port >> 8).to_u8()
+    out[17] = (a.port & 0xff).to_u8()
+    out
+}
+
+/// The same host with no port.
+pub fn Address.host(a: Address) -> Address { Address { ip: a.ip, port: 0 } }
+
+priv fn is_routable_v4(ip: [u8; 4]) -> bool {
+    let a = ip[0]
+    let b = ip[1]
+    let c = ip[2]
+    let reserved = a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && b >= 64 && b < 128)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b < 32)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+    !reserved
+}
+
+/// Whether the address can be on the public internet.
+pub fn Address.is_routable(a: Address) -> bool {
+    if a.port == 0 { return false }
+    if a.family() == Family.V4 { return is_routable_v4([a.ip[12], a.ip[13], a.ip[14], a.ip[15]]) }
+    let ip = a.ip
+    // 2000::/3 has every public address. These parts of it are for other uses. The wrapped IPv4 ranges
+    // outside it aren't worth dialing.
+    if ip[0] & 0xe0 != 0x20 { return false }
+    let documentation = ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8
+    let hashes = ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && (ip[3] & 0xf0 == 0x10 || ip[3] & 0xf0 == 0x20)
+    !documentation && !hashes
+}
+
+/// Addresses that one organization can easily have many of share a group: 16 bits of IPv4 or 32 bits of
+/// IPv6. A node spreads its connections over groups.
+pub fn Address.group(a: Address) -> [u8; 5] {
+    let ip = a.ip
+    if a.family() == Family.V4 { return [4, ip[12], ip[13], 0, 0] }
+    // 6to4 and Teredo addresses belong to whoever has the IPv4 address inside.
+    if ip[0] == 0x20 && ip[1] == 0x02 { return [4, ip[2], ip[3], 0, 0] }
+    if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0 && ip[3] == 0 { return [4, ip[12] ^ 0xff, ip[13] ^ 0xff, 0, 0] }
+    [6, ip[0], ip[1], ip[2], ip[3]]
+}

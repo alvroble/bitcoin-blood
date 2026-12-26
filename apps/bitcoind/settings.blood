@@ -1,0 +1,127 @@
+namespace bitcoind
+
+priv const USAGE: str = """
+    usage: bitcoind [-OPTION=VALUE]...
+
+      -chain=NAME            main (default), test, testnet4, signet or regtest
+      -datadir=DIR           where to keep everything (default: ~/.bitcoin-blood)
+      -connect=ADDRESS       only connect to this node; can be repeated
+      -listen=0              don't accept connections
+      -bind=ADDRESS          accept connections here instead of everywhere; can be repeated
+      -port=N                the port to accept connections on
+      -v2transport=0         don't encrypt connections (BIP324)
+      -dbcache=MIB           memory for unspent outputs (default: 256)
+      -minimumchainwork=HEX  ignore chains with less work than this
+      -stopatheight=N        stop at this height
+
+    """
+
+/// What the command line asks for.
+pub struct Settings {
+    pub network: bitcoin.Network
+    pub dir: str
+    pub connect: Vec<p2p.Address>
+    pub listen: Vec<p2p.Address>
+    pub encrypt: bool
+    pub cache_limit: u64
+    pub min_chain_work: Option<uint.U256>
+    pub stop_at_height: u32
+}
+
+priv fn number(name: str, value: str, max: u64) -> u64 fails { Failure } {
+    let n = value.parse_u64() catch { _ => fail Failure { message: "$name needs a number, not '$value'" } }
+    if n > max { fail Failure { message: "$name can't be over $max" } }
+    n
+}
+
+priv fn switch(name: str, value: str) -> bool fails { Failure } {
+    match value {
+        "" | "1" => true,
+        "0" => false,
+        _ => fail Failure { message: "$name can be 0 or 1, not '$value'" },
+    }
+}
+
+priv fn address(name: str, value: str, port: u16) -> p2p.Address fails { Failure } {
+    p2p.Address.parse(value, port) ?? fail Failure { message: "$name needs an IP address, not '$value'" }
+}
+
+/// Reads the command line. The options have Bitcoin Core's names.
+pub fn read_settings(args: [str], home: str) -> Settings fails { Failure } {
+    let network: bitcoin.Network = .Mainnet
+    let folder = "main"
+    let dir = "$home/.bitcoin-blood"
+    let connect: Vec<str> = []
+    let bind: Vec<str> = []
+    let listen: Option<bool> = .None
+    let port: Option<u16> = .None
+    let encrypt = true
+    let cache: u64 = 256
+    let work: Option<uint.U256> = .None
+    let stop_at_height: u32 = 0
+    for arg in args {
+        let text: str = arg.clone()
+        // Both `-chain` and `--chain` are fine.
+        while text.starts_with("-") { text = text.strip_prefix("-") ?? "" }
+        let name: str = text.clone()
+        let value = ""
+        if (try text.split_once("=")) is .Ok(pair) {
+            name = pair.before
+            value = pair.after
+        }
+        if !arg.starts_with("-") { fail Failure { message: "unknown argument: $arg\n\n$USAGE" } }
+        match name {
+            "help" | "h" | "?" => fail Failure { message: USAGE },
+            "chain" => {
+                folder = value.clone()
+                network = match value {
+                    "main" => .Mainnet,
+                    "test" => .Testnet3,
+                    "testnet4" => .Testnet4,
+                    "signet" => .Signet,
+                    "regtest" => .Regtest,
+                    _ => fail Failure { message: "unknown chain: '$value'" },
+                }
+            }
+            "datadir" => { dir = value }
+            "connect" => connect.push(value),
+            "bind" => bind.push(value),
+            "listen" => { listen = .Some(switch(name, value)?) }
+            "port" => { port = .Some(number(name, value, 65535)?.to_u16()) }
+            "v2transport" => { encrypt = switch(name, value)? }
+            "dbcache" => { cache = number(name, value, 1 << 20)? }
+            "stopatheight" => { stop_at_height = number(name, value, 0xffffffff)?.to_u32() }
+            "minimumchainwork" => {
+                let digits = value.replace("0x", "")
+                if digits.len() > 64 { fail Failure { message: "$name is too long" } }
+                let padded = ""
+                for _ in digits.len()..64 { padded.push("0") }
+                padded.push(digits)
+                let parsed = bitcoin.Hash256.parse(padded) catch { _ => fail Failure { message: "$name needs a hex number" } }
+                work = .Some(parsed.to_number())
+            }
+            _ => fail Failure { message: "unknown option: $arg\n\n$USAGE" },
+        }
+    }
+    let default_port = bitcoin.Params.of(network).port
+    let peers: Vec<p2p.Address> = []
+    for text in connect { peers.push(address("connect", text, default_port)?) }
+    let places: Vec<p2p.Address> = []
+    let own_port = port ?? default_port
+    for text in bind { places.push(address("bind", text, own_port)?) }
+    // Like Bitcoin Core, someone who names the peers probably doesn't want others.
+    if places.is_empty() && (listen ?? connect.is_empty()) {
+        places.push(p2p.Address.v4(0, 0, 0, 0, own_port))
+    }
+    if listen == .Some(false) { places = [] }
+    Settings {
+        network
+        dir: "$dir/$folder"
+        connect: peers
+        listen: places
+        encrypt
+        cache_limit: cache * 1024 * 1024
+        min_chain_work: work
+        stop_at_height
+    }
+}

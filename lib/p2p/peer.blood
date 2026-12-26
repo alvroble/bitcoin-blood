@@ -1,0 +1,101 @@
+namespace p2p
+
+/// Why we have a connection.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// They connected to us.
+    Inbound
+    /// We chose it from the address book.
+    Outbound
+    /// Like `Outbound`, but we exchange no addresses over it. That makes it harder to find out who we are
+    /// connected to.
+    BlocksOnly
+    /// Only to see if there is a node at the address.
+    Feeler
+    /// The person who runs this node asked for it.
+    Manual
+}
+
+/// The time, twice: `wall` is the Unix time in seconds, for the rules. `ms` only counts how long we wait
+/// for others, so it can stand still while we're busy.
+@derive(Copy)
+pub struct Now {
+    pub wall: i64
+    pub ms: i64
+}
+
+/// One connected node.
+pub struct Peer {
+    pub id: u64
+    pub address: Address
+    pub kind: Kind
+    pub connected: i64
+    // Our own mark in the version message, to notice a connection to ourselves.
+    priv nonce: u64
+    priv version_sent: bool = false
+    priv has_version: bool = false
+    /// Both sides have said hello.
+    pub is_ready: bool = false
+    pub version: u32 = 0
+    pub services: u64 = 0
+    pub user_agent: str = ""
+    priv wants_addrv2: bool = false
+    priv wants_headers: bool = false
+
+    // Headers.
+    priv sync_started: bool = false
+    priv headers_deadline: Option<i64> = .None
+    // When we asked for headers, until an answer comes.
+    priv asked_headers: Option<i64> = .None
+    priv header_sync: Option<HeaderSync> = .None
+    /// The block with the most work that this peer has, as far as we know.
+    pub best_known: Option<u32> = .None
+    // A block it has that we know nothing about.
+    priv unknown_hash: Option<bitcoin.Hash256> = .None
+    // The last block that we share, or have already stored.
+    priv last_common: Option<u32> = .None
+    // The best header that we've sent.
+    priv best_sent: Option<u32> = .None
+
+    // Blocks.
+    priv in_flight: Vec<u32> = []
+    priv downloading_since: i64 = 0
+    priv stalling_since: Option<i64> = .None
+    priv last_block: i64 = 0
+    priv last_news: i64 = 0
+
+    // Whether its chain keeps up with ours.
+    priv is_protected: bool = false
+    priv behind_deadline: Option<i64> = .None
+    priv behind_work: uint.U256 = uint.U256.ZERO
+    priv behind_block: u32 = 0
+    priv asked_again: bool = false
+
+    priv ping: Option<(u64, i64)> = .None
+    priv last_ping: i64 = 0
+    pub best_ping: i64 = 0x7fffffffffffffff
+
+    // What it asked for and hasn't got yet, and how much of that is done.
+    priv requests: Vec<Inventory> = []
+    priv served: u64 = 0
+
+    priv addresses_allowed: f64 = 1.0
+    priv addresses_counted: i64 = 0
+    priv sent_getaddr: bool = false
+    priv answered_getaddr: bool = false
+    priv shares_addresses: bool = false
+    priv addresses_waiting: Vec<PeerAddress> = []
+    priv next_addresses: i64 = 0
+}
+
+/// Whether the peer has the whole chain, or at least its end, with witness data.
+priv fn has_blocks(p: Peer) -> bool {
+    p.services & (NODE_NETWORK | NODE_NETWORK_LIMITED) != 0 && p.services & NODE_WITNESS != 0
+}
+
+priv fn has_all_blocks(p: Peer) -> bool { has_blocks(p) && p.services & NODE_NETWORK != 0 }
+
+priv fn is_outbound(p: Peer) -> bool { p.kind == Kind.Outbound || p.kind == Kind.BlocksOnly }
+
+/// Peers that someone else can't easily have picked for us, so we download from them first.
+priv fn is_preferred(p: Peer) -> bool { p.kind != Kind.Inbound && p.kind != Kind.Feeler && has_blocks(p) }

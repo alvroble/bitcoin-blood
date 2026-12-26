@@ -1,0 +1,151 @@
+namespace p2p
+
+/// What to do after a batch of headers.
+pub struct Progress {
+    /// Whether the chain still makes sense. If not, forget it.
+    pub ok: bool
+    /// Whether to ask for the headers after [[HeaderSync.next_from]].
+    pub more: bool
+    /// Headers that lead to enough work, ready for the chain.
+    pub ready: Vec<bitcoin.BlockHeader>
+}
+
+/// Downloads a header chain from a peer without trusting that it has much work.
+///
+/// Easy headers cost nothing to make, so storing whatever a peer sends would let it fill our memory. Like
+/// Bitcoin Core, this downloads the chain twice. The first time it only adds up the work and keeps one
+/// secret bit of every few hundred headers. If the work is enough, it downloads the chain again and checks
+/// the bits, so the peer can't send another chain the second time.
+pub struct HeaderSync {
+    /// The known block that the chain starts from, and its work, height and bits.
+    pub start: u32
+    priv start_hash: bitcoin.Hash256
+    priv start_height: u32
+    priv start_bits: u32
+    priv start_work: uint.U256
+    priv min_work: uint.U256
+    priv is_second: bool
+    priv key: std.crypto.SipKey
+    // Which of every `header_commitment_period` headers to keep a bit of.
+    priv offset: u32
+    priv max_bits: u64
+    priv bits: Vec<bool>
+    priv bits_checked: u64
+    // Where the current download is.
+    priv last_hash: bitcoin.Hash256
+    priv last_bits: u32
+    priv height: u32
+    priv work: uint.U256
+    // The second download's headers that haven't enough checked bits after them.
+    priv buffer: Vec<bitcoin.BlockHeader>
+    priv enough: bool
+}
+
+/// Starts after the block at `start`. `now` is the current Unix time.
+pub fn HeaderSync.new(
+    ix: chain.Index,
+    start: u32,
+    min_work: uint.U256,
+    now: i64,
+    params: bitcoin.Params,
+) -> HeaderSync needs { std.sys.Random } fails { std.os.Errno } {
+    let period = params.header_commitment_period
+    let key = std.crypto.SipKey.random()?
+    let seed = std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0)
+    let i = start.to_u64()
+    let start_hash = ix.entries[i].hash
+    let start_height = ix.entries[i].height
+    let start_bits = ix.entries[i].header.bits
+    let start_work = ix.entries[i].work
+    // The rule about times allows six blocks per second at most, so a longer chain can't be valid.
+    let seconds = std.num.max(0, now - ix.median_time(start) + chain.MAX_FUTURE_TIME)
+    HeaderSync {
+        start
+        start_hash
+        start_height
+        start_bits
+        start_work
+        min_work
+        is_second: false
+        key
+        offset: seed % period
+        max_bits: 6 * seconds.to_u64() / period.to_u64()
+        bits: []
+        bits_checked: 0
+        last_hash: start_hash
+        last_bits: start_bits
+        height: start_height
+        work: start_work
+        buffer: []
+        enough: false
+    }
+}
+
+/// The hash to ask for headers after.
+pub fn HeaderSync.next_from(s: HeaderSync) -> bitcoin.Hash256 { s.last_hash }
+
+pub fn HeaderSync.is_second(s: HeaderSync) -> bool { s.is_second }
+
+pub fn HeaderSync.height(s: HeaderSync) -> u32 { s.height }
+
+/// Takes the next batch. The caller has checked each header's proof of work and that each one follows the
+/// one before. `full` says that the peer may have more.
+pub fn HeaderSync.process(
+    mut s: HeaderSync,
+    headers: [bitcoin.BlockHeader],
+    full: bool,
+    params: bitcoin.Params,
+) -> Progress {
+    let bad = Progress { ok: false, more: false, ready: [] }
+    if headers.is_empty() || headers[0].prev_block != s.last_hash { return bad }
+    if !s.is_second {
+        for header in headers {
+            if !s.step(header, params) { return bad }
+        }
+        if s.work >= s.min_work {
+            s.is_second = true
+            s.last_hash = s.start_hash
+            s.last_bits = s.start_bits
+            s.height = s.start_height
+            s.work = s.start_work
+            return Progress { ok: true, more: true, ready: [] }
+        }
+        return Progress { ok: true, more: full, ready: [] }
+    }
+    for header in headers {
+        if !s.step(header, params) { return bad }
+        s.buffer.push(header.clone())
+    }
+    let keep = if s.enough { 0 } else { params.header_buffer }
+    let ready: Vec<bitcoin.BlockHeader> = []
+    if s.buffer.len() > keep {
+        let count = s.buffer.len() - keep
+        ready = s.buffer.slice(0, count)
+        s.buffer = s.buffer.slice(count, s.buffer.len())
+    }
+    Progress { ok: true, more: full && !s.enough, ready }
+}
+
+/// Moves over one header in either download, and returns whether it can be part of the chain.
+priv fn HeaderSync.step(mut s: HeaderSync, header: bitcoin.BlockHeader, params: bitcoin.Params) -> bool {
+    let height = s.height + 1
+    if !bitcoin.is_permitted_transition(height, s.last_bits, header.bits, params) { return false }
+    let hash = header.hash()
+    s.work = s.work.wrapping_add(bitcoin.block_work(header.bits))
+    // Past the work we need, the chain may have grown since the first download.
+    if s.is_second && s.work >= s.min_work { s.enough = true }
+    if height % params.header_commitment_period == s.offset && !s.enough {
+        let bit = s.key.hash13(hash.bytes) & 1 == 1
+        if s.is_second {
+            if s.bits_checked == s.bits.len() || s.bits[s.bits_checked] != bit { return false }
+            s.bits_checked += 1
+        } else {
+            s.bits.push(bit)
+            if s.bits.len() > s.max_bits { return false }
+        }
+    }
+    s.last_hash = hash
+    s.last_bits = header.bits
+    s.height = height
+    true
+}

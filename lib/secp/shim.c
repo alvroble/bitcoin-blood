@@ -1,10 +1,12 @@
-/* Builds libsecp256k1 as part of this file and wraps the four checks that Bitcoin needs.
+/* Builds libsecp256k1 as part of this file and wraps what Bitcoin needs: four checks for
+ * scripts, and the key exchange of encrypted connections (BIP324).
  *
- * The wrappers use libsecp256k1's static context, which is enough to verify, so Blood holds no C
- * pointers. Each returns 1 for yes and 0 for no. The caller has checked every length. */
+ * The wrappers use libsecp256k1's static context, which is enough for all but making a key. That one
+ * makes its own context and frees it, so Blood holds no C pointers. Each returns 1 for yes and 0 for no. The caller has checked every length. */
 
 #define ENABLE_MODULE_EXTRAKEYS 1
 #define ENABLE_MODULE_SCHNORRSIG 1
+#define ENABLE_MODULE_ELLSWIFT 1
 
 #include "vendor/secp256k1/src/secp256k1.c"
 #include "vendor/secp256k1/src/precomputed_ecmult.c"
@@ -45,4 +47,22 @@ int bitcoin_blood_tweak_check(const unsigned char *output32, int parity,
     if (!secp256k1_xonly_pubkey_parse(secp256k1_context_static, &internal, internal32)) return 0;
     return secp256k1_xonly_pubkey_tweak_add_check(secp256k1_context_static, output32, parity,
                                                   &internal, tweak32);
+}
+
+int bitcoin_blood_ellswift_create(unsigned char *out64, const unsigned char *seckey32,
+                                  const unsigned char *entropy32, const unsigned char *blind32) {
+    int ok;
+    secp256k1_context *ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+    if (ctx == NULL) return 0;
+    ok = secp256k1_context_randomize(ctx, blind32) &&
+         secp256k1_ellswift_create(ctx, out64, seckey32, entropy32);
+    secp256k1_context_destroy(ctx);
+    return ok;
+}
+
+int bitcoin_blood_ellswift_xdh(unsigned char *out32, const unsigned char *initiator64,
+                               const unsigned char *responder64, const unsigned char *seckey32,
+                               int is_responder) {
+    return secp256k1_ellswift_xdh(secp256k1_context_static, out32, initiator64, responder64, seckey32,
+                                  is_responder, secp256k1_ellswift_xdh_hash_function_bip324, NULL);
 }

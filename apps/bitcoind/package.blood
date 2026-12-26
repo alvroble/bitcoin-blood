@@ -1,0 +1,14 @@
+/// `bitcoind`: runs a node that downloads and checks the chain, and serves it to others.
+Package {
+    name: "bitcoind"
+    src: "."
+    entry: "bitcoind.main"
+    caps: [.Fs, .Env, .Stdio, .Net, .Random, .Clock, .Process]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "p2p", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+        Dep { name: "uint", source: .Blood }
+    ]
+}
