@@ -1,8 +1,13 @@
-/// `btc-inspect`: decodes and checks a raw block or transaction with the `bitcoin` package.
+/// `btc-inspect`: decodes and checks a raw block or transaction with the `bitcoin` package, and signet
+/// block signatures with `script`.
 Package {
     name: "btc-inspect"
     src: "."
     entry: "btc_inspect.main"
     caps: [.Fs, .Env, .Stdio]
-    deps: [Dep { name: "bitcoin" }]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+    ]
 }

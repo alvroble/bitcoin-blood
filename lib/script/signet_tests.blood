@@ -1,0 +1,44 @@
+namespace script
+
+priv fn signature_ok(block: bitcoin.Block, params: bitcoin.Params) -> bool needs { secp.Native } {
+    (try check_signet_signature(block, params)).is_ok()
+}
+
+test "the first ten signet blocks have valid block signatures" {
+    provide { std.sys.Host, secp.Native } {
+        let params = bitcoin.Params.of(.Signet)
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("lib/script/testdata/signet_blocks.tsv")?.lines() {
+            if line.is_empty() { continue }
+            let block = bitcoin.Block.decode(std.enc.hex_decode_vec(line)?)?
+            bitcoin.check_block(block, params)?
+            check_signet_signature(block, params)?
+            count += 1
+
+            // The signature covers the time and the rest of the coinbase.
+            let later = block.clone()
+            later.header.time += 1
+            assert !signature_ok(later, params)
+            let richer = block.clone()
+            richer.txs[0].outputs[0].value += 1
+            assert !signature_ok(richer, params)
+            // Another network's key doesn't work, and networks without a challenge don't check.
+            let other = bitcoin.Params.of(.Signet)
+            other.signet_challenge[5] ^= 1
+            other.signet_challenge[40] ^= 1
+            assert !signature_ok(block, other)
+            assert signature_ok(later, bitcoin.Params.of(.Mainnet))
+        }
+        assert count == 10
+    }
+}
+
+test "only signet's genesis block can go without a signature" {
+    provide { secp.Native } {
+        let params = bitcoin.Params.of(.Signet)
+        let genesis = bitcoin.genesis_block(.Signet)
+        assert signature_ok(genesis, params)
+        genesis.header.nonce += 1
+        assert !signature_ok(genesis, params)
+    }
+}

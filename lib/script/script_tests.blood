@@ -1,0 +1,85 @@
+namespace script
+
+// Tests of single functions. `vectors_tests.blood` has the ones that run Bitcoin Core's vectors.
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+// The script after deleting `pattern`, or "none" if it isn't there.
+priv fn deleted(script: str, pattern: str) -> str {
+    match find_and_delete(unhex(script), unhex(pattern)) {
+        .Some(rest) => std.enc.hex_str(rest),
+        .None => "none",
+    }
+}
+
+test "find_and_delete only matches where an instruction starts" {
+    // From script_FindAndDelete in Bitcoin Core's script_tests.cpp.
+    assert deleted("5152", "") == "none"
+    assert deleted("515253", "52") == "5153"
+    assert deleted("535153535453", "53") == "5154"
+    assert deleted("0302ff03", "0302ff03") == ""
+    assert deleted("0302ff030302ff03", "0302ff03") == ""
+    assert deleted("0302ff030302ff03", "02") == "none"
+    assert deleted("0302ff030302ff03", "ff") == "none"
+    assert deleted("0302ff030302ff03", "03") == "02ff0302ff03"
+    assert deleted("02feed5169", "feed51") == "none"
+    assert deleted("02feed5169", "02feed51") == "69"
+    assert deleted("516902feed5169", "feed51") == "none"
+    assert deleted("516902feed5169", "02feed51") == "516969"
+    assert deleted("00005151", "0051") == "0051"
+    assert deleted("000051005151", "0051") == "0051"
+    assert deleted("0003feed", "03feed") == "00"
+    assert deleted("0003feed", "00") == "03feed"
+}
+
+test "script numbers survive a round trip in their shortest form" {
+    let cases: [(i64, str); 12] = [
+        (0, ""), (1, "01"), (-1, "81"), (127, "7f"), (128, "8000"), (-128, "8080"), (255, "ff00"),
+        (-255, "ff80"), (256, "0001"), (0x7fffffff, "ffffff7f"), (-0x7fffffff, "ffffffff"),
+        (0xffffffff, "ffffffff00"),
+    ]
+    for case in cases {
+        let bytes = encode_number(case.0)
+        assert std.enc.hex_str(bytes) == case.1
+        assert decode_number(bytes, true, 5)? == case.0
+    }
+    // Negative zero and padded numbers are fine only when they needn't be minimal.
+    for text in ["80", "00", "0100", "0180"] {
+        assert (try decode_number(unhex(text), true, 4)).is_err()
+        assert (try decode_number(unhex(text), false, 4)).is_ok()
+    }
+    assert (try decode_number([1, 2, 3, 4, 5], false, 4)).err() == Option.Some(ScriptError.ScriptNum)
+}
+
+test "zero and negative zero are false" {
+    for text in ["", "00", "80", "0000", "0080"] { assert !is_true(unhex(text)) }
+    for text in ["01", "8000", "0100", "0081"] { assert is_true(unhex(text)) }
+}
+
+test "signature operations in P2SH and SegWit inputs count like Bitcoin Core" {
+    // A 1-of-2 multisig counts 2, and one with no number before it counts 20.
+    let keys = "21${"02".repeat(33)}21${"03".repeat(33)}"
+    let multisig = unhex("51${keys}52ae")
+    assert count_sigops(multisig) == 2
+    assert count_sigops([OP_CHECKMULTISIG, OP_CHECKSIG]) == 21
+
+    let redeem_push = std.bytes.Bytes.new()
+    push_data(mut redeem_push, multisig)
+    let p2sh = unhex("a914${"00".repeat(20)}87")
+    assert p2sh_sigops(redeem_push, p2sh) == 2
+    assert p2sh_sigops(redeem_push, [OP_1]) == 0
+    // A scriptSig that does more than push counts nothing.
+    redeem_push.push_byte(OP_NOP)
+    assert p2sh_sigops(redeem_push, p2sh) == 0
+
+    let input = bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, witness: [[], multisig.clone()] }
+    let tx = bitcoin.Tx { version: 2, inputs: [input], outputs: [], lock_time: 0 }
+    assert witness_sigops(tx, 0, unhex("0014${"00".repeat(20)}")) == 1
+    assert witness_sigops(tx, 0, unhex("0020${"00".repeat(32)}")) == 2
+    assert witness_sigops(tx, 0, unhex("5120${"00".repeat(32)}")) == 0
+    // The same programs inside P2SH.
+    tx.inputs[0].script_sig = unhex("220020${"00".repeat(32)}")
+    assert witness_sigops(tx, 0, p2sh) == 2
+    tx.inputs[0].script_sig = unhex("160014${"00".repeat(20)}")
+    assert witness_sigops(tx, 0, p2sh) == 1
+}

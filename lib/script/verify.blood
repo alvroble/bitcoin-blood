@@ -1,0 +1,246 @@
+namespace script
+
+priv const ANNEX_TAG: u8 = 0x50
+priv const LEAF_MASK: u8 = 0xfe
+priv const LEAF_TAPSCRIPT: u8 = 0xc0
+priv const CONTROL_BASE_SIZE: u64 = 33
+priv const CONTROL_NODE_SIZE: u64 = 32
+priv const CONTROL_MAX_NODES: u64 = 128
+
+/// The hash of one script in a Taproot tree (BIP341).
+pub fn tapleaf_hash(leaf_version: u8, script: [u8]) -> [u8; 32] {
+    let out = std.bytes.Bytes.with_capacity(script.len() + 10)
+    out.push_byte(leaf_version)
+    bitcoin.push_sized(mut out, script)
+    tagged_hash(b"TapLeaf", out)
+}
+
+/// Joins two nodes of a Taproot tree. Their order doesn't matter.
+pub fn tapbranch_hash(a: [u8], b: [u8]) -> [u8; 32] {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let a_first = std.bytes.cmp(a, b) == .Less
+    out.push_bytes(if a_first { a } else { b })
+    out.push_bytes(if a_first { b } else { a })
+    tagged_hash(b"TapBranch", out)
+}
+
+/// What turns an internal key into the output key. `root` is empty if there are no scripts.
+pub fn taptweak_hash(internal: [u8], root: [u8]) -> [u8; 32] {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(internal)
+    out.push_bytes(root)
+    tagged_hash(b"TapTweak", out)
+}
+
+/// Runs the script of a witness spend with the rest of the witness as its stack.
+priv fn run_witness_script(
+    move stack: Vec<Vec<u8>>,
+    script: [u8],
+    spend: Spend,
+    flags: Flags,
+    version: Version,
+    mut state: TaprootState,
+) needs { secp.Native } fails { ScriptError } {
+    if version == .Tapscript {
+        // An OP_SUCCESS opcode wins over every other rule, even the size limits.
+        let at: u64 = 0
+        while at < script.len() {
+            let .Some(ins) = next_instruction(script, mut at) else { fail .BadOpcode }
+            if is_op_success(ins.op) {
+                if flags.has(Flags.DISCOURAGE_OP_SUCCESS) { fail .DiscourageOpSuccess }
+                return
+            }
+        }
+        if stack.len() > MAX_STACK_SIZE { fail .StackSize }
+    }
+    for item in stack {
+        if item.len() > MAX_ITEM_SIZE { fail .PushSize }
+    }
+    eval_script(mut stack, script, spend, flags, version, mut state)?
+    if stack.len() != 1 { fail .CleanStack }
+    if !is_true(stack[0]) { fail .EvalFalse }
+}
+
+/// Checks a Taproot spend. `program` is the output key.
+priv fn verify_taproot(program: [u8], spend: Spend, flags: Flags) needs { secp.Native } fails { ScriptError } {
+    let witness: [Vec<u8>] = spend.tx.inputs[spend.input].witness
+    let count = witness.len()
+    if count == 0 { fail .WitnessProgramWitnessEmpty }
+    let state = TaprootState {}
+    if count >= 2 && !witness[count - 1].is_empty() && witness[count - 1][0] == ANNEX_TAG {
+        let annex = std.bytes.Bytes.new()
+        bitcoin.push_sized(mut annex, witness[count - 1])
+        state.annex_hash = .Some(std.crypto.sha256(annex))
+        count -= 1
+    }
+    if count == 1 {
+        check_schnorr(spend, witness[0], program, state.annex_hash, .None)?
+        return
+    }
+
+    let control: [u8] = witness[count - 1]
+    let script: [u8] = witness[count - 2]
+    let size = control.len()
+    if size < CONTROL_BASE_SIZE
+        || size > CONTROL_BASE_SIZE + CONTROL_NODE_SIZE * CONTROL_MAX_NODES
+        || (size - CONTROL_BASE_SIZE) % CONTROL_NODE_SIZE != 0 {
+        fail .TaprootWrongControlSize
+    }
+    let leaf_version = control[0] & LEAF_MASK
+    state.leaf_hash = tapleaf_hash(leaf_version, script)
+    let root = state.leaf_hash
+    for i in 0..(size - CONTROL_BASE_SIZE) / CONTROL_NODE_SIZE {
+        let start = CONTROL_BASE_SIZE + CONTROL_NODE_SIZE * i
+        root = tapbranch_hash(root, control[start..start + CONTROL_NODE_SIZE])
+    }
+    let internal = control[1..CONTROL_BASE_SIZE]
+    if !secp.tweak_check(program, control[0] & 1 == 1, internal, taptweak_hash(internal, root)) {
+        fail .WitnessProgramMismatch
+    }
+    if leaf_version != LEAF_TAPSCRIPT {
+        if flags.has(Flags.DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) { fail .DiscourageUpgradableTaprootVersion }
+        return
+    }
+    let witness_size = bitcoin.size_len(witness.len())
+    for item in witness { witness_size += bitcoin.size_len(item.len()) + item.len() }
+    state.budget = witness_size.to_i64() + SIGNATURE_COST
+    run_witness_script(witness[0..count - 2].to_vec(), script, spend, flags, .Tapscript, mut state)?
+}
+
+/// Checks a SegWit spend. `program_script` is the output, or the P2SH script that stands for it.
+priv fn verify_witness_program(
+    version: u8,
+    program_script: [u8],
+    p2sh: bool,
+    spend: Spend,
+    flags: Flags,
+) needs { secp.Native } fails { ScriptError } {
+    let program = program_script[2..program_script.len()]
+    let witness: [Vec<u8>] = spend.tx.inputs[spend.input].witness
+    let count = witness.len()
+    if version == 0 {
+        let state = TaprootState {}
+        if program.len() == 32 {
+            if count == 0 { fail .WitnessProgramWitnessEmpty }
+            let script: [u8] = witness[count - 1]
+            if !std.bytes.eq(std.crypto.sha256(script), program) { fail .WitnessProgramMismatch }
+            run_witness_script(witness[0..count - 1].to_vec(), script, spend, flags, .SegwitV0, mut state)?
+        } else if program.len() == 20 {
+            if count != 2 { fail .WitnessProgramMismatch }
+            // A key hash stands for the usual P2PKH script.
+            let script = std.bytes.Bytes.new()
+            script.push_byte(OP_DUP)
+            script.push_byte(OP_HASH160)
+            push_data(mut script, program)
+            script.push_byte(OP_EQUALVERIFY)
+            script.push_byte(OP_CHECKSIG)
+            run_witness_script(witness.to_vec(), script, spend, flags, .SegwitV0, mut state)?
+        } else {
+            fail .WitnessProgramWrongLength
+        }
+        return
+    }
+    if version == 1 && program.len() == 32 && !p2sh {
+        if flags.has(Flags.TAPROOT) { verify_taproot(program, spend, flags)? }
+        return
+    }
+    // Pay-to-anchor outputs, which anyone can spend.
+    if version == 1 && !p2sh && std.bytes.eq(program, [0x4e, 0x73]) { return }
+    if flags.has(Flags.DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) { fail .DiscourageUpgradableWitnessProgram }
+}
+
+priv fn check_result(stack: Vec<Vec<u8>>) fails { ScriptError } {
+    if stack.is_empty() || !is_true(stack[stack.len() - 1]) { fail .EvalFalse }
+}
+
+/// Checks that input number `input` of `tx` can spend its output (Bitcoin Core's `VerifyScript`).
+///
+/// `flags` can't have `WITNESS` without `P2SH`, or `CLEANSTACK` without both.
+pub fn verify_input(tx: bitcoin.Tx, data: TxData, input: u64, flags: Flags) needs { secp.Native } fails { ScriptError } {
+    assert !flags.has(Flags.WITNESS) || flags.has(Flags.P2SH)
+    assert !flags.has(Flags.CLEANSTACK) || flags.has(Flags.WITNESS)
+    let spend = Spend { tx, data, input }
+    let script_sig: [u8] = tx.inputs[input].script_sig
+    let script_pubkey: [u8] = data.spent[input].script_pubkey
+    let had_witness = false
+    let state = TaprootState {}
+
+    if flags.has(Flags.SIGPUSHONLY) && !is_push_only(script_sig) { fail .SigPushOnly }
+
+    // The two scripts run one after the other on the same stack. Joining them into one script would
+    // let the first change what the second does (CVE-2010-5141).
+    let stack: Vec<Vec<u8>> = []
+    eval_script(mut stack, script_sig, spend, flags, .Legacy, mut state)?
+    let p2sh = flags.has(Flags.P2SH) && is_p2sh(script_pubkey)
+    let p2sh_stack = if p2sh { stack.clone() } else { [] }
+    eval_script(mut stack, script_pubkey, spend, flags, .Legacy, mut state)?
+    check_result(stack)?
+
+    if flags.has(Flags.WITNESS) {
+        if witness_version(script_pubkey) is .Some(version) {
+            had_witness = true
+            // Anything else here would let a third party change the txid.
+            if !script_sig.is_empty() { fail .WitnessMalleated }
+            verify_witness_program(version, script_pubkey, false, spend, flags)?
+            // The witness has its own clean stack rule.
+            stack.truncate(1)
+        }
+    }
+
+    if p2sh {
+        if !is_push_only(script_sig) { fail .SigPushOnly }
+        stack = p2sh_stack
+        // The output's script passed, so there is at least one item.
+        let redeem = stack.pop() ?? []
+        eval_script(mut stack, redeem, spend, flags, .Legacy, mut state)?
+        check_result(stack)?
+        if flags.has(Flags.WITNESS) {
+            if witness_version(redeem) is .Some(version) {
+                had_witness = true
+                let expected = std.bytes.Bytes.new()
+                push_data(mut expected, redeem)
+                if !std.bytes.eq(expected, script_sig) { fail .WitnessMalleatedP2sh }
+                verify_witness_program(version, redeem, true, spend, flags)?
+                stack.truncate(1)
+            }
+        }
+    }
+
+    if flags.has(Flags.CLEANSTACK) && stack.len() != 1 { fail .CleanStack }
+    if flags.has(Flags.WITNESS) && !had_witness && !tx.inputs[input].witness.is_empty() { fail .WitnessUnexpected }
+}
+
+/// Counts the signature operations in an input's witness, which cost 1 each and not 4.
+pub fn witness_sigops(tx: bitcoin.Tx, input: u64, script_pubkey: [u8]) -> u64 {
+    let witness: [Vec<u8>] = tx.inputs[input].witness
+    if witness_version(script_pubkey) is .Some(version) {
+        return program_sigops(version, script_pubkey.len() - 2, witness)
+    }
+    let script_sig: [u8] = tx.inputs[input].script_sig
+    if !is_p2sh(script_pubkey) || !is_push_only(script_sig) { return 0 }
+    let redeem = last_push(script_sig)
+    let .Some(version) = witness_version(redeem) else { return 0 }
+    program_sigops(version, redeem.len() - 2, witness)
+}
+
+priv fn program_sigops(version: u8, program_len: u64, witness: [Vec<u8>]) -> u64 {
+    if version != 0 { return 0 }
+    if program_len == 20 { return 1 }
+    if program_len == 32 && !witness.is_empty() { return count_sigops(witness[witness.len() - 1]) }
+    0
+}
+
+/// Counts the signature operations in the script inside a P2SH input. 0 for other outputs.
+pub fn p2sh_sigops(script_sig: [u8], script_pubkey: [u8]) -> u64 {
+    if !is_p2sh(script_pubkey) || !is_push_only(script_sig) { return 0 }
+    count_sigops(last_push(script_sig))
+}
+
+/// The data of the last instruction, which is the redeem script in a P2SH input.
+priv fn last_push(script: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    let last: Option<Instruction> = .None
+    while next_instruction(script, mut at) is .Some(ins) { last = .Some(ins) }
+    let .Some(ins) = last else { return [] }
+    script[ins.start..ins.end].to_vec()
+}

@@ -1,0 +1,86 @@
+namespace script
+
+// What the push with the block signature starts with, in the witness commitment output (BIP325).
+priv const SIGNET_HEADER: [u8; 4] = [0xec, 0xc7, 0xda, 0xa2]
+
+/// Takes the signature out of a commitment script. Returns the script with only the header left in
+/// that push, and the signature. `.None` if there isn't one.
+priv fn split_signature(commitment: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let rest = std.bytes.Bytes.new()
+    let signature: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    while next_instruction(commitment, mut at) is .Some(ins) {
+        let data = commitment[ins.start..ins.end]
+        if data.is_empty() {
+            rest.push_byte(ins.op)
+        } else if signature is .None && data.len() > 4 && std.bytes.starts_with(data, SIGNET_HEADER) {
+            signature = .Some(data[4..data.len()].to_vec())
+            push_data(mut rest, SIGNET_HEADER)
+        } else {
+            push_data(mut rest, data)
+        }
+    }
+    match move signature {
+        .Some(found) => .Some((std.bytes.Bytes.into_vec(move rest), found)),
+        .None => .None,
+    }
+}
+
+/// Reads the scriptSig and witness that a block signature holds.
+priv fn read_solution(bytes: [u8]) -> bitcoin.TxIn fails { bitcoin.DecodeError } {
+    let d = bitcoin.Decoder.new(bytes)
+    let script_sig = d.read_bytes()?
+    let count = d.read_size()?
+    let witness: Vec<Vec<u8>> = []
+    for _ in 0..count { witness.push(d.read_bytes()?) }
+    d.finish()?
+    bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig, sequence: 0, witness }
+}
+
+/// Checks the block signature that signet needs on top of proof of work (BIP325). Always passes on
+/// networks without one. Call it after `bitcoin.check_block`.
+pub fn check_signet_signature(block: bitcoin.Block, params: bitcoin.Params) needs { secp.Native } fails { bitcoin.Reject } {
+    if params.signet_challenge.is_empty() || block.header.hash() == params.genesis_hash { return }
+    let .Some(index) = block.commitment_output() else { fail .BadSignetSignature }
+
+    // The signature covers the block as it was before the signature went in.
+    let coinbase = block.txs[0].clone()
+    let input = bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, sequence: 0 }
+    if split_signature(coinbase.outputs[index].script_pubkey) is .Some(parts) {
+        coinbase.outputs[index].script_pubkey = parts.0.clone()
+        input = read_solution(parts.1) catch { _ => fail .BadSignetSignature }
+    }
+    let leaves: Vec<bitcoin.Hash256> = [coinbase.txid()]
+    for i in 1..block.txs.len() { leaves.push(block.txs[i].txid()) }
+    let signed = std.bytes.Bytes.new()
+    signed.push_u32_le(block.header.version.to_u32())
+    signed.push_bytes(block.header.prev_block.bytes)
+    signed.push_bytes(bitcoin.merkle_root(move leaves).root.bytes)
+    signed.push_u32_le(block.header.time)
+
+    // Two transactions that are never sent: one commits to the block, and one spends it.
+    let script_sig = std.bytes.Bytes.new()
+    script_sig.push_byte(OP_0)
+    push_data(mut script_sig, signed)
+    let challenge = bitcoin.TxOut { value: 0, script_pubkey: params.signet_challenge.clone() }
+    let to_spend = bitcoin.Tx {
+        version: 0
+        inputs: [bitcoin.TxIn {
+            prevout: bitcoin.OutPoint.NULL
+            script_sig: std.bytes.Bytes.into_vec(move script_sig)
+            sequence: 0
+        }]
+        outputs: [challenge.clone()]
+        lock_time: 0
+    }
+    input.prevout = bitcoin.OutPoint { txid: to_spend.txid(), index: 0 }
+    let spending = bitcoin.Tx {
+        version: 0
+        inputs: [input]
+        outputs: [bitcoin.TxOut { value: 0, script_pubkey: [OP_RETURN] }]
+        lock_time: 0
+    }
+    let data = TxData.new(spending, [challenge])
+    let flags = Flags.P2SH.with(Flags.WITNESS).with(Flags.DERSIG).with(Flags.NULLDUMMY)
+    verify_input(spending, data, 0, flags) catch { _ => fail .BadSignetSignature }
+}

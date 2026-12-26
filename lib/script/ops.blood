@@ -1,0 +1,186 @@
+namespace script
+
+pub const OP_0: u8 = 0x00
+pub const OP_PUSHDATA1: u8 = 0x4c
+pub const OP_PUSHDATA2: u8 = 0x4d
+pub const OP_PUSHDATA4: u8 = 0x4e
+pub const OP_1NEGATE: u8 = 0x4f
+pub const OP_RESERVED: u8 = 0x50
+pub const OP_1: u8 = 0x51
+pub const OP_16: u8 = 0x60
+pub const OP_NOP: u8 = 0x61
+pub const OP_IF: u8 = 0x63
+pub const OP_NOTIF: u8 = 0x64
+pub const OP_ELSE: u8 = 0x67
+pub const OP_ENDIF: u8 = 0x68
+pub const OP_VERIFY: u8 = 0x69
+pub const OP_RETURN: u8 = 0x6a
+pub const OP_TOALTSTACK: u8 = 0x6b
+pub const OP_FROMALTSTACK: u8 = 0x6c
+pub const OP_2DROP: u8 = 0x6d
+pub const OP_2DUP: u8 = 0x6e
+pub const OP_3DUP: u8 = 0x6f
+pub const OP_2OVER: u8 = 0x70
+pub const OP_2ROT: u8 = 0x71
+pub const OP_2SWAP: u8 = 0x72
+pub const OP_IFDUP: u8 = 0x73
+pub const OP_DEPTH: u8 = 0x74
+pub const OP_DROP: u8 = 0x75
+pub const OP_DUP: u8 = 0x76
+pub const OP_NIP: u8 = 0x77
+pub const OP_OVER: u8 = 0x78
+pub const OP_PICK: u8 = 0x79
+pub const OP_ROLL: u8 = 0x7a
+pub const OP_ROT: u8 = 0x7b
+pub const OP_SWAP: u8 = 0x7c
+pub const OP_TUCK: u8 = 0x7d
+pub const OP_CAT: u8 = 0x7e
+pub const OP_SUBSTR: u8 = 0x7f
+pub const OP_LEFT: u8 = 0x80
+pub const OP_RIGHT: u8 = 0x81
+pub const OP_SIZE: u8 = 0x82
+pub const OP_INVERT: u8 = 0x83
+pub const OP_AND: u8 = 0x84
+pub const OP_OR: u8 = 0x85
+pub const OP_XOR: u8 = 0x86
+pub const OP_EQUAL: u8 = 0x87
+pub const OP_EQUALVERIFY: u8 = 0x88
+pub const OP_1ADD: u8 = 0x8b
+pub const OP_1SUB: u8 = 0x8c
+pub const OP_2MUL: u8 = 0x8d
+pub const OP_2DIV: u8 = 0x8e
+pub const OP_NEGATE: u8 = 0x8f
+pub const OP_ABS: u8 = 0x90
+pub const OP_NOT: u8 = 0x91
+pub const OP_0NOTEQUAL: u8 = 0x92
+pub const OP_ADD: u8 = 0x93
+pub const OP_SUB: u8 = 0x94
+pub const OP_MUL: u8 = 0x95
+pub const OP_DIV: u8 = 0x96
+pub const OP_MOD: u8 = 0x97
+pub const OP_LSHIFT: u8 = 0x98
+pub const OP_RSHIFT: u8 = 0x99
+pub const OP_BOOLAND: u8 = 0x9a
+pub const OP_BOOLOR: u8 = 0x9b
+pub const OP_NUMEQUAL: u8 = 0x9c
+pub const OP_NUMEQUALVERIFY: u8 = 0x9d
+pub const OP_NUMNOTEQUAL: u8 = 0x9e
+pub const OP_LESSTHAN: u8 = 0x9f
+pub const OP_GREATERTHAN: u8 = 0xa0
+pub const OP_LESSTHANOREQUAL: u8 = 0xa1
+pub const OP_GREATERTHANOREQUAL: u8 = 0xa2
+pub const OP_MIN: u8 = 0xa3
+pub const OP_MAX: u8 = 0xa4
+pub const OP_WITHIN: u8 = 0xa5
+pub const OP_RIPEMD160: u8 = 0xa6
+pub const OP_SHA1: u8 = 0xa7
+pub const OP_SHA256: u8 = 0xa8
+pub const OP_HASH160: u8 = 0xa9
+pub const OP_HASH256: u8 = 0xaa
+pub const OP_CODESEPARATOR: u8 = 0xab
+pub const OP_CHECKSIG: u8 = 0xac
+pub const OP_CHECKSIGVERIFY: u8 = 0xad
+pub const OP_CHECKMULTISIG: u8 = 0xae
+pub const OP_CHECKMULTISIGVERIFY: u8 = 0xaf
+pub const OP_NOP1: u8 = 0xb0
+pub const OP_CHECKLOCKTIMEVERIFY: u8 = 0xb1
+pub const OP_CHECKSEQUENCEVERIFY: u8 = 0xb2
+pub const OP_NOP4: u8 = 0xb3
+pub const OP_NOP10: u8 = 0xb9
+pub const OP_CHECKSIGADD: u8 = 0xba
+
+/// One instruction. The data it pushes is `script[start..end]`, which is empty for the rest.
+@derive(Copy)
+pub struct Instruction {
+    pub op: u8
+    pub start: u64
+    pub end: u64
+}
+
+/// Reads the instruction at `at` and moves `at` past it. `.None` at the end of the script, or if a
+/// push runs off the end; `at` only moves if there is an instruction.
+pub fn next_instruction(script: [u8], mut at: u64) -> Option<Instruction> {
+    if at >= script.len() { return .None }
+    let op = script[at]
+    let start = at + 1
+    let size: u64 = 0
+    if op < OP_PUSHDATA1 {
+        size = op.to_u64()
+    } else if op <= OP_PUSHDATA4 {
+        let width: u64 = if op == OP_PUSHDATA1 { 1 } else if op == OP_PUSHDATA2 { 2 } else { 4 }
+        if width > script.len() - start { return .None }
+        for i in 0..width { size |= script[start + i].to_u64() << (8 * i) }
+        start += width
+    }
+    if size > script.len() - start { return .None }
+    at = start + size
+    .Some(Instruction { op, start, end: at })
+}
+
+/// Appends the instruction that pushes `data`, with the shortest length prefix. Bitcoin Core's
+/// `CScript << data`, which doesn't use `OP_1` to `OP_16`.
+pub fn push_data(mut out: std.bytes.Bytes, data: [u8]) {
+    let len = data.len()
+    if len < OP_PUSHDATA1.to_u64() {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xff {
+        out.push_byte(OP_PUSHDATA1)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(OP_PUSHDATA2)
+        out.push_u16_le(len.to_u16())
+    } else {
+        out.push_byte(OP_PUSHDATA4)
+        out.push_u32_le(len.to_u32())
+    }
+    out.push_bytes(data)
+}
+
+pub fn is_p2sh(script: [u8]) -> bool {
+    script.len() == 23 && script[0] == OP_HASH160 && script[1] == 20 && script[22] == OP_EQUAL
+}
+
+/// The version of a SegWit output (BIP141), or `.None` if `script` isn't one. The program is the
+/// script from its third byte on.
+pub fn witness_version(script: [u8]) -> Option<u8> {
+    let len = script.len()
+    if len < 4 || len > 42 || script[1].to_u64() + 2 != len { return .None }
+    let op = script[0]
+    if op == OP_0 { return .Some(0) }
+    if op >= OP_1 && op <= OP_16 { return .Some(op - OP_1 + 1) }
+    .None
+}
+
+/// Whether the script only pushes data. `OP_RESERVED` counts as a push, as in Bitcoin Core.
+pub fn is_push_only(script: [u8]) -> bool {
+    let at: u64 = 0
+    while at < script.len() {
+        let .Some(ins) = next_instruction(script, mut at) else { return false }
+        if ins.op > OP_16 { return false }
+    }
+    true
+}
+
+/// Counts signature operations in a P2SH or witness script. If a number of keys comes right before
+/// `OP_CHECKMULTISIG`, it counts that many, not 20.
+pub fn count_sigops(script: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    let last: u8 = 0xff
+    while next_instruction(script, mut at) is .Some(ins) {
+        if ins.op == OP_CHECKSIG || ins.op == OP_CHECKSIGVERIFY {
+            count += 1
+        } else if ins.op == OP_CHECKMULTISIG || ins.op == OP_CHECKMULTISIGVERIFY {
+            count += if last >= OP_1 && last <= OP_16 { (last - OP_1 + 1).to_u64() } else { 20 }
+        }
+        last = ins.op
+    }
+    count
+}
+
+/// Whether an opcode makes any Tapscript succeed (BIP342), which leaves room for later soft forks.
+pub fn is_op_success(op: u8) -> bool {
+    op == 80 || op == 98 || (op >= 126 && op <= 129) || (op >= 131 && op <= 134)
+        || (op >= 137 && op <= 138) || (op >= 141 && op <= 142) || (op >= 149 && op <= 153)
+        || (op >= 187 && op <= 254)
+}

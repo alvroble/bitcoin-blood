@@ -31,6 +31,7 @@ pub enum Reject {
     WitnessNonceSize
     WitnessRootMismatch
     UnexpectedWitness
+    BadSignetSignature
 }
 
 /// Bitcoin Core's name for the rule, as its logs and RPC show it.
@@ -55,6 +56,7 @@ pub fn Reject.reason(r: Reject) -> str {
         .WitnessNonceSize => "bad-witness-nonce-size",
         .WitnessRootMismatch => "bad-witness-merkle-match",
         .UnexpectedWitness => "unexpected-witness",
+        .BadSignetSignature => "bad-signet-blksig",
     }
 }
 
@@ -119,7 +121,8 @@ pub fn legacy_sigops(script: [u8]) -> u64 {
 
 /// Checks the rules a block must meet whatever chain it's on (Bitcoin Core's `CheckBlock`).
 ///
-/// It doesn't check the block signature that signet also needs, because that runs a script.
+/// It doesn't check the block signature that signet also needs, because that runs a script. The
+/// `script` package has `check_signet_signature` for it.
 pub fn check_block(block: Block, params: Params) fails { Reject } {
     if !check_pow(block.header.hash(), block.header.bits, params) { fail .HighHash }
 
@@ -148,19 +151,23 @@ pub fn check_block(block: Block, params: Params) fails { Reject } {
 // OP_RETURN, push 36 bytes, then the four bytes that mark a witness commitment (BIP141).
 priv const COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
 
-/// The witness commitment in the coinbase. If several outputs have one, the last counts.
-pub fn Block.witness_commitment(b: Block) -> Option<Hash256> {
-    let found: Option<Hash256> = .None
+/// Which coinbase output has the witness commitment. If several do, the last counts.
+pub fn Block.commitment_output(b: Block) -> Option<u64> {
+    let found: Option<u64> = .None
     if b.txs.is_empty() { return found }
-    for output in b.txs[0].outputs {
-        let script: [u8] = output.script_pubkey
-        if script.len() >= 38 && std.bytes.starts_with(script, COMMITMENT_PREFIX) {
-            let bytes: [u8; 32] = [0; 32]
-            for i in 0..32u64 { bytes[i] = script[6 + i] }
-            found = .Some(Hash256 { bytes })
-        }
+    for i in 0..b.txs[0].outputs.len() {
+        let script: [u8] = b.txs[0].outputs[i].script_pubkey
+        if script.len() >= 38 && std.bytes.starts_with(script, COMMITMENT_PREFIX) { found = .Some(i) }
     }
     found
+}
+
+/// The witness commitment in the coinbase.
+pub fn Block.witness_commitment(b: Block) -> Option<Hash256> {
+    let .Some(index) = b.commitment_output() else { return .None }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bytes[i] = b.txs[0].outputs[index].script_pubkey[6 + i] }
+    .Some(Hash256 { bytes })
 }
 
 /// Checks that the block commits to its witness data (Bitcoin Core's `CheckWitnessMalleation`).

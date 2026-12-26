@@ -1,0 +1,63 @@
+namespace script
+
+/// Which rules to apply, one bit each. Most came with a soft fork, so the chain decides which apply
+/// at each block. The rest are only relay policy. Bit positions match Bitcoin Core's.
+@derive(Copy, Eq)
+pub struct Flags {
+    pub bits: u32
+}
+
+pub const Flags.NONE: Flags = Flags { bits: 0 }
+/// Run the script inside P2SH outputs (BIP16).
+pub const Flags.P2SH: Flags = Flags { bits: 1 << 0 }
+/// Signatures and keys must be well formed.
+pub const Flags.STRICTENC: Flags = Flags { bits: 1 << 1 }
+/// Signatures must be strict DER (BIP66).
+pub const Flags.DERSIG: Flags = Flags { bits: 1 << 2 }
+pub const Flags.LOW_S: Flags = Flags { bits: 1 << 3 }
+/// The extra item that `OP_CHECKMULTISIG` takes must be empty (BIP147).
+pub const Flags.NULLDUMMY: Flags = Flags { bits: 1 << 4 }
+pub const Flags.SIGPUSHONLY: Flags = Flags { bits: 1 << 5 }
+/// Pushes and numbers must use their shortest form.
+pub const Flags.MINIMALDATA: Flags = Flags { bits: 1 << 6 }
+pub const Flags.DISCOURAGE_UPGRADABLE_NOPS: Flags = Flags { bits: 1 << 7 }
+/// Exactly one item must be left on the stack. Needs `P2SH` and `WITNESS`.
+pub const Flags.CLEANSTACK: Flags = Flags { bits: 1 << 8 }
+/// Turn on `OP_CHECKLOCKTIMEVERIFY` (BIP65).
+pub const Flags.CHECKLOCKTIMEVERIFY: Flags = Flags { bits: 1 << 9 }
+/// Turn on `OP_CHECKSEQUENCEVERIFY` (BIP112).
+pub const Flags.CHECKSEQUENCEVERIFY: Flags = Flags { bits: 1 << 10 }
+/// SegWit (BIP141). Needs `P2SH`.
+pub const Flags.WITNESS: Flags = Flags { bits: 1 << 11 }
+pub const Flags.DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM: Flags = Flags { bits: 1 << 12 }
+/// In SegWit v0, what `OP_IF` takes must be empty or exactly 1.
+pub const Flags.MINIMALIF: Flags = Flags { bits: 1 << 13 }
+/// A signature that fails must be empty.
+pub const Flags.NULLFAIL: Flags = Flags { bits: 1 << 14 }
+/// Keys in SegWit v0 must be compressed.
+pub const Flags.WITNESS_PUBKEYTYPE: Flags = Flags { bits: 1 << 15 }
+/// Refuse `OP_CODESEPARATOR` and signatures found in their own script, outside SegWit.
+pub const Flags.CONST_SCRIPTCODE: Flags = Flags { bits: 1 << 16 }
+/// Taproot and Tapscript (BIP341 and BIP342).
+pub const Flags.TAPROOT: Flags = Flags { bits: 1 << 17 }
+pub const Flags.DISCOURAGE_UPGRADABLE_TAPROOT_VERSION: Flags = Flags { bits: 1 << 18 }
+pub const Flags.DISCOURAGE_OP_SUCCESS: Flags = Flags { bits: 1 << 19 }
+pub const Flags.DISCOURAGE_UPGRADABLE_PUBKEYTYPE: Flags = Flags { bits: 1 << 20 }
+
+/// Every flag.
+pub const Flags.ALL: Flags = Flags { bits: (1 << 21) - 1 }
+
+/// The rules that every new mainnet block follows.
+pub const Flags.MANDATORY: Flags = Flags {
+    bits: Flags.P2SH.bits | Flags.DERSIG.bits | Flags.NULLDUMMY.bits
+        | Flags.CHECKLOCKTIMEVERIFY.bits | Flags.CHECKSEQUENCEVERIFY.bits
+        | Flags.WITNESS.bits | Flags.TAPROOT.bits
+}
+
+/// Whether every flag in `wanted` is set.
+@inline
+pub fn Flags.has(f: Flags, wanted: Flags) -> bool { f.bits & wanted.bits == wanted.bits }
+
+pub fn Flags.with(f: Flags, more: Flags) -> Flags { Flags { bits: f.bits | more.bits } }
+
+pub fn Flags.without(f: Flags, less: Flags) -> Flags { Flags { bits: f.bits & ~less.bits } }

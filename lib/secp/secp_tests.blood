@@ -1,0 +1,66 @@
+namespace secp
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn hash_of(text: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(text, mut out) ?? 0
+    out
+}
+
+// Private key 1 signs this hash. The S value is low.
+priv const KEY: str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+priv const HASH: str = "4b688df40bcedbe641ddb16ff0a1842d9c67ea1c3bf63f3e0471baa664531d1a"
+priv const R: str = "2c442498c1ccde6fababa5c63e7b59bd66895f498b6be544002928dd5c80cff5"
+priv const S: str = "4739945f1c15ef0655b74c6253ed090d17efaa4f5a814287c45c338b3b13600b"
+priv const HIGH_S: str = "b8c66ba0e3ea10f9aa48b39dac12f6f1a2bf329754c75db3fb762b019522e136"
+
+test "ECDSA accepts high and low S, and tells them apart" {
+    provide { Native } {
+        let low = unhex("30440220${R}0220${S}")
+        let high = unhex("30450220${R}022100${HIGH_S}")
+        assert ecdsa_verify(low, unhex(KEY), hash_of(HASH))
+        assert ecdsa_verify(high, unhex(KEY), hash_of(HASH))
+        assert ecdsa_is_low_s(low)
+        assert !ecdsa_is_low_s(high)
+        assert !ecdsa_verify(low, unhex(KEY), hash_of(R))
+        let other_key = unhex(KEY)
+        other_key[0] = 3
+        assert !ecdsa_verify(low, other_key, hash_of(HASH))
+    }
+}
+
+test "ECDSA reads the broken DER in old blocks" {
+    provide { Native } {
+        for sig in [
+            "30000220${R}0220${S}",             // wrong total length
+            "3081440220${R}0220${S}",           // long form of the total length
+            "304402820020${R}028120${S}",       // long form of the integer lengths
+            "304602220000${R}0220${S}",    // extra zeros in front of R
+            "30440220${R}0220${S}ffff",         // more bytes at the end
+        ] {
+            assert ecdsa_verify(unhex(sig), unhex(KEY), hash_of(HASH))
+        }
+    }
+}
+
+test "malformed signatures and keys are refused, not passed to C" {
+    provide { Native } {
+        let good = "30440220${R}0220${S}"
+        for end in 0..good.len() / 2 {
+            assert !ecdsa_verify(unhex(good).view_of()[0..end], unhex(KEY), hash_of(HASH))
+        }
+        for sig in ["", "30", "3080", "30ff", "300002", "30000285ffffffffff", "31440220${R}0220${S}"] {
+            assert compact_signature(unhex(sig)) is .None
+        }
+        // An R over 32 bytes reads as zero, which never verifies.
+        assert !ecdsa_verify(unhex("3045022101${R}0220${S}"), unhex(KEY), hash_of(HASH))
+        for len in [0u64, 1, 32, 34, 64, 66] {
+            assert !ecdsa_verify(unhex(good), Vec.filled<u8>(len, 2), hash_of(HASH))
+        }
+        assert !schnorr_verify(Vec.filled<u8>(63, 1), Vec.filled<u8>(32, 1), hash_of(HASH))
+        assert !schnorr_verify(Vec.filled<u8>(64, 1), Vec.filled<u8>(31, 1), hash_of(HASH))
+        assert !tweak_check(Vec.filled<u8>(31, 1), false, Vec.filled<u8>(32, 1), hash_of(HASH))
+        assert !tweak_check(Vec.filled<u8>(32, 1), false, [], hash_of(HASH))
+    }
+}

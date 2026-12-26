@@ -4,14 +4,14 @@ Un port de Bitcoin a [Blood](https://github.com/anomalyco/blood). El objetivo es
 cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitcoin Core v32.2.
 
 > **No lo uses con dinero real.** Blood está en pre-alpha, su criptografía no está auditada y este
-> proyecto todavía no valida firmas ni sincroniza la cadena.
+> proyecto todavía no sincroniza la cadena.
 
 ## Estado
 
 | Fase | Contenido | Estado |
 |---|---|---|
 | 1 | Formatos, hashes, Merkle, prueba de trabajo y reglas que no dependen de la cadena | Hecha |
-| 2 | Script y firmas (ECDSA, Schnorr, SegWit y Taproot) | Pendiente |
+| 2 | Script y firmas (ECDSA, Schnorr, SegWit y Taproot) | Hecha |
 | 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Pendiente |
 | 4 | Red P2P y sincronización inicial | Pendiente |
 | 5 | Mempool y retransmisión | Pendiente |
@@ -19,8 +19,8 @@ cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitco
 | 7 | Cartera | Pendiente |
 | 8 | Mainnet: rendimiento, poda y fuzzing contra Bitcoin Core | Pendiente |
 
-`check_block` todavía no comprueba la firma de bloque que exige signet, porque necesita ejecutar un
-script (fase 2).
+Las firmas se comprueban con `libsecp256k1`, la misma biblioteca en C que usa Bitcoin Core. Su código
+está en `lib/secp/vendor`, así que no hay que instalar nada. Todo lo demás está escrito en Blood.
 
 ## Uso
 
@@ -38,5 +38,7 @@ blood build btc_inspect.main -o btc-inspect
 | Ruta | Contenido |
 |---|---|
 | `lib/bitcoin` | Tipos y reglas de consenso. Código puro, sin acceso a archivos ni a la red |
+| `lib/secp` | Comprobación de firmas con `libsecp256k1` |
+| `lib/script` | Intérprete de scripts, hashes de firma, SegWit, Taproot y firma de bloque de signet |
 | `apps/btc-inspect` | Decodifica y comprueba un bloque o una transacción |
-| `tools/gen-vectors.py` | Genera los datos de prueba a partir de Bitcoin Core |
+| `tools/` | Genera los datos de prueba a partir de Bitcoin Core |

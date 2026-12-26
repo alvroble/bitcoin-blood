@@ -1,13 +1,15 @@
 namespace btc_inspect
 
 test "a block report shows its hash and verdict" {
-    let raw = bitcoin.genesis_block(.Mainnet).encode(.Include)
-    let report = describe_block(raw, .Mainnet)?
-    assert report.contains("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
-    assert report.contains("check    ok")
-    // Signet's targets are easier, so mainnet refuses its genesis block.
-    let signet = bitcoin.genesis_block(.Signet).encode(.Include)
-    assert describe_block(signet, .Mainnet)?.contains("check    high-hash")
+    provide { secp.Native } {
+        let raw = bitcoin.genesis_block(.Mainnet).encode(.Include)
+        let report = describe_block(raw, .Mainnet)?
+        assert report.contains("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+        assert report.contains("check    ok")
+        // Signet's targets are easier, so mainnet refuses its genesis block.
+        let signet = bitcoin.genesis_block(.Signet).encode(.Include)
+        assert describe_block(signet, .Mainnet)?.contains("check    high-hash")
+    }
 }
 
 priv fn tx_failure(hex: str) -> str {

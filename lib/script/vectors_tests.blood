@@ -1,0 +1,258 @@
+namespace script
+
+// These tests run the vectors in `testdata/`. See tools/gen-script-vectors.py for their columns.
+
+priv fn read_rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/script/testdata/$name")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() {
+        if !line.is_empty() { rows.push(line.split("\t")) }
+    }
+    rows
+}
+
+// Each item has a comma after it.
+priv fn split_items(text: str) -> Vec<str> {
+    let parts = text.split(",")
+    parts.truncate(parts.len() - 1)
+    parts
+}
+
+priv fn parse_items(text: str) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let out: Vec<Vec<u8>> = []
+    for item in split_items(text) { out.push(std.enc.hex_decode_vec(item)?) }
+    out
+}
+
+priv fn parse_int(text: str) -> i64 fails { std.Malformed } {
+    let negative = text.starts_with("-")
+    let n: i64 = 0
+    for i in (if negative { 1u64 } else { 0u64 })..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { fail std.Malformed { at: i } }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    if negative { -n } else { n }
+}
+
+priv fn parse_outputs(text: str) -> Vec<bitcoin.TxOut> fails { std.Malformed } {
+    let out: Vec<bitcoin.TxOut> = []
+    for item in split_items(text) {
+        let parts = item.split(":")
+        out.push(bitcoin.TxOut { value: parse_int(parts[0])?, script_pubkey: std.enc.hex_decode_vec(parts[1])? })
+    }
+    out
+}
+
+priv fn hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+// Bitcoin Core's names for the errors in script_tests.json are ours in capitals, with underscores.
+priv fn matches_name(error: Option<ScriptError>, name: str) -> bool {
+    let .Some(e) = error else { return name == "OK" }
+    let shown = "$e".replace("ScriptError.", "").upper()
+    let wanted = if name == "NULLFAIL" { "SIGNULLFAIL" } else { name.replace("_", "") }
+    shown == wanted
+}
+
+// Fixes a set of flags that `verify_input` wouldn't take, by adding what the others need.
+priv fn fill(flags: Flags) -> Flags {
+    let out = flags
+    if out.has(Flags.CLEANSTACK) { out = out.with(Flags.WITNESS) }
+    if out.has(Flags.WITNESS) { out = out.with(Flags.P2SH) }
+    out
+}
+
+// The same, by taking away the flags that need a missing one.
+priv fn trim(flags: Flags) -> Flags {
+    let out = flags
+    if !out.has(Flags.P2SH) { out = out.without(Flags.WITNESS) }
+    if !out.has(Flags.WITNESS) { out = out.without(Flags.CLEANSTACK) }
+    out
+}
+
+// A small generator (xorshift), so that every run uses the same flags.
+priv fn next_random(mut state: u64) -> Flags {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    Flags { bits: (state >> 20).to_u32() & Flags.ALL.bits }
+}
+
+test "every script in Bitcoin Core's script_tests.json gives the result it expects" {
+    provide { std.sys.Host, secp.Native } {
+        let rows = read_rows("script_tests.tsv")?
+        assert rows.len() == 1237
+        let random: u64 = 0x9e3779b97f4a7c15
+        let wrong: Vec<str> = []
+        for row in rows {
+            let value = parse_int(row[1])?
+            let script_pubkey = std.enc.hex_decode_vec(row[3])?
+            let flags = fill(Flags { bits: parse_int(row[4])?.to_u32() })
+
+            // The two transactions that Bitcoin Core's test builds around each script.
+            let credit = bitcoin.Tx {
+                version: 1
+                inputs: [bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig: [0, 0] }]
+                outputs: [bitcoin.TxOut { value, script_pubkey }]
+                lock_time: 0
+            }
+            let tx = bitcoin.Tx {
+                version: 1
+                inputs: [bitcoin.TxIn {
+                    prevout: bitcoin.OutPoint { txid: credit.txid(), index: 0 }
+                    script_sig: std.enc.hex_decode_vec(row[2])?
+                    witness: parse_items(row[0])?
+                }]
+                outputs: [bitcoin.TxOut { value, script_pubkey: [] }]
+                lock_time: 0
+            }
+            let data = TxData.new(tx, credit.outputs.clone())
+            let error = (try verify_input(tx, data, 0, flags)).err()
+            if !matches_name(error, row[5]) { wrong.push("${row[2]} | ${row[3]}: $error, not ${row[5]}") }
+
+            // More flags can't make a bad script pass, and fewer can't make a good one fail.
+            let good = row[5] == "OK"
+            for _ in 0..32 {
+                let extra = next_random(mut random)
+                let changed = if good { trim(flags.without(extra)) } else { fill(flags.with(extra)) }
+                assert (try verify_input(tx, data, 0, changed)).is_ok() == good
+            }
+        }
+        assert wrong == []
+    }
+}
+
+// Whether every input can spend its output.
+priv fn tx_ok(tx: bitcoin.Tx, data: TxData, flags: Flags) -> bool needs { secp.Native } {
+    for i in 0..tx.inputs.len() {
+        if (try verify_input(tx, data, i, flags)).is_err() { return false }
+    }
+    true
+}
+
+test "Bitcoin Core's tx_valid.json and tx_invalid.json pass and fail with exactly the flags they list" {
+    provide { std.sys.Host, secp.Native } {
+        let rows = read_rows("tx_tests.tsv")?
+        assert rows.len() == 205
+        let random: u64 = 0x9e3779b97f4a7c15
+        for row in rows {
+            let tx = bitcoin.Tx.decode(std.enc.hex_decode_vec(row[3])?)?
+            let data = TxData.new(tx, parse_outputs(row[2])?)
+            let listed = Flags { bits: parse_int(row[1])?.to_u32() }
+            let valid = row[0] == "tx_valid"
+            // A valid transaction lists the flags that must be off, and an invalid one those that
+            // must be on.
+            let flags = if valid { Flags.ALL.without(listed) } else { listed }
+            assert tx_ok(tx, data, flags) == valid
+
+            for bit in 0..21u32 {
+                let one = Flags { bits: 1 << bit }
+                let some = next_random(mut random)
+                for extra in [one, some] {
+                    let changed = if valid { trim(flags.without(extra)) } else { fill(flags.with(extra)) }
+                    assert tx_ok(tx, data, changed) == valid
+                }
+                // No listed flag is there without a reason.
+                let fewer = trim(listed.without(one))
+                if fewer != listed {
+                    assert tx_ok(tx, data, if valid { Flags.ALL.without(fewer) } else { fewer }) == !valid
+                }
+            }
+        }
+    }
+}
+
+test "legacy signature hashes match Bitcoin Core's sighash.json" {
+    provide { std.sys.Host } {
+        let rows = read_rows("sighash.tsv")?
+        assert rows.len() == 500
+        for row in rows {
+            let tx = bitcoin.Tx.decode(std.enc.hex_decode_vec(row[0])?)?
+            let code = std.enc.hex_decode_vec(row[1])?
+            let hash = legacy_sighash(tx, parse_int(row[2])?.to_u64(), code, parse_int(row[3])?.to_u32())
+            assert "${bitcoin.Hash256 { bytes: hash }}" == row[4]
+        }
+    }
+}
+
+test "Taproot trees and output keys match BIP341's vectors" {
+    provide { std.sys.Host, secp.Native } {
+        let rows = read_rows("bip341_trees.tsv")?
+        assert rows.len() == 7
+        let leaves: u64 = 0
+        for row in rows {
+            let internal = std.enc.hex_decode_vec(row[0])?
+            let root = std.enc.hex_decode_vec(row[1])?
+            let output = std.enc.hex_decode_vec(row[3])?
+            let tweak = taptweak_hash(internal, root)
+            assert hex(tweak) == row[2]
+            // One of the two parities is right, and only one.
+            assert secp.tweak_check(output, true, internal, tweak) != secp.tweak_check(output, false, internal, tweak)
+            if row.len() < 5 || row[4].is_empty() { continue }
+            for leaf in row[4].split(",") {
+                let parts = leaf.split(":")
+                let hash = tapleaf_hash(parse_int(parts[0])?.to_u8(), std.enc.hex_decode_vec(parts[1])?)
+                assert hex(hash) == parts[2]
+                let control = std.enc.hex_decode_vec(parts[3])?
+                for i in 0..(control.len() - 33) / 32 {
+                    hash = tapbranch_hash(hash, control.view_of()[33 + 32 * i..65 + 32 * i])
+                }
+                assert hex(hash) == row[1]
+                assert secp.tweak_check(output, control[0] & 1 == 1, internal, tweak)
+                leaves += 1
+            }
+        }
+        assert leaves == 12
+    }
+}
+
+test "Taproot key spends match BIP341's vectors" {
+    provide { std.sys.Host, secp.Native } {
+        let rows = read_rows("bip341_spends.tsv")?
+        assert rows.len() == 7
+        for row in rows {
+            let tx = bitcoin.Tx.decode(std.enc.hex_decode_vec(row[0])?)?
+            let data = TxData.new(tx, parse_outputs(row[1])?)
+            let shared = [hex(data.prevouts), hex(data.amounts), hex(data.scripts), hex(data.sequences), hex(data.outputs)]
+            assert shared == row[2].split(",")
+            let input = parse_int(row[3])?.to_u64()
+            let .Some(hash) = taproot_sighash(tx, data, input, parse_int(row[4])?.to_u8(), .None, .None) else {
+                fail std.Malformed { at: 0 }
+            }
+            assert hex(hash) == row[5]
+            tx.inputs[input].witness = [std.enc.hex_decode_vec(row[6])?]
+            assert (try verify_input(tx, data, input, Flags.ALL)).is_ok()
+            tx.inputs[input].witness[0][10] ^= 1
+            assert (try verify_input(tx, data, input, Flags.ALL)).err() == Option.Some(ScriptError.SchnorrSig)
+        }
+    }
+}
+
+test "the spends of Bitcoin Core's feature_taproot.py pass, and the broken ones give its errors" {
+    provide { std.sys.Host, secp.Native } {
+        let rows = read_rows("taproot_spends.tsv")?
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let wrong: Vec<str> = []
+        for row in rows {
+            let input = parse_int(row[3])?.to_u64()
+            let tx = bitcoin.Tx.decode(std.enc.hex_decode_vec(row[7])?)?
+            tx.inputs[input].script_sig = std.enc.hex_decode_vec(row[4])?
+            tx.inputs[input].witness = parse_items(row[5])?
+            let data = TxData.new(tx, parse_outputs(row[6])?)
+            let error = (try verify_input(tx, data, input, Flags.MANDATORY)).err()
+            let shown = match error { .Some(e) => e.reason(), .None => "OK" }
+            let expected = if row[2] == "any" { shown != "OK" } else { shown == row[2] }
+            if !expected { wrong.push("${row[0]}: $shown, not ${row[2]}") }
+            if row[2] != "OK" {
+                failed += 1
+                continue
+            }
+            passed += 1
+            // Relay policy also accepts the spends that Bitcoin Core calls standard.
+            if row[1] == "standard" { assert (try verify_input(tx, data, input, Flags.ALL)).is_ok() }
+        }
+        assert wrong == []
+        assert passed > 2000 && failed > 2000
+    }
+}

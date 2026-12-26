@@ -1,0 +1,13 @@
+/// `script`: runs Bitcoin's scripts and checks signatures, from the first legacy outputs to Taproot.
+/// The signature checks themselves are in `secp`. Only the tests read files.
+Package {
+    name: "script"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "secp", allow_ffi: true }
+    ]
+    test_caps: [.Fs]
+}

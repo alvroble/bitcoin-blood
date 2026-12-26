@@ -48,12 +48,17 @@ pub fn describe_tx(hex: str) -> str fails { Failure } {
         """
 }
 
+priv fn check(block: bitcoin.Block, params: bitcoin.Params) needs { secp.Native } fails { bitcoin.Reject } {
+    bitcoin.check_block(block, params)?
+    script.check_signet_signature(block, params)?
+}
+
 /// Describes a block and says whether it meets the rules that need no other blocks.
-pub fn describe_block(raw: [u8], network: bitcoin.Network) -> str fails { Failure } {
+pub fn describe_block(raw: [u8], network: bitcoin.Network) -> str needs { secp.Native } fails { Failure } {
     let block = bitcoin.Block.decode(raw) catch {
         e => fail Failure { message: "can't decode the block: $e" }
     }
-    let verdict = match try bitcoin.check_block(block, bitcoin.Params.of(network)) {
+    let verdict = match try check(block, bitcoin.Params.of(network)) {
         .Ok(_) => "ok",
         .Err(e) => e.reason(),
     }
@@ -70,7 +75,7 @@ pub fn describe_block(raw: [u8], network: bitcoin.Network) -> str fails { Failur
         """
 }
 
-priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
+priv fn run(args: Vec<str>) -> str needs { std.sys.Fs, secp.Native } fails { Failure } {
     if args.is_empty() { fail Failure { message: USAGE } }
     let network: bitcoin.Network = .Mainnet
     match args[0] {
@@ -91,14 +96,16 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    match try run(std.os.args()) {
-        .Ok(text) => {
-            std.sys.Stdio.write_out(text)?
-            0
-        }
-        .Err(e) => {
-            std.sys.Stdio.eprintln(e.message)
-            1
+    provide { secp.Native } {
+        match try run(std.os.args()) {
+            .Ok(text) => {
+                std.sys.Stdio.write_out(text)?
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.message)
+                1
+            }
         }
     }
 }

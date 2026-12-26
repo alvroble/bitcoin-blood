@@ -1,0 +1,216 @@
+namespace script
+
+// Hash types: the last byte of a signature says which parts of the transaction it covers.
+pub const SIGHASH_DEFAULT: u8 = 0
+pub const SIGHASH_ALL: u8 = 1
+pub const SIGHASH_NONE: u8 = 2
+pub const SIGHASH_SINGLE: u8 = 3
+pub const SIGHASH_ANYONECANPAY: u8 = 0x80
+
+/// What a transaction spends, and hashes that all its inputs share.
+pub struct TxData {
+    /// The outputs that the inputs spend, in the same order.
+    pub spent: Vec<bitcoin.TxOut>
+    pub prevouts: [u8; 32]
+    pub sequences: [u8; 32]
+    pub outputs: [u8; 32]
+    pub amounts: [u8; 32]
+    pub scripts: [u8; 32]
+}
+
+priv fn push_outpoint(mut out: std.bytes.Bytes, o: bitcoin.OutPoint) {
+    out.push_bytes(o.txid.bytes)
+    out.push_u32_le(o.index)
+}
+
+priv fn push_output(mut out: std.bytes.Bytes, o: bitcoin.TxOut) {
+    out.push_u64_le(o.value.to_u64())
+    bitcoin.push_sized(mut out, o.script_pubkey)
+}
+
+/// `spent` must have one output for each input of `tx`.
+pub fn TxData.new(tx: bitcoin.Tx, move spent: Vec<bitcoin.TxOut>) -> TxData {
+    assert spent.len() == tx.inputs.len()
+    let prevouts = std.bytes.Bytes.new()
+    let sequences = std.bytes.Bytes.new()
+    for input in tx.inputs {
+        push_outpoint(mut prevouts, input.prevout)
+        sequences.push_u32_le(input.sequence)
+    }
+    let outputs = std.bytes.Bytes.new()
+    for output in tx.outputs { push_output(mut outputs, output) }
+    let amounts = std.bytes.Bytes.new()
+    let scripts = std.bytes.Bytes.new()
+    for output in spent {
+        amounts.push_u64_le(output.value.to_u64())
+        bitcoin.push_sized(mut scripts, output.script_pubkey)
+    }
+    TxData {
+        spent
+        prevouts: std.crypto.sha256(prevouts)
+        sequences: std.crypto.sha256(sequences)
+        outputs: std.crypto.sha256(outputs)
+        amounts: std.crypto.sha256(amounts)
+        scripts: std.crypto.sha256(scripts)
+    }
+}
+
+// The hash that a legacy SIGHASH_SINGLE signature covers when its input has no matching output: the
+// number 1. It's a bug in the first Bitcoin version that became a rule.
+priv fn hash_one() -> [u8; 32] {
+    let one: [u8; 32] = [0; 32]
+    one[0] = 1
+    one
+}
+
+/// The hash that a signature covers in a script from before SegWit. `hash_type` is wider than the
+/// byte in the signature because Bitcoin Core's test vectors use all 32 bits.
+pub fn legacy_sighash(tx: bitcoin.Tx, input: u64, script_code: [u8], hash_type: u32) -> [u8; 32] {
+    let base = hash_type & 0x1f
+    let single = base == SIGHASH_SINGLE.to_u32()
+    let none = base == SIGHASH_NONE.to_u32()
+    let anyone = hash_type & SIGHASH_ANYONECANPAY.to_u32() != 0
+    if single && input >= tx.outputs.len() { return hash_one() }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(tx.version)
+    bitcoin.push_size(mut out, if anyone { 1 } else { tx.inputs.len() })
+    for i in 0..tx.inputs.len() {
+        if anyone && i != input { continue }
+        push_outpoint(mut out, tx.inputs[i].prevout)
+        if i == input {
+            push_script_code(mut out, script_code)
+        } else {
+            out.push_byte(0)
+        }
+        out.push_u32_le(if i != input && (single || none) { 0 } else { tx.inputs[i].sequence })
+    }
+    let count = if none { 0 } else if single { input + 1 } else { tx.outputs.len() }
+    bitcoin.push_size(mut out, count)
+    for i in 0..count {
+        if single && i != input {
+            // An output with value -1 and no script.
+            out.push_u64_le(0xffffffffffffffff)
+            out.push_byte(0)
+        } else {
+            push_output(mut out, tx.outputs[i])
+        }
+    }
+    out.push_u32_le(tx.lock_time)
+    out.push_u32_le(hash_type)
+    bitcoin.sha256d(out).bytes
+}
+
+/// Writes the script with its length, leaving out every `OP_CODESEPARATOR`.
+priv fn push_script_code(mut out: std.bytes.Bytes, script: [u8]) {
+    let kept = std.bytes.Bytes.with_capacity(script.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    while next_instruction(script, mut at) is .Some(ins) {
+        if ins.op == OP_CODESEPARATOR {
+            kept.push_bytes(script[from..at - 1])
+            from = at
+        }
+    }
+    kept.push_bytes(script[from..script.len()])
+    bitcoin.push_sized(mut out, kept)
+}
+
+/// The hash that a signature covers in SegWit v0 (BIP143).
+pub fn segwit_sighash(tx: bitcoin.Tx, data: TxData, input: u64, script_code: [u8], hash_type: u32) -> [u8; 32] {
+    let base = hash_type & 0x1f
+    let single = base == SIGHASH_SINGLE.to_u32()
+    let none = base == SIGHASH_NONE.to_u32()
+    let anyone = hash_type & SIGHASH_ANYONECANPAY.to_u32() != 0
+    let zero: [u8; 32] = [0; 32]
+
+    let out = std.bytes.Bytes.with_capacity(200 + script_code.len())
+    out.push_u32_le(tx.version)
+    out.push_bytes(if anyone { zero } else { std.crypto.sha256(data.prevouts) })
+    out.push_bytes(if anyone || single || none { zero } else { std.crypto.sha256(data.sequences) })
+    push_outpoint(mut out, tx.inputs[input].prevout)
+    bitcoin.push_sized(mut out, script_code)
+    out.push_u64_le(data.spent[input].value.to_u64())
+    out.push_u32_le(tx.inputs[input].sequence)
+    if !single && !none {
+        out.push_bytes(std.crypto.sha256(data.outputs))
+    } else if single && input < tx.outputs.len() {
+        let one = std.bytes.Bytes.new()
+        push_output(mut one, tx.outputs[input])
+        out.push_bytes(bitcoin.sha256d(one).bytes)
+    } else {
+        out.push_bytes(zero)
+    }
+    out.push_u32_le(tx.lock_time)
+    out.push_u32_le(hash_type)
+    bitcoin.sha256d(out).bytes
+}
+
+/// BIP340's tagged hash: SHA-256 with a prefix that says what the hash is for.
+pub fn tagged_hash(tag: [u8], data: [u8]) -> [u8; 32] {
+    let prefix = std.crypto.sha256(tag)
+    let h = std.crypto.Sha256.new()
+    h.update(prefix)
+    h.update(prefix)
+    h.update(data)
+    h.finish()
+}
+
+/// What a signature in a Tapscript covers on top of the transaction (BIP342).
+@derive(Copy)
+pub struct TapLeaf {
+    pub hash: [u8; 32]
+    /// Position of the last `OP_CODESEPARATOR` that ran, or `0xffffffff`.
+    pub code_separator: u32
+}
+
+/// The hash that a Taproot signature covers (BIP341), with `leaf` if it's inside a Tapscript.
+/// `.None` if the hash type isn't valid for this input.
+pub fn taproot_sighash(
+    tx: bitcoin.Tx,
+    data: TxData,
+    input: u64,
+    hash_type: u8,
+    annex_hash: Option<[u8; 32]>,
+    leaf: Option<TapLeaf>,
+) -> Option<[u8; 32]> {
+    if !(hash_type <= 3 || (hash_type >= 0x81 && hash_type <= 0x83)) { return .None }
+    let output_type = if hash_type == SIGHASH_DEFAULT { SIGHASH_ALL } else { hash_type & 3 }
+    let anyone = hash_type & SIGHASH_ANYONECANPAY != 0
+    if output_type == SIGHASH_SINGLE && input >= tx.outputs.len() { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(0) // The version of this format, which BIP341 calls the epoch.
+    out.push_byte(hash_type)
+    out.push_u32_le(tx.version)
+    out.push_u32_le(tx.lock_time)
+    if !anyone {
+        out.push_bytes(data.prevouts)
+        out.push_bytes(data.amounts)
+        out.push_bytes(data.scripts)
+        out.push_bytes(data.sequences)
+    }
+    if output_type == SIGHASH_ALL { out.push_bytes(data.outputs) }
+    let spend_type: u8 = if leaf is .Some(_) { 2 } else { 0 }
+    if annex_hash is .Some(_) { spend_type += 1 }
+    out.push_byte(spend_type)
+    if anyone {
+        push_outpoint(mut out, tx.inputs[input].prevout)
+        push_output(mut out, data.spent[input])
+        out.push_u32_le(tx.inputs[input].sequence)
+    } else {
+        out.push_u32_le(input.to_u32())
+    }
+    if annex_hash is .Some(hash) { out.push_bytes(hash) }
+    if output_type == SIGHASH_SINGLE {
+        let one = std.bytes.Bytes.new()
+        push_output(mut one, tx.outputs[input])
+        out.push_bytes(std.crypto.sha256(one))
+    }
+    if leaf is .Some(l) {
+        out.push_bytes(l.hash)
+        out.push_byte(0) // Key version: 32-byte keys.
+        out.push_u32_le(l.code_separator)
+    }
+    .Some(tagged_hash(b"TapSighash", out))
+}

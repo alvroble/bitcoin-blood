@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.raw binary
+lib/script/testdata/*.tsv -diff linguist-generated
+lib/secp/vendor/** linguist-vendored

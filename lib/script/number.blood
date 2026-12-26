@@ -1,0 +1,42 @@
+namespace script
+
+/// The bytes of a number on the stack: little-endian, with the sign in the top bit. Zero is empty.
+pub fn encode_number(n: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if n == 0 { return out }
+    let negative = n < 0
+    let rest = if negative { (-n).to_u64() } else { n.to_u64() }
+    while rest != 0 {
+        out.push((rest & 0xff).to_u8())
+        rest >>= 8
+    }
+    let last = out.len() - 1
+    if out[last] & 0x80 != 0 {
+        out.push(if negative { 0x80 } else { 0 })
+    } else if negative {
+        out[last] |= 0x80
+    }
+    out
+}
+
+/// Reads a number from the stack. Fails if it's over `max_len` bytes, or if `minimal` and it could
+/// be shorter. Scripts use 4 bytes, and 5 for lock times.
+pub fn decode_number(bytes: [u8], minimal: bool, max_len: u64) -> i64 fails { ScriptError } {
+    let len = bytes.len()
+    if len > max_len { fail .ScriptNum }
+    if len == 0 { return 0 }
+    let top = bytes[len - 1]
+    if minimal && top & 0x7f == 0 && (len == 1 || bytes[len - 2] & 0x80 == 0) { fail .ScriptNum }
+    let n: i64 = 0
+    for i in 0..len - 1 { n |= bytes[i].to_i64() << (8 * i).to_i64() }
+    n |= (top & 0x7f).to_i64() << (8 * (len - 1)).to_i64()
+    if top & 0x80 != 0 { -n } else { n }
+}
+
+/// Whether a stack item counts as true. Zero and negative zero are false, at any length.
+pub fn is_true(item: [u8]) -> bool {
+    for i in 0..item.len() {
+        if item[i] != 0 { return !(i == item.len() - 1 && item[i] == 0x80) }
+    }
+    false
+}

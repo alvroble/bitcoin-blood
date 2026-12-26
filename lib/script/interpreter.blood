@@ -1,0 +1,669 @@
+namespace script
+
+pub const MAX_SCRIPT_SIZE: u64 = 10_000
+/// The longest item a script can push or a witness can hold.
+pub const MAX_ITEM_SIZE: u64 = 520
+/// How many instructions that aren't pushes a script can have. Tapscript has no such limit.
+pub const MAX_OPS: u64 = 201
+pub const MAX_MULTISIG_KEYS: i64 = 20
+/// How many items the two stacks can hold together.
+pub const MAX_STACK_SIZE: u64 = 1000
+
+// Lock times below this are block heights, and the rest are Unix times.
+priv const LOCKTIME_THRESHOLD: i64 = 500_000_000
+// BIP68: bits in an input's sequence number that change how its relative lock time works.
+priv const SEQUENCE_DISABLE: i64 = 1 << 31
+priv const SEQUENCE_IS_TIME: i64 = 1 << 22
+priv const SEQUENCE_MASK: i64 = 0xffff
+
+/// Which rules a script runs under.
+@derive(Copy, Eq)
+pub enum Version {
+    Legacy
+    SegwitV0
+    Tapscript
+}
+
+/// The input being checked.
+@derive(Copy)
+pub struct Spend {
+    pub tx: view bitcoin.Tx
+    pub data: view TxData
+    pub input: u64
+}
+
+/// State that only Taproot spends use.
+pub struct TaprootState {
+    pub annex_hash: Option<[u8; 32]> = .None
+    pub leaf_hash: [u8; 32] = [0; 32]
+    /// What's left of the budget for signature checks, which depends on the witness size (BIP342).
+    pub budget: i64 = 0
+}
+
+// What one signature check in a Tapscript costs.
+priv const SIGNATURE_COST: i64 = 50
+
+/// The nested `OP_IF` branches. It only needs the depth and the outermost branch that isn't running,
+/// so deep nesting costs nothing.
+@derive(Copy)
+priv struct Branches {
+    depth: u64 = 0
+    /// Depth of the outermost false branch, or `NONE_FALSE`.
+    first_false: u64 = NONE_FALSE
+}
+
+priv const NONE_FALSE: u64 = 0xffffffffffffffff
+
+priv fn enter_branch(mut b: Branches, running: bool) {
+    if b.first_false == NONE_FALSE && !running { b.first_false = b.depth }
+    b.depth += 1
+}
+
+priv fn leave_branch(mut b: Branches) {
+    b.depth -= 1
+    if b.first_false == b.depth { b.first_false = NONE_FALSE }
+}
+
+priv fn flip_branch(mut b: Branches) {
+    if b.first_false == NONE_FALSE {
+        b.first_false = b.depth - 1
+    } else if b.first_false == b.depth - 1 {
+        b.first_false = NONE_FALSE
+    }
+}
+
+priv fn need(stack: Vec<Vec<u8>>, count: u64) fails { ScriptError } {
+    if stack.len() < count { fail .InvalidStackOperation }
+}
+
+/// The index of an item counted from the top, which is 1.
+@inline
+priv fn from_top(stack: Vec<Vec<u8>>, n: u64) -> u64 { stack.len() - n }
+
+priv fn drop_items(mut stack: Vec<Vec<u8>>, count: u64) { stack.truncate(stack.len() - count) }
+
+priv fn push_copy(mut stack: Vec<Vec<u8>>, index: u64) {
+    let item = stack[index].clone()
+    stack.push(item)
+}
+
+priv fn bool_item(value: bool) -> Vec<u8> { if value { [1] } else { [] } }
+
+/// Replaces the top `count` items with a boolean. With `verify`, it must be true and isn't kept.
+priv fn finish_check(mut stack: Vec<Vec<u8>>, count: u64, ok: bool, verify: bool, error: ScriptError) fails { ScriptError } {
+    drop_items(mut stack, count)
+    if !verify {
+        stack.push(bool_item(ok))
+    } else if !ok {
+        fail error
+    }
+}
+
+priv fn number_at(stack: Vec<Vec<u8>>, n: u64, minimal: bool) -> i64 fails { ScriptError } {
+    decode_number(stack[from_top(stack, n)], minimal, 4)?
+}
+
+/// Whether `data` was pushed with the shortest instruction for it.
+priv fn is_minimal_push(op: u8, data: [u8]) -> bool {
+    let len = data.len()
+    if len == 0 { return op == OP_0 }
+    if len == 1 && ((data[0] >= 1 && data[0] <= 16) || data[0] == 0x81) { return false }
+    if len <= 75 { return op.to_u64() == len }
+    if len <= 0xff { return op == OP_PUSHDATA1 }
+    if len <= 0xffff { return op == OP_PUSHDATA2 }
+    true
+}
+
+// Opcodes that were turned off in 2010 (CVE-2010-5137). A script can't have them even in a branch
+// that doesn't run.
+priv fn is_disabled(op: u8) -> bool {
+    (op >= OP_CAT && op <= OP_RIGHT) || (op >= OP_INVERT && op <= OP_XOR)
+        || op == OP_2MUL || op == OP_2DIV || (op >= OP_MUL && op <= OP_RSHIFT)
+}
+
+/// Whether `sig`, with its hash type byte, is strict DER (BIP66).
+pub fn is_strict_der(sig: [u8]) -> bool {
+    // 0x30 [total length] 0x02 [R length] [R] 0x02 [S length] [S] [hash type]
+    let len = sig.len()
+    if len < 9 || len > 73 { return false }
+    if sig[0] != 0x30 || sig[1].to_u64() != len - 3 { return false }
+    let r_len = sig[3].to_u64()
+    if 5 + r_len >= len { return false }
+    let s_len = sig[5 + r_len].to_u64()
+    if r_len + s_len + 7 != len { return false }
+    // Each integer has a tag, isn't empty or negative, and has no zero byte it doesn't need.
+    if sig[2] != 0x02 || r_len == 0 || sig[4] & 0x80 != 0 { return false }
+    if r_len > 1 && sig[4] == 0 && sig[5] & 0x80 == 0 { return false }
+    if sig[r_len + 4] != 0x02 || s_len == 0 || sig[r_len + 6] & 0x80 != 0 { return false }
+    !(s_len > 1 && sig[r_len + 6] == 0 && sig[r_len + 7] & 0x80 == 0)
+}
+
+priv fn check_signature_encoding(sig: [u8], flags: Flags) needs { secp.Native } fails { ScriptError } {
+    // An empty signature is the standard way to give one that fails.
+    if sig.is_empty() { return }
+    let strict = flags.has(Flags.STRICTENC)
+    let low_s = flags.has(Flags.LOW_S)
+    if (strict || low_s || flags.has(Flags.DERSIG)) && !is_strict_der(sig) { fail .SigDer }
+    if low_s && !secp.ecdsa_is_low_s(sig[0..sig.len() - 1]) { fail .SigHighS }
+    if strict {
+        let base = sig[sig.len() - 1] & ~SIGHASH_ANYONECANPAY
+        if base < SIGHASH_ALL || base > SIGHASH_SINGLE { fail .SigHashType }
+    }
+}
+
+priv fn check_key_encoding(key: [u8], flags: Flags, version: Version) fails { ScriptError } {
+    let compressed = key.len() == 33 && (key[0] == 2 || key[0] == 3)
+    if flags.has(Flags.STRICTENC) && !compressed && !(key.len() == 65 && key[0] == 4) { fail .PubkeyType }
+    if flags.has(Flags.WITNESS_PUBKEYTYPE) && version == .SegwitV0 && !compressed { fail .WitnessPubkeyType }
+}
+
+/// Removes every copy of `pattern` that starts where an instruction does. `.None` if there are none.
+pub fn find_and_delete(script: [u8], pattern: [u8]) -> Option<std.bytes.Bytes> {
+    if pattern.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    let found = false
+    let at: u64 = 0
+    let kept: u64 = 0
+    loop {
+        out.push_bytes(script[kept..at])
+        while std.bytes.starts_with(script[at..script.len()], pattern) {
+            at += pattern.len()
+            found = true
+        }
+        kept = at
+        if next_instruction(script, mut at) is .None { break }
+    }
+    if !found { return .None }
+    out.push_bytes(script[kept..script.len()])
+    .Some(out)
+}
+
+/// The script that a signature covers. Before SegWit, it leaves out the signature itself.
+priv fn without_signature(code: [u8], sig: [u8], flags: Flags) -> std.bytes.Bytes fails { ScriptError } {
+    let pattern = std.bytes.Bytes.new()
+    push_data(mut pattern, sig)
+    let .Some(rest) = find_and_delete(code, pattern) else {
+        let same = std.bytes.Bytes.with_capacity(code.len())
+        same.push_bytes(code)
+        return same
+    }
+    if flags.has(Flags.CONST_SCRIPTCODE) { fail .SigFindAndDelete }
+    rest
+}
+
+priv fn ecdsa_ok(spend: Spend, sig: [u8], key: [u8], code: [u8], version: Version) -> bool needs { secp.Native } {
+    if sig.is_empty() { return false }
+    let last = sig.len() - 1
+    let hash_type = sig[last].to_u32()
+    let hash = if version == .SegwitV0 {
+        segwit_sighash(spend.tx, spend.data, spend.input, code, hash_type)
+    } else {
+        legacy_sighash(spend.tx, spend.input, code, hash_type)
+    }
+    secp.ecdsa_verify(sig[0..last], key, hash)
+}
+
+/// Checks a signature in a Taproot spend: with the output's key, or inside `leaf`.
+pub fn check_schnorr(
+    spend: Spend,
+    sig: [u8],
+    key: [u8],
+    annex_hash: Option<[u8; 32]>,
+    leaf: Option<TapLeaf>,
+) needs { secp.Native } fails { ScriptError } {
+    if sig.len() != 64 && sig.len() != 65 { fail .SchnorrSigSize }
+    let hash_type = SIGHASH_DEFAULT
+    if sig.len() == 65 {
+        hash_type = sig[64]
+        if hash_type == SIGHASH_DEFAULT { fail .SchnorrSigHashType }
+    }
+    let .Some(hash) = taproot_sighash(spend.tx, spend.data, spend.input, hash_type, annex_hash, leaf) else {
+        fail .SchnorrSigHashType
+    }
+    if !secp.schnorr_verify(sig[0..64], key, hash) { fail .SchnorrSig }
+}
+
+/// A signature check in a Tapscript. Fails unless the signature is good or empty.
+priv fn tapscript_checksig(
+    spend: Spend,
+    sig: [u8],
+    key: [u8],
+    flags: Flags,
+    mut state: TaprootState,
+    code_separator: u32,
+) -> bool needs { secp.Native } fails { ScriptError } {
+    let signed = !sig.is_empty()
+    if signed {
+        state.budget -= SIGNATURE_COST
+        if state.budget < 0 { fail .TapscriptValidationWeight }
+    }
+    if key.is_empty() { fail .TapscriptEmptyPubkey }
+    if key.len() == 32 {
+        if signed {
+            let leaf = TapLeaf { hash: state.leaf_hash, code_separator }
+            check_schnorr(spend, sig, key, state.annex_hash, .Some(leaf))?
+        }
+    } else if flags.has(Flags.DISCOURAGE_UPGRADABLE_PUBKEYTYPE) {
+        // Other key sizes pass, so a later soft fork can give them a meaning.
+        fail .DiscourageUpgradablePubkeyType
+    }
+    signed
+}
+
+/// `OP_CHECKSIG` with the top items as signature and key.
+priv fn checksig(
+    spend: Spend,
+    sig: [u8],
+    key: [u8],
+    code: [u8],
+    flags: Flags,
+    version: Version,
+    mut state: TaprootState,
+    code_separator: u32,
+) -> bool needs { secp.Native } fails { ScriptError } {
+    if version == .Tapscript {
+        return tapscript_checksig(spend, sig, key, flags, mut state, code_separator)?
+    }
+    let ok = if version == .Legacy {
+        let rest = without_signature(code, sig, flags)?
+        check_signature_encoding(sig, flags)?
+        check_key_encoding(key, flags, version)?
+        ecdsa_ok(spend, sig, key, rest, version)
+    } else {
+        check_signature_encoding(sig, flags)?
+        check_key_encoding(key, flags, version)?
+        ecdsa_ok(spend, sig, key, code, version)
+    }
+    if !ok && flags.has(Flags.NULLFAIL) && !sig.is_empty() { fail .SigNullFail }
+    ok
+}
+
+/// `OP_CHECKMULTISIG`: takes its items off the stack and says whether the signatures are good.
+priv fn checkmultisig(
+    mut stack: Vec<Vec<u8>>,
+    mut ops: u64,
+    spend: Spend,
+    code: [u8],
+    flags: Flags,
+    version: Version,
+) -> bool needs { secp.Native } fails { ScriptError } {
+    // From the top: the number of keys, the keys, the number of signatures, the signatures, and one
+    // more item that a bug in the first version takes and everyone has to give.
+    let minimal = flags.has(Flags.MINIMALDATA)
+    need(stack, 1)?
+    let key_count = number_at(stack, 1, minimal)?
+    if key_count < 0 || key_count > MAX_MULTISIG_KEYS { fail .PubkeyCount }
+    let keys_left = key_count.to_u64()
+    ops += keys_left
+    if ops > MAX_OPS { fail .OpCount }
+    let key_pos: u64 = 2
+    let sig_count_pos = keys_left + 2
+    need(stack, sig_count_pos)?
+    let sig_count = number_at(stack, sig_count_pos, minimal)?
+    if sig_count < 0 || sig_count > key_count { fail .SigCount }
+    let sigs_left = sig_count.to_u64()
+    let sig_pos = sig_count_pos + 1
+    let first_sig = sig_pos
+    let taken = sig_count_pos + sigs_left + 1
+    need(stack, taken)?
+
+    let rest = std.bytes.Bytes.with_capacity(code.len())
+    rest.push_bytes(code)
+    if version == .Legacy {
+        for i in 0..sigs_left {
+            rest = without_signature(rest, stack[from_top(stack, sig_pos + i)], flags)?
+        }
+    }
+
+    let ok = true
+    while ok && sigs_left > 0 {
+        let sig: [u8] = stack[from_top(stack, sig_pos)]
+        let key: [u8] = stack[from_top(stack, key_pos)]
+        check_signature_encoding(sig, flags)?
+        check_key_encoding(key, flags, version)?
+        if ecdsa_ok(spend, sig, key, rest, version) {
+            sig_pos += 1
+            sigs_left -= 1
+        }
+        key_pos += 1
+        keys_left -= 1
+        // The keys must be in the same order as the signatures, so this can't recover.
+        if sigs_left > keys_left { ok = false }
+    }
+
+    if !ok && flags.has(Flags.NULLFAIL) {
+        for i in first_sig..taken {
+            if !stack[from_top(stack, i)].is_empty() { fail .SigNullFail }
+        }
+    }
+    if flags.has(Flags.NULLDUMMY) && !stack[from_top(stack, taken)].is_empty() { fail .SigNullDummy }
+    drop_items(mut stack, taken)
+    ok
+}
+
+/// BIP65: whether the transaction's lock time is at least `wanted`.
+priv fn lock_time_ok(spend: Spend, wanted: i64) -> bool {
+    let actual = spend.tx.lock_time.to_i64()
+    // Heights and times can't be compared.
+    if (actual < LOCKTIME_THRESHOLD) != (wanted < LOCKTIME_THRESHOLD) { return false }
+    // A final sequence number turns the transaction's lock time off.
+    wanted <= actual && spend.tx.inputs[spend.input].sequence != 0xffffffff
+}
+
+/// BIP112: whether the input's relative lock time is at least `wanted`.
+priv fn sequence_ok(spend: Spend, wanted: i64) -> bool {
+    let actual = spend.tx.inputs[spend.input].sequence.to_i64()
+    if spend.tx.version < 2 || actual & SEQUENCE_DISABLE != 0 { return false }
+    let mask = SEQUENCE_IS_TIME | SEQUENCE_MASK
+    if (actual & SEQUENCE_IS_TIME) != (wanted & SEQUENCE_IS_TIME) { return false }
+    wanted & mask <= actual & mask
+}
+
+priv fn bool_number(value: bool) -> i64 { if value { 1 } else { 0 } }
+
+priv fn hash_item(op: u8, item: [u8]) -> Vec<u8> {
+    match op {
+        OP_RIPEMD160 => bitcoin.ripemd160(item).to_vec(),
+        OP_SHA1 => std.crypto.sha1(item).to_vec(),
+        OP_SHA256 => std.crypto.sha256(item).to_vec(),
+        OP_HASH160 => bitcoin.hash160(item).to_vec(),
+        _ => bitcoin.sha256d(item).bytes.to_vec(),
+    }
+}
+
+/// Runs `script` on `stack` (Bitcoin Core's `EvalScript`). It only fails if the script does; the
+/// caller decides what the stack must hold at the end.
+pub fn eval_script(
+    mut stack: Vec<Vec<u8>>,
+    script: [u8],
+    spend: Spend,
+    flags: Flags,
+    version: Version,
+    mut state: TaprootState,
+) needs { secp.Native } fails { ScriptError } {
+    let tapscript = version == .Tapscript
+    if !tapscript && script.len() > MAX_SCRIPT_SIZE { fail .ScriptSize }
+    let minimal = flags.has(Flags.MINIMALDATA)
+    let alt: Vec<Vec<u8>> = []
+    let branches = Branches {}
+    let ops: u64 = 0
+    // Signatures cover the script from the last OP_CODESEPARATOR that ran.
+    let code_start: u64 = 0
+    let code_separator: u32 = 0xffffffff
+    let position: u32 = 0
+    let at: u64 = 0
+
+    while at < script.len() {
+        let running = branches.first_false == NONE_FALSE
+        let .Some(ins) = next_instruction(script, mut at) else { fail .BadOpcode }
+        let op = ins.op
+        if ins.end - ins.start > MAX_ITEM_SIZE { fail .PushSize }
+        if !tapscript && op > OP_16 {
+            ops += 1
+            if ops > MAX_OPS { fail .OpCount }
+        }
+        if is_disabled(op) { fail .DisabledOpcode }
+        if op == OP_CODESEPARATOR && version == .Legacy && flags.has(Flags.CONST_SCRIPTCODE) { fail .OpCodeSeparator }
+
+        if running && op <= OP_PUSHDATA4 {
+            let data = script[ins.start..ins.end]
+            if minimal && !is_minimal_push(op, data) { fail .MinimalData }
+            stack.push(data.to_vec())
+        } else if running || (op >= OP_IF && op <= OP_ENDIF) {
+            match op {
+                OP_1NEGATE => stack.push([0x81]),
+                _ if op >= OP_1 && op <= OP_16 => stack.push([op - OP_1 + 1]),
+                OP_NOP => {}
+
+                // Lock times
+                OP_CHECKLOCKTIMEVERIFY => if flags.has(Flags.CHECKLOCKTIMEVERIFY) {
+                    need(stack, 1)?
+                    let wanted = decode_number(stack[from_top(stack, 1)], minimal, 5)?
+                    if wanted < 0 { fail .NegativeLocktime }
+                    if !lock_time_ok(spend, wanted) { fail .UnsatisfiedLocktime }
+                },
+                OP_CHECKSEQUENCEVERIFY => if flags.has(Flags.CHECKSEQUENCEVERIFY) {
+                    need(stack, 1)?
+                    let wanted = decode_number(stack[from_top(stack, 1)], minimal, 5)?
+                    if wanted < 0 { fail .NegativeLocktime }
+                    if wanted & SEQUENCE_DISABLE == 0 && !sequence_ok(spend, wanted) { fail .UnsatisfiedLocktime }
+                },
+                _ if op >= OP_NOP1 && op <= OP_NOP10 => {
+                    if flags.has(Flags.DISCOURAGE_UPGRADABLE_NOPS) { fail .DiscourageUpgradableNops }
+                }
+
+                // Control
+                OP_IF | OP_NOTIF => {
+                    let taken = false
+                    if running {
+                        // Bitcoin Core also uses this error when OP_IF finds the stack empty.
+                        need(stack, 1)?
+                        let item: [u8] = stack[from_top(stack, 1)]
+                        let exact = item.is_empty() || (item.len() == 1 && item[0] == 1)
+                        if tapscript && !exact { fail .TapscriptMinimalIf }
+                        if version == .SegwitV0 && flags.has(Flags.MINIMALIF) && !exact { fail .MinimalIf }
+                        taken = is_true(item) == (op == OP_IF)
+                        drop_items(mut stack, 1)
+                    }
+                    enter_branch(mut branches, taken)
+                }
+                OP_ELSE => {
+                    if branches.depth == 0 { fail .UnbalancedConditional }
+                    flip_branch(mut branches)
+                }
+                OP_ENDIF => {
+                    if branches.depth == 0 { fail .UnbalancedConditional }
+                    leave_branch(mut branches)
+                }
+                OP_VERIFY => {
+                    need(stack, 1)?
+                    if !is_true(stack[from_top(stack, 1)]) { fail .Verify }
+                    drop_items(mut stack, 1)
+                }
+                OP_RETURN => fail .OpReturn,
+
+                // Vec<Vec<u8>>
+                OP_TOALTSTACK => {
+                    need(stack, 1)?
+                    alt.push(stack.pop() ?? [])
+                }
+                OP_FROMALTSTACK => {
+                    if alt.is_empty() { fail .InvalidAltstackOperation }
+                    stack.push(alt.pop() ?? [])
+                }
+                OP_2DROP => {
+                    need(stack, 2)?
+                    drop_items(mut stack, 2)
+                }
+                OP_2DUP => {
+                    need(stack, 2)?
+                    for _ in 0..2 { push_copy(mut stack, stack.len() - 2) }
+                }
+                OP_3DUP => {
+                    need(stack, 3)?
+                    for _ in 0..3 { push_copy(mut stack, stack.len() - 3) }
+                }
+                OP_2OVER => {
+                    need(stack, 4)?
+                    for _ in 0..2 { push_copy(mut stack, stack.len() - 4) }
+                }
+                OP_2ROT => {
+                    need(stack, 6)?
+                    for _ in 0..2 { roll(mut stack, 5) }
+                }
+                OP_2SWAP => {
+                    need(stack, 4)?
+                    for _ in 0..2 { roll(mut stack, 3) }
+                }
+                OP_IFDUP => {
+                    need(stack, 1)?
+                    let top = from_top(stack, 1)
+                    if is_true(stack[top]) { push_copy(mut stack, top) }
+                }
+                OP_DEPTH => {
+                    let depth = stack.len().to_i64()
+                    stack.push(encode_number(depth))
+                }
+                OP_DROP => {
+                    need(stack, 1)?
+                    drop_items(mut stack, 1)
+                }
+                OP_DUP => {
+                    need(stack, 1)?
+                    push_copy(mut stack, stack.len() - 1)
+                }
+                OP_NIP => {
+                    need(stack, 2)?
+                    roll(mut stack, 1)
+                    drop_items(mut stack, 1)
+                }
+                OP_OVER => {
+                    need(stack, 2)?
+                    push_copy(mut stack, stack.len() - 2)
+                }
+                OP_PICK | OP_ROLL => {
+                    need(stack, 2)?
+                    let n = number_at(stack, 1, minimal)?
+                    drop_items(mut stack, 1)
+                    if n < 0 || n >= stack.len().to_i64() { fail .InvalidStackOperation }
+                    let depth = n.to_u64()
+                    if op == OP_ROLL {
+                        roll(mut stack, depth)
+                    } else {
+                        push_copy(mut stack, stack.len() - 1 - depth)
+                    }
+                }
+                OP_ROT => {
+                    need(stack, 3)?
+                    roll(mut stack, 2)
+                }
+                OP_SWAP => {
+                    need(stack, 2)?
+                    roll(mut stack, 1)
+                }
+                OP_TUCK => {
+                    // The same as OP_SWAP, then OP_OVER.
+                    need(stack, 2)?
+                    roll(mut stack, 1)
+                    push_copy(mut stack, stack.len() - 2)
+                }
+                OP_SIZE => {
+                    need(stack, 1)?
+                    let size = stack[from_top(stack, 1)].len().to_i64()
+                    stack.push(encode_number(size))
+                }
+
+                // Comparison and arithmetic
+                OP_EQUAL | OP_EQUALVERIFY => {
+                    need(stack, 2)?
+                    let equal = stack[from_top(stack, 2)] == stack[from_top(stack, 1)]
+                    finish_check(mut stack, 2, equal, op == OP_EQUALVERIFY, .EqualVerify)?
+                }
+                OP_1ADD | OP_1SUB | OP_NEGATE | OP_ABS | OP_NOT | OP_0NOTEQUAL => {
+                    need(stack, 1)?
+                    let n = number_at(stack, 1, minimal)?
+                    let result: i64 = match op {
+                        OP_1ADD => n + 1,
+                        OP_1SUB => n - 1,
+                        OP_NEGATE => -n,
+                        OP_ABS => if n < 0 { -n } else { n },
+                        OP_NOT => bool_number(n == 0),
+                        _ => bool_number(n != 0),
+                    }
+                    drop_items(mut stack, 1)
+                    stack.push(encode_number(result))
+                }
+                OP_NUMEQUALVERIFY => {
+                    need(stack, 2)?
+                    let equal = number_at(stack, 2, minimal)? == number_at(stack, 1, minimal)?
+                    finish_check(mut stack, 2, equal, true, .NumEqualVerify)?
+                }
+                _ if op == OP_ADD || op == OP_SUB || (op >= OP_BOOLAND && op <= OP_MAX) => {
+                    need(stack, 2)?
+                    let a = number_at(stack, 2, minimal)?
+                    let b = number_at(stack, 1, minimal)?
+                    let result: i64 = match op {
+                        OP_ADD => a + b,
+                        OP_SUB => a - b,
+                        OP_BOOLAND => bool_number(a != 0 && b != 0),
+                        OP_BOOLOR => bool_number(a != 0 || b != 0),
+                        OP_NUMEQUAL => bool_number(a == b),
+                        OP_NUMNOTEQUAL => bool_number(a != b),
+                        OP_LESSTHAN => bool_number(a < b),
+                        OP_GREATERTHAN => bool_number(a > b),
+                        OP_LESSTHANOREQUAL => bool_number(a <= b),
+                        OP_GREATERTHANOREQUAL => bool_number(a >= b),
+                        OP_MIN => if a < b { a } else { b },
+                        _ => if a > b { a } else { b },
+                    }
+                    drop_items(mut stack, 2)
+                    stack.push(encode_number(result))
+                }
+                OP_WITHIN => {
+                    need(stack, 3)?
+                    let n = number_at(stack, 3, minimal)?
+                    let low = number_at(stack, 2, minimal)?
+                    let high = number_at(stack, 1, minimal)?
+                    drop_items(mut stack, 3)
+                    stack.push(bool_item(low <= n && n < high))
+                }
+
+                // Hashes and signatures
+                _ if op >= OP_RIPEMD160 && op <= OP_HASH256 => {
+                    need(stack, 1)?
+                    let hash = hash_item(op, stack[from_top(stack, 1)])
+                    drop_items(mut stack, 1)
+                    stack.push(hash)
+                }
+                OP_CODESEPARATOR => {
+                    code_start = at
+                    code_separator = position
+                }
+                OP_CHECKSIG | OP_CHECKSIGVERIFY => {
+                    need(stack, 2)?
+                    let ok = checksig(
+                        spend,
+                        stack[from_top(stack, 2)],
+                        stack[from_top(stack, 1)],
+                        script[code_start..script.len()],
+                        flags,
+                        version,
+                        mut state,
+                        code_separator,
+                    )?
+                    finish_check(mut stack, 2, ok, op == OP_CHECKSIGVERIFY, .CheckSigVerify)?
+                }
+                OP_CHECKSIGADD if tapscript => {
+                    need(stack, 3)?
+                    let n = number_at(stack, 2, minimal)?
+                    let ok = tapscript_checksig(
+                        spend,
+                        stack[from_top(stack, 3)],
+                        stack[from_top(stack, 1)],
+                        flags,
+                        mut state,
+                        code_separator,
+                    )?
+                    drop_items(mut stack, 3)
+                    stack.push(encode_number(n + bool_number(ok)))
+                }
+                OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                    if tapscript { fail .TapscriptCheckMultisig }
+                    let ok = checkmultisig(mut stack, mut ops, spend, script[code_start..script.len()], flags, version)?
+                    finish_check(mut stack, 0, ok, op == OP_CHECKMULTISIGVERIFY, .CheckMultisigVerify)?
+                }
+                _ => fail .BadOpcode,
+            }
+        }
+        if stack.len() + alt.len() > MAX_STACK_SIZE { fail .StackSize }
+        position += 1
+    }
+    if branches.depth != 0 { fail .UnbalancedConditional }
+}
+
+/// Moves the item `depth` places below the top to the top.
+priv fn roll(mut stack: Vec<Vec<u8>>, depth: u64) {
+    let index = stack.len() - 1 - depth
+    let item = stack.remove(index) ?? []
+    stack.push(item)
+}
