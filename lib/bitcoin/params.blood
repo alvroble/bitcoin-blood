@@ -1,0 +1,154 @@
+namespace bitcoin
+
+@derive(Copy, Eq, Show)
+pub enum Network {
+    Mainnet
+    Testnet3
+    Testnet4
+    Signet
+    Regtest
+}
+
+/// The consensus rules that differ between networks. Values come from Bitcoin Core v32.2,
+/// `src/kernel/chainparams.cpp`.
+pub struct Params {
+    pub network: Network
+    /// The first four bytes of every network message.
+    pub magic: [u8; 4]
+    pub port: u16
+    pub genesis_hash: Hash256
+    /// The easiest target a block can have.
+    pub pow_limit: uint.U256
+    /// How long one difficulty period should take, in seconds.
+    pub pow_timespan: i64 = 1_209_600
+    /// How long one block should take, in seconds.
+    pub pow_spacing: i64 = 600
+    /// Allow a block at the easiest target after a 20-minute gap.
+    pub min_difficulty_blocks: bool = false
+    /// Work out the next target from the first block of the period, not the last (BIP94).
+    pub bip94: bool = false
+    pub no_retargeting: bool = false
+    pub halving_interval: u32 = 210_000
+    /// First block that must have its height in the coinbase (BIP34).
+    pub bip34_height: u32 = 1
+    /// First block with `OP_CHECKLOCKTIMEVERIFY` (BIP65).
+    pub bip65_height: u32 = 1
+    /// First block that needs strict DER signatures (BIP66).
+    pub bip66_height: u32 = 1
+    /// First block with relative lock times (BIP68, BIP112 and BIP113).
+    pub csv_height: u32 = 1
+    /// First block that can hold witness data (BIP141, BIP143 and BIP147).
+    pub segwit_height: u32 = 1
+}
+
+/// How many blocks one difficulty period has.
+pub fn Params.period(p: Params) -> u32 { (p.pow_timespan / p.pow_spacing).to_u32() }
+
+// The easiest target of mainnet and both testnets: 32 zero bits, then ones.
+priv const EASY_LIMIT: uint.U256 = uint.U256 {
+    limbs: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000ffffffff]
+}
+
+// `Hash256.parse` for the constants below, which the genesis test checks.
+priv fn known_hash(text: str) -> Hash256 { Hash256.parse(text) ?? Hash256.ZERO }
+
+pub fn Params.of(network: Network) -> Params {
+    match network {
+        .Mainnet => Params {
+            network
+            magic: [0xf9, 0xbe, 0xb4, 0xd9]
+            port: 8333
+            genesis_hash: known_hash("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+            pow_limit: EASY_LIMIT
+            bip34_height: 227_931
+            bip65_height: 388_381
+            bip66_height: 363_725
+            csv_height: 419_328
+            segwit_height: 481_824
+        },
+        .Testnet3 => Params {
+            network
+            magic: [0x0b, 0x11, 0x09, 0x07]
+            port: 18333
+            genesis_hash: known_hash("000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943")
+            pow_limit: EASY_LIMIT
+            min_difficulty_blocks: true
+            bip34_height: 21_111
+            bip65_height: 581_885
+            bip66_height: 330_776
+            csv_height: 770_112
+            segwit_height: 834_624
+        },
+        .Testnet4 => Params {
+            network
+            magic: [0x1c, 0x16, 0x3f, 0x28]
+            port: 48333
+            genesis_hash: known_hash("00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043")
+            pow_limit: EASY_LIMIT
+            min_difficulty_blocks: true
+            bip94: true
+        },
+        .Signet => Params {
+            network
+            magic: [0x0a, 0x03, 0xcf, 0x40]
+            port: 38333
+            genesis_hash: known_hash("00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6")
+            pow_limit: uint.U256 { limbs: [0, 0, 0, 0x00000377ae000000] }
+        },
+        .Regtest => Params {
+            network
+            magic: [0xfa, 0xbf, 0xb5, 0xda]
+            port: 18444
+            genesis_hash: known_hash("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")
+            pow_limit: uint.U256 {
+                limbs: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff]
+            }
+            pow_timespan: 86_400
+            min_difficulty_blocks: true
+            no_retargeting: true
+            halving_interval: 150
+            segwit_height: 0
+        },
+    }
+}
+
+priv const GENESIS_TEXT: str = "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks"
+priv const GENESIS_KEY: str = "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f"
+priv const TESTNET4_TEXT: str = "03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e"
+priv const TESTNET4_KEY: str = "000000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn make_genesis(text: str, key_hex: str, time: u32, bits: u32, nonce: u32) -> Block {
+    // scriptSig: push 0x1d00ffff, push 4, push the text.
+    let sig = std.bytes.Bytes.new()
+    sig.push_bytes(b"\x04\xff\xff\x00\x1d\x01\x04")
+    if text.len() > 75 { sig.push_byte(0x4c) }
+    sig.push_byte(text.len().to_u8())
+    sig.push_str(text)
+
+    // scriptPubKey: push the key, OP_CHECKSIG.
+    let key = std.enc.hex_decode_vec(key_hex) ?? []
+    let pubkey = std.bytes.Bytes.new()
+    push_sized(mut pubkey, key)
+    pubkey.push_byte(0xac)
+
+    let coinbase = Tx {
+        version: 1
+        inputs: [TxIn { prevout: OutPoint.NULL, script_sig: std.bytes.Bytes.into_vec(move sig) }]
+        outputs: [TxOut { value: 50 * COIN, script_pubkey: std.bytes.Bytes.into_vec(move pubkey) }]
+        lock_time: 0
+    }
+    let merkle_root = coinbase.txid()
+    let header = BlockHeader { version: 1, prev_block: Hash256.ZERO, merkle_root, time, bits, nonce }
+    Block { header, txs: [coinbase] }
+}
+
+/// The first block of a network.
+pub fn genesis_block(network: Network) -> Block {
+    match network {
+        .Mainnet => make_genesis(GENESIS_TEXT, GENESIS_KEY, 1231006505, 0x1d00ffff, 2083236893),
+        .Testnet3 => make_genesis(GENESIS_TEXT, GENESIS_KEY, 1296688602, 0x1d00ffff, 414098458),
+        .Testnet4 => make_genesis(TESTNET4_TEXT, TESTNET4_KEY, 1714777860, 0x1d00ffff, 393743547),
+        .Signet => make_genesis(GENESIS_TEXT, GENESIS_KEY, 1598918400, 0x1e0377ae, 52613770),
+        .Regtest => make_genesis(GENESIS_TEXT, GENESIS_KEY, 1296688602, 0x207fffff, 2),
+    }
+}

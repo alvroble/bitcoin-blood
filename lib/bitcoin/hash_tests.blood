@@ -1,0 +1,36 @@
+namespace bitcoin
+
+test "RIPEMD-160 matches Bitcoin Core's vectors" {
+    let cases: [(str, str); 8] = [
+        ("", "9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+        ("abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"),
+        ("message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36"),
+        ("secure hash algorithm", "20397528223b6a5f4cbc2808aba0464e645544f9"),
+        ("RIPEMD160 is considered to be safe", "a7d78608c7af8a8e728778e81576870734122b66"),
+        ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "12a053384a9c0c88e405a06c27dcf49ada62eb2b"),
+        ("For this sample, this 63-byte string will be used as input data", "de90dbfee14b63fb5abf27c2ad4a82aaa5f27a11"),
+        ("This is exactly 64 bytes long, not counting the terminating byte", "eda31d51d3a623b81e19eb02e24ff65d27d67b37"),
+    ]
+    for case in cases {
+        assert std.enc.hex_str(ripemd160(std.bytes.of_str(case.0))) == case.1
+    }
+}
+
+test "RIPEMD-160 handles a million bytes" {
+    let data = Vec.filled<u8>(1_000_000, 'a')
+    assert std.enc.hex_str(ripemd160(data)) == "52783243c1697bdbe16d37f97f68f08325dc1528"
+}
+
+test "hash160 of the genesis key gives the address hash of the first coins" {
+    let key = std.enc.hex_decode_vec(GENESIS_KEY)?
+    assert std.enc.hex_str(hash160(key)) == "62e907b15cbf27d5425399ebf6f0fb50ebb88f18"
+}
+
+test "a hash shows and parses in reverse byte order" {
+    let text = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    let hash = Hash256.parse(text)?
+    assert hash.bytes[0] == 0x6f
+    assert "$hash" == text
+    assert (try Hash256.parse("00")).is_err()
+    assert (try Hash256.parse("zz0000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")).is_err()
+}

@@ -1,0 +1,102 @@
+namespace bitcoin
+
+pub const HEADER_SIZE: u64 = 80
+
+@derive(Eq)
+pub struct BlockHeader {
+    pub version: i32
+    pub prev_block: Hash256
+    pub merkle_root: Hash256
+    pub time: u32
+    /// The proof-of-work target in compact form. See [[target_of]].
+    pub bits: u32
+    pub nonce: u32
+}
+
+pub fn BlockHeader.read(mut d: Decoder) -> BlockHeader fails { DecodeError } {
+    let version = d.read_u32()?.to_i32()
+    let prev_block = d.read_hash()?
+    let merkle_root = d.read_hash()?
+    let time = d.read_u32()?
+    let bits = d.read_u32()?
+    let nonce = d.read_u32()?
+    BlockHeader { version, prev_block, merkle_root, time, bits, nonce }
+}
+
+pub fn BlockHeader.write(h: BlockHeader, mut out: std.bytes.Bytes) {
+    out.push_u32_le(h.version.to_u32())
+    out.push_bytes(h.prev_block.bytes)
+    out.push_bytes(h.merkle_root.bytes)
+    out.push_u32_le(h.time)
+    out.push_u32_le(h.bits)
+    out.push_u32_le(h.nonce)
+}
+
+/// The block's hash, which is also its proof of work.
+pub fn BlockHeader.hash(h: BlockHeader) -> Hash256 {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    h.write(mut out)
+    sha256d(out)
+}
+
+@derive(Eq)
+pub struct Block {
+    pub header: BlockHeader
+    pub txs: Vec<Tx>
+}
+
+// The fewest bytes a transaction can take: no inputs and no outputs.
+priv const MIN_TX: u64 = 10
+
+pub fn Block.read(mut d: Decoder) -> Block fails { DecodeError } {
+    let header = BlockHeader.read(mut d)?
+    let count = d.read_size()?
+    let txs = Vec.with_capacity<Tx>(std.num.min(count, d.remaining() / MIN_TX))
+    for _ in 0..count { txs.push(Tx.read(mut d)?) }
+    Block { header, txs }
+}
+
+/// Reads a block that takes up all of `bytes`.
+pub fn Block.decode(bytes: [u8]) -> Block fails { DecodeError } {
+    let d = Decoder.new(bytes)
+    let block = Block.read(mut d)?
+    d.finish()?
+    block
+}
+
+pub fn Block.write(b: Block, mut out: std.bytes.Bytes, witness: Witness) {
+    b.header.write(mut out)
+    push_size(mut out, b.txs.len())
+    for tx in b.txs { tx.write(mut out, witness) }
+}
+
+pub fn Block.encode(b: Block, witness: Witness) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.size(witness))
+    b.write(mut out, witness)
+    out
+}
+
+pub fn Block.size(b: Block, witness: Witness) -> u64 {
+    let total = HEADER_SIZE + size_len(b.txs.len())
+    for tx in b.txs { total += tx.size(witness) }
+    total
+}
+
+/// BIP141 weight, which can't be over [[MAX_BLOCK_WEIGHT]].
+pub fn Block.weight(b: Block) -> u64 { 3 * b.size(.Strip) + b.size(.Include) }
+
+/// The Merkle root of the txids, which the header must hold.
+pub fn Block.merkle_root(b: Block) -> MerkleRoot {
+    let leaves = Vec.with_capacity<Hash256>(b.txs.len() + 1)
+    for tx in b.txs { leaves.push(tx.txid()) }
+    merkle_root(move leaves)
+}
+
+/// The Merkle root of the wtxids, with zero in place of the coinbase's (BIP141).
+pub fn Block.witness_root(b: Block) -> Hash256 {
+    let leaves = Vec.with_capacity<Hash256>(b.txs.len() + 1)
+    for i in 0..b.txs.len() {
+        leaves.push(if i == 0 { Hash256.ZERO } else { b.txs[i].wtxid() })
+    }
+    merkle_root(move leaves).root
+}

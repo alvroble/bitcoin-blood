@@ -1,0 +1,46 @@
+namespace bitcoin
+
+priv fn numbered(count: u64) -> Vec<Hash256> {
+    let out: Vec<Hash256> = []
+    for i in 0..count {
+        let h = Hash256.ZERO
+        h.bytes[0] = i.to_u8()
+        h.bytes[1] = 1
+        out.push(h)
+    }
+    out
+}
+
+// A slow version straight from the definition, to compare with.
+priv fn tree_root(leaves: [Hash256], width: u64) -> Hash256 {
+    if width == 1 { return leaves[0] }
+    let half = width / 2
+    if leaves.len() <= half {
+        let only = tree_root(leaves, half)
+        return sha256d_pair(only, only)
+    }
+    sha256d_pair(tree_root(leaves[..half], half), tree_root(leaves[half..], half))
+}
+
+test "the Merkle root matches the definition for every small size" {
+    assert merkle_root([]).root.is_zero()
+    let width: u64 = 1
+    for count in 1..=70u64 {
+        if count > width { width *= 2 }
+        let leaves = numbered(count)
+        let want = tree_root(leaves, width)
+        let got = merkle_root(move leaves)
+        assert got.root == want
+        assert !got.mutated
+    }
+}
+
+test "repeated transactions that keep the root are flagged" {
+    let leaves = numbered(6)
+    let want = merkle_root(leaves.clone()).root
+    leaves.push(leaves[4])
+    leaves.push(leaves[5])
+    let got = merkle_root(move leaves)
+    assert got.root == want
+    assert got.mutated
+}

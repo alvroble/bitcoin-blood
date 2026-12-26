@@ -1,0 +1,132 @@
+namespace bitcoin
+
+/// The longest length Bitcoin accepts in front of a list or byte string (32 MiB).
+pub const MAX_SIZE: u64 = 0x02000000
+
+/// Why some bytes aren't a valid transaction or block.
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    /// The data stops in the middle of a value.
+    UnexpectedEnd
+    /// A length uses more bytes than it needs.
+    NonCanonicalSize
+    /// A length is over [[MAX_SIZE]].
+    SizeTooLarge
+    /// The transaction has the witness flag but every witness is empty.
+    SuperfluousWitness
+    /// The transaction has a flag this version doesn't know.
+    UnknownTxFlags
+    /// There are bytes after the end of the value.
+    TrailingBytes
+}
+
+/// Reads Bitcoin's wire format from borrowed bytes.
+@derive(Copy)
+pub struct Decoder {
+    priv bytes: [u8]
+    priv at: u64
+}
+
+pub fn Decoder.new(bytes: [u8]) -> Decoder { Decoder { bytes, at: 0 } }
+
+pub fn Decoder.remaining(d: Decoder) -> u64 { d.bytes.len() - d.at }
+
+/// Moves past `n` bytes and returns where they started.
+@inline
+priv fn advance(mut d: Decoder, n: u64) -> u64 fails { DecodeError } {
+    if n > d.bytes.len() - d.at { fail .UnexpectedEnd }
+    let start = d.at
+    d.at = start + n
+    start
+}
+
+pub fn Decoder.read_u8(mut d: Decoder) -> u8 fails { DecodeError } {
+    let at = advance(mut d, 1)?
+    d.bytes[at]
+}
+
+pub fn Decoder.read_u16(mut d: Decoder) -> u16 fails { DecodeError } {
+    let at = advance(mut d, 2)?
+    std.bytes.load_u16_le(d.bytes, at)
+}
+
+pub fn Decoder.read_u32(mut d: Decoder) -> u32 fails { DecodeError } {
+    let at = advance(mut d, 4)?
+    std.bytes.load_u32_le(d.bytes, at)
+}
+
+pub fn Decoder.read_u64(mut d: Decoder) -> u64 fails { DecodeError } {
+    let at = advance(mut d, 8)?
+    std.bytes.load_u64_le(d.bytes, at)
+}
+
+pub fn Decoder.read_hash(mut d: Decoder) -> Hash256 fails { DecodeError } {
+    let at = advance(mut d, 32)?
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bytes[i] = d.bytes[at + i] }
+    Hash256 { bytes }
+}
+
+/// Reads a CompactSize, the variable-length integer in front of lists and byte strings.
+pub fn Decoder.read_size(mut d: Decoder) -> u64 fails { DecodeError } {
+    let first = d.read_u8()?
+    let size: u64 = match first {
+        253 => {
+            let n = d.read_u16()?.to_u64()
+            if n < 253 { fail .NonCanonicalSize }
+            n
+        }
+        254 => {
+            let n = d.read_u32()?.to_u64()
+            if n < 0x10000 { fail .NonCanonicalSize }
+            n
+        }
+        255 => {
+            let n = d.read_u64()?
+            if n < 0x100000000 { fail .NonCanonicalSize }
+            n
+        }
+        _ => first.to_u64(),
+    }
+    if size > MAX_SIZE { fail .SizeTooLarge }
+    size
+}
+
+/// Reads a length and that many bytes.
+pub fn Decoder.read_bytes(mut d: Decoder) -> Vec<u8> fails { DecodeError } {
+    let len = d.read_size()?
+    let at = advance(mut d, len)?
+    d.bytes[at..at + len].to_vec()
+}
+
+/// Fails if there are bytes left.
+pub fn Decoder.finish(d: Decoder) fails { DecodeError } {
+    if d.remaining() != 0 { fail .TrailingBytes }
+}
+
+/// How many bytes [[push_size]] writes for `n`.
+pub fn size_len(n: u64) -> u64 {
+    if n < 253 { 1 } else if n <= 0xffff { 3 } else if n <= 0xffffffff { 5 } else { 9 }
+}
+
+/// Writes `n` as a CompactSize.
+pub fn push_size(mut out: std.bytes.Bytes, n: u64) {
+    if n < 253 {
+        out.push_byte(n.to_u8())
+    } else if n <= 0xffff {
+        out.push_byte(253)
+        out.push_u16_le(n.to_u16())
+    } else if n <= 0xffffffff {
+        out.push_byte(254)
+        out.push_u32_le(n.to_u32())
+    } else {
+        out.push_byte(255)
+        out.push_u64_le(n)
+    }
+}
+
+/// Writes the length of `bytes`, then `bytes`.
+pub fn push_sized(mut out: std.bytes.Bytes, bytes: [u8]) {
+    push_size(mut out, bytes.len())
+    out.push_bytes(bytes)
+}

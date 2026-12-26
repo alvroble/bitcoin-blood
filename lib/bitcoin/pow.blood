@@ -1,0 +1,99 @@
+namespace bitcoin
+
+/// A compact target, split into what its 32 bits can say.
+@derive(Copy, Eq)
+pub struct CompactTarget {
+    pub value: uint.U256
+    pub negative: bool
+    pub overflow: bool
+}
+
+/// Expands the `bits` field of a header: a one-byte exponent, a sign bit and a 23-bit number.
+pub fn expand_bits(bits: u32) -> CompactTarget {
+    let exponent = (bits >> 24).to_u64()
+    let word = (bits & 0x007fffff).to_u64()
+    let value = if exponent <= 3 {
+        word = word >> (8 * (3 - exponent))
+        uint.U256.from_u64(word)
+    } else {
+        uint.U256.from_u64(word).shl(8 * (exponent - 3))
+    }
+    CompactTarget {
+        value
+        negative: word != 0 && bits & 0x00800000 != 0
+        overflow: word != 0
+            && (exponent > 34 || (word > 0xff && exponent > 33) || (word > 0xffff && exponent > 32))
+    }
+}
+
+/// The compact form of a target. It keeps only the top bits, so most targets round down.
+pub fn compact_bits(target: uint.U256) -> u32 {
+    let exponent = target.byte_len()
+    let word = if exponent <= 3 {
+        target.low_u64() << (8 * (3 - exponent))
+    } else {
+        target.shr(8 * (exponent - 3)).low_u64()
+    }
+    // The top bit is the sign, so a word that needs it moves down a byte.
+    if word & 0x00800000 != 0 {
+        word = word >> 8
+        exponent += 1
+    }
+    (word | (exponent << 24)).to_u32()
+}
+
+/// The target that `bits` sets, or `.None` if it's zero, negative, too big or easier than `limit`.
+pub fn target_of(bits: u32, limit: uint.U256) -> Option<uint.U256> {
+    let target = expand_bits(bits)
+    if target.negative || target.overflow || target.value.is_zero() || target.value > limit {
+        return .None
+    }
+    .Some(target.value)
+}
+
+/// Whether `hash` meets the target in `bits`.
+pub fn check_pow(hash: Hash256, bits: u32, params: Params) -> bool {
+    let .Some(target) = target_of(bits, params.pow_limit) else { return false }
+    hash.to_number() <= target
+}
+
+/// How many hashes a block with these `bits` takes on average. The valid chain with the largest
+/// sum wins. Unusable `bits` count as zero.
+pub fn block_work(bits: u32) -> uint.U256 {
+    let target = expand_bits(bits)
+    if target.negative || target.overflow || target.value.is_zero() { return uint.U256.ZERO }
+    // 2^256 / (target + 1) without needing 257 bits.
+    let next = target.value.wrapping_add(uint.U256.ONE)
+    let quotient = target.value.bit_not().div(next) ?? uint.U256.ZERO
+    quotient.wrapping_add(uint.U256.ONE)
+}
+
+// `bits * timespan / pow_timespan`, held to the easiest target. Like Bitcoin Core, the product
+// wraps at 256 bits; no target under `pow_limit` reaches that on a network that retargets.
+priv fn scale_target(bits: u32, timespan: i64, params: Params) -> uint.U256 {
+    let product = expand_bits(bits).value.wrapping_mul_u64(timespan.to_u64())
+    let scaled = product.div(uint.U256.from_u64(params.pow_timespan.to_u64())) ?? uint.U256.ZERO
+    scaled.min(params.pow_limit)
+}
+
+/// The `bits` of the first block of a new difficulty period, from the first and last blocks of the
+/// period before it.
+pub fn retarget(first: BlockHeader, last: BlockHeader, params: Params) -> u32 {
+    if params.no_retargeting { return last.bits }
+    let took = last.time.to_i64() - first.time.to_i64()
+    let timespan = std.num.clamp(took, params.pow_timespan / 4, params.pow_timespan * 4)
+    let base = if params.bip94 { first.bits } else { last.bits }
+    compact_bits(scale_target(base, timespan, params))
+}
+
+/// Whether the block at `height` can go from `old_bits` to `new_bits`. It needs no other headers,
+/// so a node can use it to drop a fake header chain early.
+pub fn is_permitted_transition(height: u32, old_bits: u32, new_bits: u32, params: Params) -> bool {
+    if params.min_difficulty_blocks { return true }
+    if height % params.period() != 0 { return old_bits == new_bits }
+    let new_target = expand_bits(new_bits).value
+    let easiest = scale_target(old_bits, params.pow_timespan * 4, params)
+    let hardest = scale_target(old_bits, params.pow_timespan / 4, params)
+    new_target <= expand_bits(compact_bits(easiest)).value
+        && new_target >= expand_bits(compact_bits(hardest)).value
+}

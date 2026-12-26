@@ -1,0 +1,48 @@
+namespace bitcoin
+
+priv fn size_of_hex(hex: str) -> u64 fails { DecodeError } {
+    let bytes = std.enc.hex_decode_vec(hex) ?? []
+    let d = Decoder.new(bytes)
+    let n = d.read_size()?
+    d.finish()?
+    n
+}
+
+test "a size round-trips at every boundary" {
+    let cases: [(u64, str); 7] = [
+        (0, "00"), (252, "fc"), (253, "fdfd00"), (0xffff, "fdffff"),
+        (0x10000, "fe00000100"), (0x1ffffff, "feffffff01"), (MAX_SIZE, "fe00000002"),
+    ]
+    for case in cases {
+        let out = std.bytes.Bytes.new()
+        push_size(mut out, case.0)
+        assert std.enc.hex_str(out) == case.1
+        assert out.len() == size_len(case.0)
+        assert size_of_hex(case.1)? == case.0
+    }
+}
+
+test "a size over 32 bits writes nine bytes" {
+    let out = std.bytes.Bytes.new()
+    push_size(mut out, 0x100000000)
+    assert std.enc.hex_str(out) == "ff0000000001000000"
+    assert size_len(0x100000000) == 9
+}
+
+test "a size that uses more bytes than it needs is refused" {
+    for hex in ["fdfc00", "fd0000", "feffff0000", "fe00000000", "ffffffffff00000000"] {
+        assert (try size_of_hex(hex)).err() == Option.Some(DecodeError.NonCanonicalSize)
+    }
+}
+
+test "a size over the limit is refused" {
+    for hex in ["fe01000002", "ff0000000001000000", "ffffffffffffffffff"] {
+        assert (try size_of_hex(hex)).err() == Option.Some(DecodeError.SizeTooLarge)
+    }
+}
+
+test "a size cut short is refused" {
+    for hex in ["", "fd", "fdfd", "fe000001", "ff00000000010000"] {
+        assert (try size_of_hex(hex)).err() == Option.Some(DecodeError.UnexpectedEnd)
+    }
+}

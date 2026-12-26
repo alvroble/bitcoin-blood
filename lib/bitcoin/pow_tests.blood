@@ -1,0 +1,116 @@
+namespace bitcoin
+
+priv fn header_at(time: u32, bits: u32) -> BlockHeader {
+    BlockHeader { version: 1, prev_block: Hash256.ZERO, merkle_root: Hash256.ZERO, time, bits, nonce: 0 }
+}
+
+priv struct BitsCase {
+    bits: u32
+    value: str
+    /// What the value compacts back to, without a sign.
+    back: u32
+    negative: bool = false
+}
+
+test "compact targets expand and compact like Bitcoin Core" {
+    let cases: [BitsCase; 20] = [
+        BitsCase { bits: 0, value: "0", back: 0 },
+        BitsCase { bits: 0x00123456, value: "0", back: 0 },
+        BitsCase { bits: 0x01003456, value: "0", back: 0 },
+        BitsCase { bits: 0x02000056, value: "0", back: 0 },
+        BitsCase { bits: 0x03000000, value: "0", back: 0 },
+        BitsCase { bits: 0x04000000, value: "0", back: 0 },
+        BitsCase { bits: 0x00923456, value: "0", back: 0 },
+        BitsCase { bits: 0x01803456, value: "0", back: 0 },
+        BitsCase { bits: 0x02800056, value: "0", back: 0 },
+        BitsCase { bits: 0x03800000, value: "0", back: 0 },
+        BitsCase { bits: 0x04800000, value: "0", back: 0 },
+        BitsCase { bits: 0x01123456, value: "12", back: 0x01120000 },
+        BitsCase { bits: 0x01fedcba, value: "7e", back: 0x017e0000, negative: true },
+        BitsCase { bits: 0x02123456, value: "1234", back: 0x02123400 },
+        BitsCase { bits: 0x03123456, value: "123456", back: 0x03123456 },
+        BitsCase { bits: 0x04123456, value: "12345600", back: 0x04123456 },
+        BitsCase { bits: 0x04923456, value: "12345600", back: 0x04123456, negative: true },
+        BitsCase { bits: 0x05009234, value: "92340000", back: 0x05009234 },
+        BitsCase { bits: 0x20123456, value: "1234560000000000000000000000000000000000000000000000000000000000", back: 0x20123456 },
+        BitsCase { bits: 0x1d00ffff, value: "ffff0000000000000000000000000000000000000000000000000000", back: 0x1d00ffff },
+    ]
+    for case in cases {
+        let got = expand_bits(case.bits)
+        assert got.value == uint.U256.parse_hex(case.value)?
+        assert got.negative == case.negative
+        assert !got.overflow
+        assert compact_bits(got.value) == case.back
+    }
+    assert compact_bits(uint.U256.from_u64(0x80)) == 0x02008000
+}
+
+test "compact targets over 256 bits are flagged" {
+    for bits in [0xff123456u32, 0x23000001, 0x22000100, 0x21010000] { assert expand_bits(bits).overflow }
+    for bits in [0x22000001u32, 0x2100ffff, 0x207fffff, 0xff000000] { assert !expand_bits(bits).overflow }
+}
+
+test "check_pow refuses unusable targets and hashes over the target" {
+    let params = Params.of(.Mainnet)
+    let one = Hash256.ZERO
+    one.bytes[0] = 1
+    let limit_bits = compact_bits(params.pow_limit)
+    assert limit_bits == 0x1d00ffff
+    assert check_pow(one, limit_bits, params)
+    assert !check_pow(one, limit_bits | 0x00800000, params)
+    assert !check_pow(one, 0xff7fffff, params)
+    assert !check_pow(one, compact_bits(params.pow_limit.shl(1)), params)
+    assert !check_pow(Hash256.ZERO, 0, params)
+
+    let target = expand_bits(limit_bits).value
+    let at_target = Hash256 { bytes: target.to_le_bytes() }
+    let over = Hash256 { bytes: target.wrapping_add(uint.U256.ONE).to_le_bytes() }
+    assert check_pow(at_target, limit_bits, params)
+    assert !check_pow(over, limit_bits, params)
+}
+
+@derive(Copy)
+priv struct RetargetCase {
+    first_time: u32
+    last_time: u32
+    bits: u32
+    next: u32
+    height: u32
+}
+
+test "retarget matches Bitcoin Core's mainnet cases" {
+    let params = Params.of(.Mainnet)
+    let cases: [RetargetCase; 4] = [
+        RetargetCase { first_time: 1261130161, last_time: 1262152739, bits: 0x1d00ffff, next: 0x1d00d86a, height: 32256 },
+        RetargetCase { first_time: 1231006505, last_time: 1233061996, bits: 0x1d00ffff, next: 0x1d00ffff, height: 2016 },
+        RetargetCase { first_time: 1279008237, last_time: 1279297671, bits: 0x1c05a3f4, next: 0x1c0168fd, height: 68544 },
+        RetargetCase { first_time: 1263163443, last_time: 1269211443, bits: 0x1c387f6f, next: 0x1d00e1fd, height: 46368 },
+    ]
+    for case in cases {
+        let first = header_at(case.first_time, case.bits)
+        let last = header_at(case.last_time, case.bits)
+        assert retarget(first, last, params) == case.next
+        assert is_permitted_transition(case.height, case.bits, case.next, params)
+        assert !is_permitted_transition(case.height + 1, case.bits, 0x1b000001, params)
+    }
+    // One step past the hardest and the easiest allowed targets.
+    assert !is_permitted_transition(68544, 0x1c05a3f4, 0x1c0168fc, params)
+    assert !is_permitted_transition(46368, 0x1c387f6f, 0x1d00e1fe, params)
+}
+
+test "testnet4 retargets from the first block and regtest never does" {
+    let first = header_at(1_000_000, 0x1c05a3f4)
+    let last = header_at(1_000_000 + 1_209_600, 0x1d00ffff)
+    assert retarget(first, last, Params.of(.Testnet4)) == 0x1c05a3f4
+    assert retarget(first, last, Params.of(.Testnet3)) == 0x1d00ffff
+    assert retarget(first, header_at(1_000_001, 0x207fffff), Params.of(.Regtest)) == 0x207fffff
+}
+
+test "block work counts the hashes a target takes" {
+    // The genesis chain work that every node reports: 0x100010001.
+    assert block_work(0x1d00ffff) == uint.U256.from_u64(0x100010001)
+    assert block_work(0x207fffff) == uint.U256.from_u64(2)
+    assert block_work(0).is_zero()
+    assert block_work(0x1d80ffff).is_zero()
+    assert block_work(0xff123456).is_zero()
+}

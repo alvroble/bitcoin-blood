@@ -1,0 +1,140 @@
+namespace bitcoin
+
+// Columns: source file, expected check, txid, wtxid, weight, transaction. See tools/gen-vectors.py.
+priv fn tx_rows() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/bitcoin/testdata/txs.tsv")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() {
+        if !line.is_empty() { rows.push(line.split("\t")) }
+    }
+    rows
+}
+
+priv fn decode_hex(hex: str) -> Tx fails { DecodeError } {
+    Tx.decode(std.enc.hex_decode_vec(hex) ?? [])?
+}
+
+test "Bitcoin Core's transactions decode to the ids and weights its own tools give" {
+    provide { std.sys.Host } {
+        let rows = tx_rows()?
+        assert rows.len() == 714
+        for row in rows {
+            let raw = std.enc.hex_decode_vec(row[5])?
+            let tx = Tx.decode(raw)?
+            assert "${tx.txid()}" == row[2]
+            assert "${tx.wtxid()}" == row[3]
+            assert "${tx.weight()}" == row[4]
+            let again = tx.encode(.Include)
+            assert std.bytes.eq(again, raw)
+            assert again.len() == tx.size(.Include)
+            assert tx.encode(.Strip).len() == tx.size(.Strip)
+        }
+    }
+}
+
+test "check_tx agrees with Bitcoin Core on its valid and invalid transactions" {
+    provide { std.sys.Host } {
+        let bad: u64 = 0
+        for row in tx_rows()? {
+            if row[1] == "any" { continue }
+            let refused = (try check_tx(decode_hex(row[5])?)).is_err()
+            assert refused == (row[1] == "bad")
+            if refused { bad += 1 }
+        }
+        assert bad == 9
+    }
+}
+
+test "a transaction cut short at any byte is refused" {
+    provide { std.sys.Host } {
+        let tested: u64 = 0
+        for row in tx_rows()? {
+            if row[0] != "tx_valid.json" || row[5].len() > 2000 { continue }
+            let raw = std.enc.hex_decode_vec(row[5])?
+            for end in 0..raw.len() {
+                assert (try Tx.decode(raw.view_of()[0..end])).is_err()
+            }
+            tested += 1
+        }
+        assert tested > 90
+    }
+}
+
+// One input that spends output 0 of the zero txid, and one output of zero satoshis.
+priv const INPUT_AND_OUTPUT: str = "0100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff01000000000000000000"
+
+test "malformed witness data is refused" {
+    let plain = "02000000${INPUT_AND_OUTPUT}00000000"
+    assert (try decode_hex(plain)).is_ok()
+    assert (try decode_hex("${plain}00")).err() == Option.Some(DecodeError.TrailingBytes)
+    assert (try decode_hex("020000000002${INPUT_AND_OUTPUT}00000000")).err() == Option.Some(DecodeError.UnknownTxFlags)
+    assert (try decode_hex("020000000001${INPUT_AND_OUTPUT}0000000000")).err() == Option.Some(DecodeError.SuperfluousWitness)
+    assert (try decode_hex("020000000001${INPUT_AND_OUTPUT}01010700000000")).is_ok()
+}
+
+test "a huge claimed input count fails without reserving memory for it" {
+    assert (try decode_hex("01000000fe00000002")).err() == Option.Some(DecodeError.UnexpectedEnd)
+}
+
+priv fn simple_tx(values: Vec<i64>) -> Tx {
+    let prevout = OutPoint { txid: Hash256 { bytes: [7; 32] }, index: 0 }
+    let outputs: Vec<TxOut> = []
+    for value in values { outputs.push(TxOut { value, script_pubkey: [] }) }
+    Tx { version: 2, inputs: [TxIn { prevout }], outputs, lock_time: 0 }
+}
+
+priv fn reject_of(tx: Tx) -> Option<Reject> { (try check_tx(tx)).err() }
+
+test "check_tx names the rule that is broken" {
+    assert reject_of(simple_tx([MAX_MONEY])) == Option<Reject>.None
+    assert reject_of(simple_tx([])) == Option.Some(Reject.NoOutputs)
+    assert reject_of(simple_tx([-1])) == Option.Some(Reject.NegativeOutput)
+    assert reject_of(simple_tx([std.i64.MIN])) == Option.Some(Reject.NegativeOutput)
+    assert reject_of(simple_tx([MAX_MONEY + 1])) == Option.Some(Reject.OutputTooLarge)
+    assert reject_of(simple_tx([MAX_MONEY, 1])) == Option.Some(Reject.OutputTotalTooLarge)
+
+    let no_inputs = simple_tx([1])
+    no_inputs.inputs = []
+    assert reject_of(no_inputs) == Option.Some(Reject.NoInputs)
+
+    let twice = simple_tx([1])
+    twice.inputs.push(twice.inputs[0].clone())
+    assert reject_of(twice) == Option.Some(Reject.DuplicateInput)
+
+    let null_input = simple_tx([1])
+    null_input.inputs.push(TxIn { prevout: OutPoint.NULL })
+    assert reject_of(null_input) == Option.Some(Reject.NullPrevout)
+
+    // 4,000,000 weight is allowed; one more byte is not. The other fields take 63 bytes.
+    let big = simple_tx([1])
+    big.outputs[0].script_pubkey = Vec.filled<u8>(1_000_000 - 64, 0)
+    assert big.size(.Strip) == 1_000_000
+    assert reject_of(big) == Option<Reject>.None
+    big.outputs[0].script_pubkey.push(0)
+    assert reject_of(big) == Option.Some(Reject.TxTooLarge)
+}
+
+test "a coinbase script must be 2 to 100 bytes" {
+    let cases: [(u64, bool); 4] = [(1, false), (2, true), (100, true), (101, false)]
+    for case in cases {
+        let coinbase = simple_tx([1])
+        coinbase.inputs = [TxIn { prevout: OutPoint.NULL, script_sig: Vec.filled<u8>(case.0, 0) }]
+        assert coinbase.is_coinbase()
+        assert (try check_tx(coinbase)).is_ok() == case.1
+    }
+}
+
+test "legacy signature operations count like Bitcoin Core" {
+    assert legacy_sigops([]) == 0
+    assert legacy_sigops([0xac, 0xad]) == 2
+    assert legacy_sigops([0xae, 0xaf]) == 40
+    // Opcodes inside pushed data don't count.
+    assert legacy_sigops([0x02, 0xac, 0xac, 0xac]) == 1
+    assert legacy_sigops([0x4c, 0x02, 0xac, 0xac, 0xac]) == 1
+    assert legacy_sigops([0x4d, 0x01, 0x00, 0xac, 0xac]) == 1
+    assert legacy_sigops([0x4e, 0x01, 0x00, 0x00, 0x00, 0xac, 0xac]) == 1
+    // A push that runs off the end stops the count but keeps what came before.
+    assert legacy_sigops([0xac, 0x05, 0xac]) == 1
+    assert legacy_sigops([0xac, 0x4d, 0xac]) == 1
+    assert legacy_sigops([0xac, 0x4e, 0xff, 0xff, 0xff, 0xff, 0xac]) == 1
+}

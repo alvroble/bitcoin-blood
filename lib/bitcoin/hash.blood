@@ -1,0 +1,52 @@
+namespace bitcoin
+
+/// A 32-byte hash in the order Bitcoin hashes and sends it. People read it backwards: `Show` and
+/// [[Hash256.parse]] use that reversed hex form.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hash256 {
+    pub bytes: [u8; 32]
+}
+
+pub const Hash256.ZERO: Hash256 = Hash256 { bytes: [0; 32] }
+
+impl std.Show for Hash256 {
+    fn show(h: Self, mut s: str) {
+        let shown: [u8; 32] = [0; 32]
+        for i in 0..32u64 { shown[i] = h.bytes[31 - i] }
+        s.push(std.enc.hex_32(shown))
+    }
+}
+
+/// Reads the reversed hex form that block explorers and Bitcoin Core show.
+pub fn Hash256.parse(text: str) -> Hash256 fails { std.Malformed } {
+    if text.len() != 64 { fail std.Malformed { at: 0 } }
+    let shown: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(text, mut shown)?
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bytes[i] = shown[31 - i] }
+    Hash256 { bytes }
+}
+
+pub fn Hash256.is_zero(h: Hash256) -> bool { h == Hash256.ZERO }
+
+/// The hash as the number that proof of work compares with the target.
+pub fn Hash256.to_number(h: Hash256) -> uint.U256 { uint.U256.from_le_bytes(h.bytes) }
+
+/// SHA-256 applied twice.
+pub fn sha256d(data: [u8]) -> Hash256 {
+    let first = std.crypto.sha256(data)
+    Hash256 { bytes: std.crypto.sha256(first) }
+}
+
+/// `sha256d` of two hashes joined: one step up a Merkle tree.
+pub fn sha256d_pair(left: Hash256, right: Hash256) -> Hash256 {
+    let both: [u8; 64] = [0; 64]
+    for i in 0..32u64 {
+        both[i] = left.bytes[i]
+        both[32 + i] = right.bytes[i]
+    }
+    sha256d(both)
+}
+
+/// RIPEMD-160 of SHA-256: the hash in P2PKH, P2SH and P2WPKH outputs.
+pub fn hash160(data: [u8]) -> [u8; 20] { ripemd160(std.crypto.sha256(data)) }

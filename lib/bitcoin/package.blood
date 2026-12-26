@@ -1,0 +1,10 @@
+/// `bitcoin`: Bitcoin's data types and context-free consensus rules. Pure code: no files, no
+/// network, no FFI. Only its tests read files, to load the Bitcoin Core vectors in `testdata/`.
+Package {
+    name: "bitcoin"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "uint", source: .Blood }]
+    test_caps: [.Fs]
+}

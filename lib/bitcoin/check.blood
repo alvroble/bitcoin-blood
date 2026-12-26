@@ -1,0 +1,191 @@
+namespace bitcoin
+
+/// Satoshis in one bitcoin.
+pub const COIN: i64 = 100_000_000
+/// No amount or sum of amounts can be over this.
+pub const MAX_MONEY: i64 = 21_000_000 * COIN
+pub const MAX_BLOCK_WEIGHT: u64 = 4_000_000
+/// A signature operation outside witness data costs [[WITNESS_SCALE]].
+pub const MAX_BLOCK_SIGOPS_COST: u64 = 80_000
+pub const WITNESS_SCALE: u64 = 4
+
+/// The consensus rule that a transaction or block breaks.
+@derive(Copy, Eq, Show)
+pub enum Reject {
+    NoInputs
+    NoOutputs
+    TxTooLarge
+    NegativeOutput
+    OutputTooLarge
+    OutputTotalTooLarge
+    DuplicateInput
+    CoinbaseScriptLength
+    NullPrevout
+    HighHash
+    MerkleRootMismatch
+    DuplicateTx
+    BlockLength
+    CoinbaseMissing
+    MultipleCoinbases
+    TooManySigops
+    WitnessNonceSize
+    WitnessRootMismatch
+    UnexpectedWitness
+}
+
+/// Bitcoin Core's name for the rule, as its logs and RPC show it.
+pub fn Reject.reason(r: Reject) -> str {
+    match r {
+        .NoInputs => "bad-txns-vin-empty",
+        .NoOutputs => "bad-txns-vout-empty",
+        .TxTooLarge => "bad-txns-oversize",
+        .NegativeOutput => "bad-txns-vout-negative",
+        .OutputTooLarge => "bad-txns-vout-toolarge",
+        .OutputTotalTooLarge => "bad-txns-txouttotal-toolarge",
+        .DuplicateInput => "bad-txns-inputs-duplicate",
+        .CoinbaseScriptLength => "bad-cb-length",
+        .NullPrevout => "bad-txns-prevout-null",
+        .HighHash => "high-hash",
+        .MerkleRootMismatch => "bad-txnmrklroot",
+        .DuplicateTx => "bad-txns-duplicate",
+        .BlockLength => "bad-blk-length",
+        .CoinbaseMissing => "bad-cb-missing",
+        .MultipleCoinbases => "bad-cb-multiple",
+        .TooManySigops => "bad-blk-sigops",
+        .WitnessNonceSize => "bad-witness-nonce-size",
+        .WitnessRootMismatch => "bad-witness-merkle-match",
+        .UnexpectedWitness => "unexpected-witness",
+    }
+}
+
+/// Checks the rules a transaction must meet whatever it spends (Bitcoin Core's `CheckTransaction`).
+pub fn check_tx(tx: Tx) fails { Reject } {
+    if tx.inputs.is_empty() { fail .NoInputs }
+    if tx.outputs.is_empty() { fail .NoOutputs }
+    if tx.size(.Strip) * WITNESS_SCALE > MAX_BLOCK_WEIGHT { fail .TxTooLarge }
+
+    let total: i64 = 0
+    for output in tx.outputs {
+        if output.value < 0 { fail .NegativeOutput }
+        if output.value > MAX_MONEY { fail .OutputTooLarge }
+        total += output.value
+        if total > MAX_MONEY { fail .OutputTotalTooLarge }
+    }
+
+    // CVE-2018-17144: without this, a transaction could spend one output twice.
+    if tx.inputs.len() > 1 {
+        let spent = [input.prevout for input in tx.inputs]
+        spent.sort()
+        for i in 1..spent.len() {
+            if spent[i] == spent[i - 1] { fail .DuplicateInput }
+        }
+    }
+
+    if tx.is_coinbase() {
+        let len = tx.inputs[0].script_sig.len()
+        if len < 2 || len > 100 { fail .CoinbaseScriptLength }
+    } else {
+        for input in tx.inputs {
+            if input.prevout.is_null() { fail .NullPrevout }
+        }
+    }
+}
+
+/// Counts signature operations the way Bitcoin did before P2SH: every `OP_CHECKMULTISIG` is 20.
+pub fn legacy_sigops(script: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    let len = script.len()
+    while at < len {
+        let op = script[at]
+        at += 1
+        if op >= 0xac && op <= 0xad {
+            count += 1
+        } else if op >= 0xae && op <= 0xaf {
+            count += 20
+        } else if op <= 0x4e {
+            // A push. If its length or data runs off the end, the count stops here.
+            let width: u64 = match op { 0x4c => 1, 0x4d => 2, 0x4e => 4, _ => 0 }
+            if width > len - at { break }
+            let size: u64 = if width == 0 { op.to_u64() } else { 0 }
+            for i in 0..width { size |= script[at + i].to_u64() << (8 * i) }
+            at += width
+            if size > len - at { break }
+            at += size
+        }
+    }
+    count
+}
+
+/// Checks the rules a block must meet whatever chain it's on (Bitcoin Core's `CheckBlock`).
+///
+/// It doesn't check the block signature that signet also needs, because that runs a script.
+pub fn check_block(block: Block, params: Params) fails { Reject } {
+    if !check_pow(block.header.hash(), block.header.bits, params) { fail .HighHash }
+
+    let merkle = block.merkle_root()
+    if merkle.root != block.header.merkle_root { fail .MerkleRootMismatch }
+    if merkle.mutated { fail .DuplicateTx }
+
+    if block.txs.is_empty() || block.size(.Strip) * WITNESS_SCALE > MAX_BLOCK_WEIGHT {
+        fail .BlockLength
+    }
+    if !block.txs[0].is_coinbase() { fail .CoinbaseMissing }
+    for i in 1..block.txs.len() {
+        if block.txs[i].is_coinbase() { fail .MultipleCoinbases }
+    }
+
+    for tx in block.txs { check_tx(tx)? }
+
+    let sigops: u64 = 0
+    for tx in block.txs {
+        for input in tx.inputs { sigops += legacy_sigops(input.script_sig) }
+        for output in tx.outputs { sigops += legacy_sigops(output.script_pubkey) }
+    }
+    if sigops * WITNESS_SCALE > MAX_BLOCK_SIGOPS_COST { fail .TooManySigops }
+}
+
+// OP_RETURN, push 36 bytes, then the four bytes that mark a witness commitment (BIP141).
+priv const COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
+
+/// The witness commitment in the coinbase. If several outputs have one, the last counts.
+pub fn Block.witness_commitment(b: Block) -> Option<Hash256> {
+    let found: Option<Hash256> = .None
+    if b.txs.is_empty() { return found }
+    for output in b.txs[0].outputs {
+        let script: [u8] = output.script_pubkey
+        if script.len() >= 38 && std.bytes.starts_with(script, COMMITMENT_PREFIX) {
+            let bytes: [u8; 32] = [0; 32]
+            for i in 0..32u64 { bytes[i] = script[6 + i] }
+            found = .Some(Hash256 { bytes })
+        }
+    }
+    found
+}
+
+/// Checks that the block commits to its witness data (Bitcoin Core's `CheckWitnessMalleation`).
+/// Call it after [[check_block]]. `segwit` says whether BIP141 applies at the block's height.
+pub fn check_witness(block: Block, segwit: bool) fails { Reject } {
+    if segwit {
+        if block.witness_commitment() is .Some(commitment) {
+            let ok = !block.txs[0].inputs.is_empty()
+                && block.txs[0].inputs[0].witness.len() == 1
+                && block.txs[0].inputs[0].witness[0].len() == 32
+            if !ok { fail .WitnessNonceSize }
+            let nonce = Hash256.ZERO
+            for i in 0..32u64 { nonce.bytes[i] = block.txs[0].inputs[0].witness[0][i] }
+            if sha256d_pair(block.witness_root(), nonce) != commitment { fail .WitnessRootMismatch }
+            return
+        }
+    }
+    for tx in block.txs {
+        if tx.has_witness() { fail .UnexpectedWitness }
+    }
+}
+
+/// The new coins a block can create, in satoshis, not counting fees.
+pub fn block_subsidy(height: u32, params: Params) -> i64 {
+    let halvings = height / params.halving_interval
+    if halvings >= 64 { return 0 }
+    (50 * COIN) >> halvings.to_i64()
+}

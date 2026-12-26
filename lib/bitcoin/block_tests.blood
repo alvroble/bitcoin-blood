@@ -1,0 +1,154 @@
+namespace bitcoin
+
+// Columns: network, height, hash, Merkle root, witness root, weight, block. See tools/gen-vectors.py.
+priv fn block_rows() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/bitcoin/testdata/blocks.tsv")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() {
+        if !line.is_empty() { rows.push(line.split("\t")) }
+    }
+    rows
+}
+
+priv fn mainnet_block() -> Block needs { std.sys.Fs } fails { std.sys.IoError, DecodeError } {
+    Block.decode(std.sys.Fs.read("lib/bitcoin/testdata/block413567.raw")?)?
+}
+
+priv fn block_reject(block: Block, params: Params) -> Option<Reject> { (try check_block(block, params)).err() }
+
+// Regtest accepts one hash in two, so tests can change a block and mine it again.
+priv fn mine(mut block: Block, params: Params) {
+    block.header.merkle_root = block.merkle_root().root
+    while !check_pow(block.header.hash(), block.header.bits, params) { block.header.nonce += 1 }
+}
+
+test "every genesis block hashes to the id Bitcoin Core has" {
+    for network in [Network.Mainnet, Network.Testnet3, Network.Testnet4, Network.Signet, Network.Regtest] {
+        let params = Params.of(network)
+        let block = genesis_block(network)
+        assert !params.genesis_hash.is_zero()
+        assert block.header.hash() == params.genesis_hash
+        check_block(block, params)?
+        check_witness(block, false)?
+    }
+    let mainnet_root = genesis_block(.Mainnet).header.merkle_root
+    assert "$mainnet_root" == "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+    let testnet4_root = genesis_block(.Testnet4).header.merkle_root
+    assert "$testnet4_root" == "7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"
+}
+
+test "testnet and regtest blocks pass and match the roots and weights Bitcoin Core's tools give" {
+    provide { std.sys.Host } {
+        let rows = block_rows()?
+        assert rows.len() == 114
+        let commitments: u64 = 0
+        for row in rows {
+            let params = Params.of(if row[0] == "regtest" { .Regtest } else { .Testnet3 })
+            let height = std.num.parse_u64(row[1])?.to_u32()
+            let raw = std.enc.hex_decode_vec(row[6])?
+            let block = Block.decode(raw)?
+            assert "${block.header.hash()}" == row[2]
+            assert "${block.merkle_root().root}" == row[3]
+            assert "${block.witness_root()}" == row[4]
+            assert "${block.weight()}" == row[5]
+            assert std.bytes.eq(block.encode(.Include), raw)
+            check_block(block, params)?
+            check_witness(block, height >= params.segwit_height)?
+            if block.witness_commitment().is_some() { commitments += 1 }
+        }
+        assert commitments > 100
+    }
+}
+
+test "mainnet block 413567 passes, and tampering with it is caught" {
+    provide { std.sys.Host } {
+        let params = Params.of(.Mainnet)
+        let block = mainnet_block()?
+        assert "${block.header.hash()}" == "0000000000000000025aff8be8a55df8f89c77296db6198f272d6577325d4069"
+        assert block.txs.len() == 1557
+        assert block.weight() == 3_999_548
+        assert block_reject(block, params) == Option<Reject>.None
+
+        // CVE-2012-2459: repeating the last transaction of an odd list keeps the Merkle root.
+        let repeated = block.clone()
+        repeated.txs.push(block.txs[1556].clone())
+        assert repeated.merkle_root().root == block.header.merkle_root
+        assert block_reject(repeated, params) == Option.Some(Reject.DuplicateTx)
+
+        block.txs[1000].outputs[0].value += 1
+        assert block_reject(block, params) == Option.Some(Reject.MerkleRootMismatch)
+        block.header.nonce += 1
+        assert block_reject(block, params) == Option.Some(Reject.HighHash)
+    }
+}
+
+test "check_block refuses bad coinbase layouts, too many sigops and oversized blocks" {
+    let params = Params.of(.Regtest)
+    let good = genesis_block(.Regtest)
+    let coinbase = good.txs[0].clone()
+
+    let two = good.clone()
+    two.txs.push(Tx { version: 9, ..coinbase.clone() })
+    mine(mut two, params)
+    assert block_reject(two, params) == Option.Some(Reject.MultipleCoinbases)
+
+    let none = good.clone()
+    none.txs[0].inputs[0].prevout.index = 0
+    mine(mut none, params)
+    assert block_reject(none, params) == Option.Some(Reject.CoinbaseMissing)
+
+    let empty = good.clone()
+    empty.txs = []
+    mine(mut empty, params)
+    assert block_reject(empty, params) == Option.Some(Reject.BlockLength)
+
+    // The genesis output already has one OP_CHECKSIG, and a block can hold 20,000.
+    let sigops = good.clone()
+    sigops.txs[0].outputs.push(TxOut { value: 0, script_pubkey: Vec.filled<u8>(19_999, 0xac) })
+    mine(mut sigops, params)
+    assert block_reject(sigops, params) == Option<Reject>.None
+    sigops.txs[0].outputs[1].script_pubkey.push(0xac)
+    mine(mut sigops, params)
+    assert block_reject(sigops, params) == Option.Some(Reject.TooManySigops)
+
+    let big = good.clone()
+    big.txs[0].outputs.push(TxOut { value: 0, script_pubkey: Vec.filled<u8>(1_000_000, 0) })
+    mine(mut big, params)
+    assert block_reject(big, params) == Option.Some(Reject.BlockLength)
+}
+
+test "check_witness refuses missing, wrong and unexpected witness data" {
+    provide { std.sys.Host } {
+        let found = false
+        for row in block_rows()? {
+            let block = Block.decode(std.enc.hex_decode_vec(row[6])?)?
+            if block.witness_commitment().is_none() { continue }
+            found = true
+            // The same block before segwit: its witness data has nothing to commit to it.
+            assert (try check_witness(block, false)).err() == Option.Some(Reject.UnexpectedWitness)
+
+            let wrong = block.clone()
+            wrong.txs[0].inputs[0].witness[0][0] ^= 1
+            assert (try check_witness(wrong, true)).err() == Option.Some(Reject.WitnessRootMismatch)
+
+            block.txs[0].inputs[0].witness = [[1, 2, 3]]
+            assert (try check_witness(block, true)).err() == Option.Some(Reject.WitnessNonceSize)
+            break
+        }
+        assert found
+    }
+}
+
+test "the block subsidy halves until it reaches zero" {
+    let params = Params.of(.Mainnet)
+    assert block_subsidy(0, params) == 5_000_000_000
+    assert block_subsidy(209_999, params) == 5_000_000_000
+    assert block_subsidy(210_000, params) == 2_500_000_000
+    assert block_subsidy(840_000, params) == 312_500_000
+    assert block_subsidy(33 * 210_000, params) == 0
+    assert block_subsidy(64 * 210_000, params) == 0
+
+    let total: i64 = 0
+    for era in 0..70u32 { total += block_subsidy(era * 210_000, params) * 210_000 }
+    assert total == 2_099_999_997_690_000
+}

@@ -1,0 +1,30 @@
+namespace bitcoin
+
+/// A Merkle root, and whether the list could be a tampered copy with the same root.
+@derive(Copy, Eq)
+pub struct MerkleRoot {
+    pub root: Hash256
+    /// Two equal hashes were paired. Bitcoin repeats the last hash of an odd level, so repeating
+    /// transactions can leave the root unchanged (CVE-2012-2459). Such a block must be refused
+    /// without marking its hash as invalid, since the real block has the same hash.
+    pub mutated: bool
+}
+
+/// The root of Bitcoin's Merkle tree. An empty list gives zero.
+pub fn merkle_root(move leaves: Vec<Hash256>) -> MerkleRoot {
+    let mutated = false
+    while leaves.len() > 1 {
+        let count = leaves.len()
+        let half = (count + 1) / 2
+        for i in 0..half {
+            let left = leaves[2 * i]
+            let paired = 2 * i + 1 < count
+            let right = if paired { leaves[2 * i + 1] } else { left }
+            if paired && left == right { mutated = true }
+            leaves[i] = sha256d_pair(left, right)
+        }
+        leaves.truncate(half)
+    }
+    let root = if leaves.is_empty() { Hash256.ZERO } else { leaves[0] }
+    MerkleRoot { root, mutated }
+}

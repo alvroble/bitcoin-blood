@@ -1,0 +1,8 @@
+/// `btc-inspect`: decodes and checks a raw block or transaction with the `bitcoin` package.
+Package {
+    name: "btc-inspect"
+    src: "."
+    entry: "btc_inspect.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "bitcoin" }]
+}

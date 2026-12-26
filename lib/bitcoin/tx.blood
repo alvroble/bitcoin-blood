@@ -1,0 +1,191 @@
+namespace bitcoin
+
+/// Which output a transaction input spends.
+@derive(Copy, Eq, Ord, Hash)
+pub struct OutPoint {
+    pub txid: Hash256
+    pub index: u32
+}
+
+/// The `prevout` of a coinbase input, which spends no output.
+pub const OutPoint.NULL: OutPoint = OutPoint { txid: Hash256.ZERO, index: 0xffffffff }
+
+pub fn OutPoint.is_null(o: OutPoint) -> bool { o.index == 0xffffffff && o.txid.is_zero() }
+
+@derive(Eq)
+pub struct TxIn {
+    pub prevout: OutPoint
+    pub script_sig: Vec<u8> = []
+    pub sequence: u32 = 0xffffffff
+    pub witness: Vec<Vec<u8>> = []
+}
+
+@derive(Eq)
+pub struct TxOut {
+    /// In satoshis. Signed because a transaction from the network can hold a negative value, which
+    /// [[check_tx]] refuses.
+    pub value: i64
+    pub script_pubkey: Vec<u8>
+}
+
+@derive(Eq)
+pub struct Tx {
+    pub version: u32
+    pub inputs: Vec<TxIn>
+    pub outputs: Vec<TxOut>
+    pub lock_time: u32
+}
+
+/// Whether to write a transaction's witness data.
+@derive(Copy, Eq)
+pub enum Witness {
+    Include
+    Strip
+}
+
+// The fewest bytes an input and an output can take. They cap how much memory a claimed list length
+// can reserve before the items are read.
+priv const MIN_TX_IN: u64 = 41
+priv const MIN_TX_OUT: u64 = 9
+
+priv fn read_inputs(mut d: Decoder) -> Vec<TxIn> fails { DecodeError } {
+    let count = d.read_size()?
+    let inputs = Vec.with_capacity<TxIn>(std.num.min(count, d.remaining() / MIN_TX_IN))
+    for _ in 0..count {
+        let txid = d.read_hash()?
+        let index = d.read_u32()?
+        let script_sig = d.read_bytes()?
+        let sequence = d.read_u32()?
+        inputs.push(TxIn { prevout: OutPoint { txid, index }, script_sig, sequence })
+    }
+    inputs
+}
+
+priv fn read_outputs(mut d: Decoder) -> Vec<TxOut> fails { DecodeError } {
+    let count = d.read_size()?
+    let outputs = Vec.with_capacity<TxOut>(std.num.min(count, d.remaining() / MIN_TX_OUT))
+    for _ in 0..count {
+        let value = d.read_u64()?.to_i64()
+        let script_pubkey = d.read_bytes()?
+        outputs.push(TxOut { value, script_pubkey })
+    }
+    outputs
+}
+
+priv fn read_witness(mut d: Decoder) -> Vec<Vec<u8>> fails { DecodeError } {
+    let count = d.read_size()?
+    let items = Vec.with_capacity<Vec<u8>>(std.num.min(count, d.remaining()))
+    for _ in 0..count { items.push(d.read_bytes()?) }
+    items
+}
+
+/// Reads one transaction, with or without witness data, and leaves `d` after it.
+pub fn Tx.read(mut d: Decoder) -> Tx fails { DecodeError } {
+    let version = d.read_u32()?
+    let inputs = read_inputs(mut d)?
+    let outputs: Vec<TxOut> = []
+    // An empty input list is how the witness format starts (BIP144); a flag byte follows it.
+    let flags: u8 = 0
+    if inputs.is_empty() {
+        flags = d.read_u8()?
+        if flags != 0 {
+            inputs = read_inputs(mut d)?
+            outputs = read_outputs(mut d)?
+        }
+    } else {
+        outputs = read_outputs(mut d)?
+    }
+    if flags & 1 != 0 {
+        flags ^= 1
+        let found = false
+        for i in 0..inputs.len() {
+            inputs[i].witness = read_witness(mut d)?
+            if !inputs[i].witness.is_empty() { found = true }
+        }
+        if !found { fail .SuperfluousWitness }
+    }
+    if flags != 0 { fail .UnknownTxFlags }
+    let lock_time = d.read_u32()?
+    Tx { version, inputs, outputs, lock_time }
+}
+
+/// Reads a transaction that takes up all of `bytes`.
+pub fn Tx.decode(bytes: [u8]) -> Tx fails { DecodeError } {
+    let d = Decoder.new(bytes)
+    let tx = Tx.read(mut d)?
+    d.finish()?
+    tx
+}
+
+pub fn Tx.has_witness(tx: Tx) -> bool {
+    for input in tx.inputs {
+        if !input.witness.is_empty() { return true }
+    }
+    false
+}
+
+/// Appends `tx` in wire format. `.Include` uses the witness format only if there is witness data.
+pub fn Tx.write(tx: Tx, mut out: std.bytes.Bytes, witness: Witness) {
+    let extended = witness == Witness.Include && tx.has_witness()
+    out.push_u32_le(tx.version)
+    if extended {
+        out.push_byte(0)
+        out.push_byte(1)
+    }
+    push_size(mut out, tx.inputs.len())
+    for input in tx.inputs {
+        out.push_bytes(input.prevout.txid.bytes)
+        out.push_u32_le(input.prevout.index)
+        push_sized(mut out, input.script_sig)
+        out.push_u32_le(input.sequence)
+    }
+    push_size(mut out, tx.outputs.len())
+    for output in tx.outputs {
+        out.push_u64_le(output.value.to_u64())
+        push_sized(mut out, output.script_pubkey)
+    }
+    if extended {
+        for input in tx.inputs {
+            push_size(mut out, input.witness.len())
+            for item in input.witness { push_sized(mut out, item) }
+        }
+    }
+    out.push_u32_le(tx.lock_time)
+}
+
+pub fn Tx.encode(tx: Tx, witness: Witness) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(tx.size(witness))
+    tx.write(mut out, witness)
+    out
+}
+
+/// How many bytes [[Tx.write]] appends.
+pub fn Tx.size(tx: Tx, witness: Witness) -> u64 {
+    let total = 8 + size_len(tx.inputs.len()) + size_len(tx.outputs.len())
+    for input in tx.inputs {
+        total += 40 + size_len(input.script_sig.len()) + input.script_sig.len()
+    }
+    for output in tx.outputs {
+        total += 8 + size_len(output.script_pubkey.len()) + output.script_pubkey.len()
+    }
+    if witness == Witness.Include && tx.has_witness() {
+        total += 2
+        for input in tx.inputs {
+            total += size_len(input.witness.len())
+            for item in input.witness { total += size_len(item.len()) + item.len() }
+        }
+    }
+    total
+}
+
+/// BIP141 weight: three times the size without witness data, plus the full size.
+pub fn Tx.weight(tx: Tx) -> u64 { 3 * tx.size(.Strip) + tx.size(.Include) }
+
+/// Identifies the transaction. It doesn't cover witness data.
+pub fn Tx.txid(tx: Tx) -> Hash256 { sha256d(tx.encode(.Strip)) }
+
+/// Like [[Tx.txid]], but covers witness data too (BIP141).
+pub fn Tx.wtxid(tx: Tx) -> Hash256 { sha256d(tx.encode(.Include)) }
+
+/// Whether `tx` is a coinbase, which creates new coins instead of spending outputs.
+pub fn Tx.is_coinbase(tx: Tx) -> bool { tx.inputs.len() == 1 && tx.inputs[0].prevout.is_null() }

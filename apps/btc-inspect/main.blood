@@ -1,0 +1,104 @@
+namespace btc_inspect
+
+priv const USAGE: str = """
+    usage: btc-inspect block FILE [NETWORK]
+           btc-inspect tx HEX
+           btc-inspect genesis [NETWORK]
+
+    NETWORK is mainnet (default), testnet3, testnet4, signet or regtest.
+
+    """
+
+/// Why the command stopped, in words for the person who ran it.
+pub struct Failure { message: str }
+
+priv fn parse_network(name: str) -> bitcoin.Network fails { Failure } {
+    match name {
+        "mainnet" => .Mainnet,
+        "testnet3" => .Testnet3,
+        "testnet4" => .Testnet4,
+        "signet" => .Signet,
+        "regtest" => .Regtest,
+        _ => fail Failure { message: "unknown network: $name" },
+    }
+}
+
+/// Describes a transaction and says whether it meets the rules that need no other data.
+pub fn describe_tx(hex: str) -> str fails { Failure } {
+    let raw = std.enc.hex_decode_vec(hex.trim()) catch {
+        std.Malformed { .. } => fail Failure { message: "the transaction isn't valid hex" }
+    }
+    let tx = bitcoin.Tx.decode(raw) catch {
+        e => fail Failure { message: "can't decode the transaction: $e" }
+    }
+    let verdict = match try bitcoin.check_tx(tx) {
+        .Ok(_) => "ok",
+        .Err(e) => e.reason(),
+    }
+    """
+        txid     ${tx.txid()}
+        wtxid    ${tx.wtxid()}
+        version  ${tx.version}
+        inputs   ${tx.inputs.len()}
+        outputs  ${tx.outputs.len()}
+        size     ${tx.size(.Include)}
+        weight   ${tx.weight()}
+        check    $verdict
+
+        """
+}
+
+/// Describes a block and says whether it meets the rules that need no other blocks.
+pub fn describe_block(raw: [u8], network: bitcoin.Network) -> str fails { Failure } {
+    let block = bitcoin.Block.decode(raw) catch {
+        e => fail Failure { message: "can't decode the block: $e" }
+    }
+    let verdict = match try bitcoin.check_block(block, bitcoin.Params.of(network)) {
+        .Ok(_) => "ok",
+        .Err(e) => e.reason(),
+    }
+    """
+        hash     ${block.header.hash()}
+        prev     ${block.header.prev_block}
+        merkle   ${block.header.merkle_root}
+        time     ${block.header.time}
+        txs      ${block.txs.len()}
+        size     ${block.size(.Include)}
+        weight   ${block.weight()}
+        check    $verdict
+
+        """
+}
+
+priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
+    if args.is_empty() { fail Failure { message: USAGE } }
+    let network: bitcoin.Network = .Mainnet
+    match args[0] {
+        "tx" if args.len() == 2 => describe_tx(args[1])?,
+        "block" if args.len() == 2 || args.len() == 3 => {
+            if args.len() == 3 { network = parse_network(args[2])? }
+            let raw = std.sys.Fs.read(args[1]) catch {
+                e => fail Failure { message: "can't read ${args[1]}: $e" }
+            }
+            describe_block(raw, network)?
+        }
+        "genesis" if args.len() <= 2 => {
+            if args.len() == 2 { network = parse_network(args[1])? }
+            describe_block(bitcoin.genesis_block(network).encode(.Include), network)?
+        }
+        _ => fail Failure { message: USAGE },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    match try run(std.os.args()) {
+        .Ok(text) => {
+            std.sys.Stdio.write_out(text)?
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            1
+        }
+    }
+}
