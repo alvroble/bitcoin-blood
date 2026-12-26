@@ -14,7 +14,7 @@ cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitco
 | 2 | Script y firmas (ECDSA, Schnorr, SegWit y Taproot) | Hecha |
 | 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Hecha |
 | 4 | Red P2P y sincronización inicial | Código hecho. Falta sincronizar signet y testnet4 |
-| 5 | Mempool y retransmisión | Pendiente |
+| 5 | Mempool y retransmisión | Hecha |
 | 6 | RPC y minería | Pendiente |
 | 7 | Cartera | Pendiente |
 | 8 | Mainnet: rendimiento, poda y fuzzing contra Bitcoin Core | Pendiente |
@@ -43,8 +43,9 @@ blood build bitcoind.main --release -o bitcoind
 `./bitcoind -help` muestra las opciones, que se llaman como las de Bitcoin Core. Los datos se guardan en
 `~/.bitcoin-blood`. Para pararlo, Ctrl+C.
 
-El nodo busca pares, descarga la cadena, la valida entera y la sirve a otros nodos. Todavía no retransmite
-transacciones (fase 5), no se maneja por RPC (fase 6) y valida en un solo hilo (fase 8).
+El nodo busca pares, descarga la cadena, la valida entera y la sirve a otros nodos. Cuando está al día,
+también guarda y retransmite transacciones. Todavía no se maneja por RPC (fase 6) y valida en un solo hilo
+(fase 8).
 
 ### Sincronizar una red de prueba
 
@@ -70,7 +71,8 @@ puede parar y volver a lanzar: sigue donde estaba.
 tools/interop-regtest.py ./bitcoind /ruta/a/bitcoin-32.2/bin
 ```
 
-Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que la cadena pasa de uno a otro.
+Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que los bloques y las
+transacciones pasan de uno a otro.
 
 ## Estructura
 
@@ -80,7 +82,8 @@ Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que la cad
 | `lib/secp` | Comprobación de firmas con `libsecp256k1` |
 | `lib/script` | Intérprete de scripts, hashes de firma, SegWit, Taproot y firma de bloque de signet |
 | `lib/chain` | Árbol de bloques, mejor cadena y salidas sin gastar, guardados en disco |
-| `lib/p2p` | Protocolo de red, cifrado BIP324, libreta de direcciones, descarga de bloques y conexiones |
+| `lib/mempool` | Transacciones sin confirmar: política, reemplazo, paquetes, orden y estimación de comisiones |
+| `lib/p2p` | Protocolo de red, cifrado BIP324, libreta de direcciones, bloques, transacciones y conexiones |
 | `apps/bitcoind` | El nodo |
 | `apps/btc-inspect` | Decodifica y comprueba un bloque o una transacción |
 | `tools/` | Genera los datos de prueba a partir de Bitcoin Core |

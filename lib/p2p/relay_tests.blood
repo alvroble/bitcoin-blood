@@ -1,0 +1,267 @@
+/// Transactions and compact blocks between nodes, with messages in memory.
+namespace p2p
+
+/// A chain whose first coinbases anyone can spend.
+priv fn funded(name: str) -> (Node, Vec<bitcoin.Block>) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let n = open_node(name, uint.U256.ZERO)?
+    let blocks = mine_chain(genesis(), 0, 110, 1)
+    let added = try add_all(mut n, blocks)
+    if added is .Err(e) {
+        n.abandon()
+        fail e
+    }
+    (n, blocks)
+}
+
+priv fn add_all(mut n: Node, blocks: [bitcoin.Block]) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    greet(mut n, 9, .Inbound, at(0))?
+    for block in blocks { give_block(mut n, 9, block, at(0))? }
+    n.disconnected(9, at(0))
+    n.output = []
+}
+
+/// Spends the first output of `parent` and leaves `fee`. The filler makes it big enough to relay.
+priv fn spend(parent: bitcoin.Tx, fee: i64) -> bitcoin.Tx {
+    let filler: Vec<u8> = [0x6a, 40]
+    for _ in 0..40u64 { filler.push(7) }
+    let input = bitcoin.TxIn {
+        prevout: bitcoin.OutPoint { txid: parent.txid(), index: 0 }
+        script_sig: []
+        witness: [[0x51]]
+    }
+    bitcoin.Tx {
+        version: 2
+        inputs: [input]
+        outputs: [
+            bitcoin.TxOut { value: parent.outputs[0].value - fee, script_pubkey: anyone_can_spend() }
+            bitcoin.TxOut { value: 0, script_pubkey: filler }
+        ]
+        lock_time: 0
+    }
+}
+
+/// Says hello as a peer with everything new.
+priv fn meet(mut n: Node, id: u64, kind: Kind, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    n.connected(id, Address.v4(id.to_u8() + 1, 1, 1, 1, 8333), kind, now)
+    let hello = Version {
+        version: PROTOCOL_VERSION
+        services: NODE_NETWORK | NODE_WITNESS
+        time: now.wall
+        receiver: Address.NONE
+        nonce: id
+        user_agent: "/test/"
+        height: 0
+        relay: true
+    }
+    let empty = std.bytes.Bytes.new()
+    give(mut n, id, "version", encode_version(hello), now)?
+    give(mut n, id, "wtxidrelay", empty, now)?
+    give(mut n, id, "verack", empty, now)?
+    give(mut n, id, "sendcmpct", encode_send_compact(false), now)?
+    // Show that it has our tip.
+    give(mut n, id, "headers", encode_headers([n.chain.index.entries[n.chain.tip().to_u64()].header.clone()]), now)?
+    n.output = []
+}
+
+priv fn give(
+    mut n: Node,
+    id: u64,
+    command: str,
+    payload: std.bytes.Bytes,
+    now: Now,
+) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    n.receive(id, Envelope { command: command.clone(), payload: payload.clone() }, now)?
+}
+
+priv fn give_tx(mut n: Node, id: u64, tx: bitcoin.Tx, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    give(mut n, id, "tx", tx.encode(.Include), now)?
+}
+
+/// The hashes that the node asked for or announced, as "peer command kind hash". Empties the output.
+priv fn heard(mut n: Node, want: str) -> Vec<(u64, u32, bitcoin.Hash256)> {
+    let found: Vec<(u64, u32, bitcoin.Hash256)> = []
+    for item in std.mem.replace(mut n.output, []) {
+        let .Send { peer, command, payload } = item else { continue }
+        if command != want { continue }
+        match try decode(command, payload) {
+            .Ok(.GetData(list)) => { for i in list { found.push((peer, i.kind, i.hash)) } }
+            .Ok(.Inv(list)) => { for i in list { found.push((peer, i.kind, i.hash)) } }
+            .Ok(.NotFound(list)) => { for i in list { found.push((peer, i.kind, i.hash)) } }
+            .Ok(.Tx(tx)) => found.push((peer, 0, tx.wtxid())),
+            .Ok(.Compact(c)) => found.push((peer, 0, c.header.hash())),
+            .Ok(.GetBlockTxs { hash, places }) => { for p in places { found.push((peer, p.to_u32(), hash)) } }
+            _ => found.push((peer, 0, bitcoin.Hash256.ZERO)),
+        }
+    }
+    found
+}
+
+priv fn inv_of(kind: u32, hash: bitcoin.Hash256) -> std.bytes.Bytes { encode_inventory([Inventory { kind, hash }]) }
+
+priv fn transactions(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let bad: Vec<str> = []
+    for id in 1..4u64 { meet(mut n, id, .Inbound, at(0))? }
+    meet(mut n, 4, .Manual, at(0))?
+    let a = spend(blocks[0].txs[0], 1000)
+    let wtxid = a.wtxid()
+
+    // Two strangers have it, and then a peer that we chose, who is asked first.
+    give(mut n, 1, "inv", inv_of(INV_WTX, wtxid), at(1000))?
+    give(mut n, 2, "inv", inv_of(INV_WTX, wtxid), at(1000))?
+    give(mut n, 4, "inv", inv_of(INV_WTX, wtxid), at(1500))?
+    n.tick(at(1500))
+    check(mut bad, heard(mut n, "getdata") == [(4u64, INV_WTX, wtxid)], "the chosen peer first")
+    n.tick(at(5000))
+    check(mut bad, heard(mut n, "getdata").is_empty(), "one at a time")
+    // It doesn't have it after all.
+    give(mut n, 4, "notfound", inv_of(INV_WTX, wtxid), at(5000))?
+    n.tick(at(5000))
+    let second = heard(mut n, "getdata")
+    check(mut bad, second.len() == 1 && second[0].0 < 3, "then another")
+    // That one never answers.
+    n.tick(at(5000 + TX_TIMEOUT))
+    let third = heard(mut n, "getdata")
+    check(mut bad, third.len() == 1 && third[0].0 == 3 - second[0].0, "then the last one")
+    // The reference peer can't tell yet that we have it.
+    give_tx(mut n, third[0].0, a, at(66_000))?
+    check(mut bad, n.pool.len() == 1, "in the pool")
+    give(mut n, 3, "getdata", inv_of(INV_WTX, wtxid), at(66_000))?
+    let _ = n.serve(3, at(66_000))?
+    check(mut bad, heard(mut n, "notfound").len() == 1, "nobody knows before the announcement")
+    // Those who had it aren't told.
+    n.tick(at(300_000))
+    check(mut bad, heard(mut n, "inv") == [(3u64, INV_WTX, wtxid)], "announced to who doesn't have it")
+    give(mut n, 3, "getdata", inv_of(INV_WTX, wtxid), at(300_000))?
+    let _ = n.serve(3, at(300_000))?
+    check(mut bad, heard(mut n, "tx") == [(3u64, 0u32, wtxid)], "served")
+
+    // A child before its parent, which is asked for by txid.
+    let d = spend(blocks[1].txs[0], 1000)
+    let e = spend(d, 1000)
+    give_tx(mut n, 1, e, at(301_000))?
+    check(mut bad, n.pool.len() == 1, "an orphan waits")
+    n.tick(at(305_000))
+    check(mut bad, heard(mut n, "getdata") == [(1u64, INV_TX | INV_WITNESS, d.txid())], "asks for the parent")
+    give_tx(mut n, 1, d, at(305_000))?
+    check(mut bad, n.pool.len() == 3, "both are in: ${n.pool.len()}")
+
+    // A parent that pays nothing, and a child that pays for both. The parent has to come again, because the
+    // first time nobody knew about the child.
+    let poor = spend(blocks[2].txs[0], 0)
+    let rich = spend(poor, 2000)
+    give_tx(mut n, 1, poor, at(305_000))?
+    check(mut bad, n.pool.len() == 3, "pays too little")
+    give_tx(mut n, 1, rich, at(305_000))?
+    n.tick(at(309_100))
+    check(mut bad, heard(mut n, "getdata") == [(1u64, INV_TX | INV_WITNESS, poor.txid())], "asks for the poor parent again")
+    give_tx(mut n, 1, poor, at(309_200))?
+    check(mut bad, n.pool.len() == 5, "the child paid: ${n.pool.len()}")
+
+    // Something invalid isn't asked for twice, until a new block.
+    let wrong = spend(blocks[3].txs[0], -5)
+    give_tx(mut n, 1, wrong, at(310_000))?
+    give(mut n, 2, "inv", inv_of(INV_WTX, wrong.wtxid()), at(310_000))?
+    n.tick(at(320_000))
+    check(mut bad, heard(mut n, "getdata").is_empty(), "refused once")
+    check(mut bad, n.find(1) is .Some(_), "but the peer stays")
+    give_block(mut n, 3, mine(blocks[109].header, 111, 1, REWARD), at(320_000))?
+    give(mut n, 2, "inv", inv_of(INV_WTX, wrong.wtxid()), at(320_000))?
+    n.tick(at(330_000))
+    check(mut bad, heard(mut n, "getdata").len() == 1, "asks after a block")
+
+    // A peer that wants high fees hears about nothing else.
+    meet(mut n, 5, .Inbound, at(330_000))?
+    give(mut n, 5, "feefilter", encode_nonce(1_000_000), at(330_000))?
+    let f = spend(blocks[4].txs[0], 1000)
+    give_tx(mut n, 1, f, at(330_000))?
+    n.tick(at(600_000))
+    let told = heard(mut n, "inv")
+    check(mut bad, told.contains((3u64, INV_WTX, f.wtxid())) && !told.contains((5u64, INV_WTX, f.wtxid())), "fee filter")
+    bad
+}
+
+test "transactions are asked for once, wait for their parents and go on to others" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+        let (n, blocks) = funded("a")?
+        let bad = try transactions(mut n, blocks)
+        n.abandon()
+        assert std.text.join(bad?, "; ") == ""
+    }
+}
+
+/// A block with these transactions after the coinbase.
+priv fn mine_with(parent: bitcoin.BlockHeader, height: u32, txs: [bitcoin.Tx]) -> bitcoin.Block {
+    let block = mine(parent, height, 1, REWARD)
+    block.txs[0].inputs[0].witness = [[0u8; 32].to_vec()]
+    for tx in txs { block.txs.push(tx.clone()) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(block.witness_root().bytes)
+    for _ in 0..32u64 { bytes.push_byte(0) }
+    let script: Vec<u8> = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
+    for b in bitcoin.sha256d(bytes).bytes { script.push(b) }
+    block.txs[0].outputs.push(bitcoin.TxOut { value: 0, script_pubkey: script })
+    block.header.merkle_root = block.merkle_root().root
+    let params = bitcoin.Params.of(.Regtest)
+    block.header.nonce = 0
+    while !bitcoin.check_pow(block.header.hash(), block.header.bits, params) { block.header.nonce += 1 }
+    block
+}
+
+priv fn compact_blocks(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let bad: Vec<str> = []
+    for id in 1..4u64 { meet(mut n, id, .Inbound, at(0))? }
+    let known = spend(blocks[0].txs[0], 1000)
+    let unknown = spend(blocks[1].txs[0], 1000)
+    give_tx(mut n, 1, known, at(0))?
+
+    // Peer 2 wants blocks at once. Everything is in the pool, so nobody asks anything.
+    give(mut n, 2, "sendcmpct", encode_send_compact(true), at(0))?
+    let first = mine_with(blocks[109].header, 111, [known.clone()])
+    n.output = []
+    give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(first, 5)), at(1000))?
+    check(mut bad, heard(mut n, "cmpctblock") == [(2u64, 0u32, first.header.hash())], "sent on before connecting it")
+    while n.has_work { n.connect_blocks(100, at(1000))? }
+    check(mut bad, n.chain.height() == 111, "complete: ${n.chain.height()}")
+    check(mut bad, n.pool.len() == 0, "the pool follows")
+    check(mut bad, heard(mut n, "sendcmpct").len() == 1 && n.fast_peers == [1], "the fast peer is preferred")
+
+    // One transaction is missing.
+    let next = mine_with(first.header, 112, [unknown])
+    give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(next, 6)), at(2000))?
+    check(mut bad, heard(mut n, "getblocktxn") == [(1u64, 1u32, next.header.hash())], "asks for what's missing")
+    // A wrong one: the block doesn't fit, so it asks for all of it.
+    give(mut n, 1, "blocktxn", encode_blocktxn(next.header.hash(), [known.clone()]), at(2000))?
+    check(mut bad, heard(mut n, "getdata") == [(1u64, INV_BLOCK | INV_WITNESS, next.header.hash())], "asks for the whole block")
+    give_block(mut n, 1, next, at(2000))?
+    check(mut bad, n.chain.height() == 112, "whole block: ${n.chain.height()}")
+
+    // The missing one comes.
+    let third = spend(known, 1000)
+    let last = mine_with(next.header, 113, [third.clone()])
+    give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(last, 7)), at(3000))?
+    n.output = []
+    give(mut n, 1, "blocktxn", encode_blocktxn(last.header.hash(), [third]), at(3000))?
+    while n.has_work { n.connect_blocks(100, at(3000))? }
+    check(mut bad, n.chain.height() == 113, "filled: ${n.chain.height()}")
+    check(mut bad, n.in_flight.len() == 0, "nothing left to wait for")
+
+    // Others can ask us in the same way.
+    n.output = []
+    give(mut n, 3, "getdata", inv_of(INV_COMPACT_BLOCK, last.header.hash()), at(3000))?
+    let _ = n.serve(3, at(3000))?
+    check(mut bad, heard(mut n, "cmpctblock").len() == 1, "serves a compact block")
+    give(mut n, 3, "getblocktxn", encode_getblocktxn(last.header.hash(), [1u64]), at(3000))?
+    check(mut bad, heard(mut n, "blocktxn").len() == 1, "serves its transactions")
+    give(mut n, 3, "getblocktxn", encode_getblocktxn(last.header.hash(), [2u64]), at(3000))?
+    check(mut bad, n.find(3) is .None, "drops who asks for more than there is")
+    bad
+}
+
+test "compact blocks are completed from the pool, from the peer, or asked for whole" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+        let (n, blocks) = funded("a")?
+        let bad = try compact_blocks(mut n, blocks)
+        n.abandon()
+        assert std.text.join(bad?, "; ") == ""
+    }
+}

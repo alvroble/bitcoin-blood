@@ -11,6 +11,9 @@ priv const USAGE: str = """
       -port=N                the port to accept connections on
       -v2transport=0         don't encrypt connections (BIP324)
       -dbcache=MIB           memory for unspent outputs (default: 256)
+      -blocksonly=1          don't take transactions from other nodes
+      -maxmempool=MB         memory for transactions that wait for a block (default: 300)
+      -persistmempool=0      don't keep them when stopping
       -minimumchainwork=HEX  ignore chains with less work than this
       -stopatheight=N        stop at this height
 
@@ -24,6 +27,9 @@ pub struct Settings {
     pub listen: Vec<p2p.Address>
     pub encrypt: bool
     pub cache_limit: u64
+    pub relay_txs: bool
+    pub max_mempool: u64
+    pub keep_mempool: bool
     pub min_chain_work: Option<uint.U256>
     pub stop_at_height: u32
 }
@@ -57,6 +63,9 @@ pub fn read_settings(args: [str], home: str) -> Settings fails { Failure } {
     let port: Option<u16> = .None
     let encrypt = true
     let cache: u64 = 256
+    let blocks_only = false
+    let max_mempool: u64 = 300
+    let keep_mempool = true
     let work: Option<uint.U256> = .None
     let stop_at_height: u32 = 0
     for arg in args {
@@ -90,6 +99,9 @@ pub fn read_settings(args: [str], home: str) -> Settings fails { Failure } {
             "port" => { port = .Some(number(name, value, 65535)?.to_u16()) }
             "v2transport" => { encrypt = switch(name, value)? }
             "dbcache" => { cache = number(name, value, 1 << 20)? }
+            "blocksonly" => { blocks_only = switch(name, value)? }
+            "maxmempool" => { max_mempool = number(name, value, 1 << 20)? }
+            "persistmempool" => { keep_mempool = switch(name, value)? }
             "stopatheight" => { stop_at_height = number(name, value, 0xffffffff)?.to_u32() }
             "minimumchainwork" => {
                 let digits = value.replace("0x", "")
@@ -121,6 +133,9 @@ pub fn read_settings(args: [str], home: str) -> Settings fails { Failure } {
         listen: places
         encrypt
         cache_limit: cache * 1024 * 1024
+        relay_txs: !blocks_only
+        max_mempool: max_mempool * 1_000_000
+        keep_mempool
         min_chain_work: work
         stop_at_height
     }

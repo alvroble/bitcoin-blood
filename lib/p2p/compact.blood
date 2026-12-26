@@ -1,0 +1,195 @@
+/// Blocks without the transactions that the other side should have already (BIP152, version 2).
+namespace p2p
+
+priv const COMPACT_VERSION: u64 = 2
+priv const SHORT_ID_MASK: u64 = 0xffffffffffff
+// The smallest transaction has 60 bytes that count four times.
+priv const MAX_BLOCK_TXS: u64 = bitcoin.MAX_BLOCK_WEIGHT / 40
+
+pub struct CompactBlock {
+    pub header: bitcoin.BlockHeader
+    pub nonce: u64
+    /// Six bytes that stand for each transaction that isn't in `prefilled`.
+    pub short_ids: Vec<u64>
+    /// Whole transactions, and their place in the block.
+    pub prefilled: Vec<(u64, bitcoin.Tx)>
+}
+
+/// The keys for the short ids of a block. They depend on the block, so nobody can prepare two
+/// transactions that will look the same.
+priv fn short_id_keys(header: bitcoin.BlockHeader, nonce: u64) -> (u64, u64) {
+    let out = std.bytes.Bytes.new()
+    header.write(mut out)
+    out.push_u64_le(nonce)
+    let digest = std.crypto.sha256(out)
+    (std.bytes.load_u64_le(digest, 0), std.bytes.load_u64_le(digest, 8))
+}
+
+priv fn short_id(keys: (u64, u64), wtxid: bitcoin.Hash256) -> u64 {
+    std.crypto.siphash24(keys.0, keys.1, wtxid.bytes) & SHORT_ID_MASK
+}
+
+/// Leaves out everything but the coinbase, which nobody can have.
+pub fn CompactBlock.of(block: bitcoin.Block, nonce: u64) -> CompactBlock {
+    let keys = short_id_keys(block.header, nonce)
+    let short_ids = Vec.with_capacity<u64>(block.txs.len())
+    for k in 1..block.txs.len() { short_ids.push(short_id(keys, block.txs[k].wtxid())) }
+    CompactBlock { header: block.header.clone(), nonce, short_ids, prefilled: [(0u64, block.txs[0].clone())] }
+}
+
+pub fn encode_compact(c: CompactBlock) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    c.header.write(mut out)
+    out.push_u64_le(c.nonce)
+    bitcoin.push_size(mut out, c.short_ids.len())
+    for id in c.short_ids {
+        out.push_u32_le((id & 0xffffffff).to_u32())
+        out.push_u16_le((id >> 32).to_u16())
+    }
+    bitcoin.push_size(mut out, c.prefilled.len())
+    let next: u64 = 0
+    for item in c.prefilled {
+        // Each place is how many it skips after the one before.
+        bitcoin.push_size(mut out, item.0 - next)
+        item.1.write(mut out, .Include)
+        next = item.0 + 1
+    }
+    out
+}
+
+priv fn read_place(mut d: bitcoin.Decoder, next: u64) -> u64 fails { bitcoin.DecodeError, MessageError } {
+    let at = next + d.read_size()?
+    if at > 0xffff { fail .TooLong }
+    at
+}
+
+priv fn read_compact(mut d: bitcoin.Decoder) -> CompactBlock fails { bitcoin.DecodeError, MessageError } {
+    let header = bitcoin.BlockHeader.read(mut d)?
+    let nonce = d.read_u64()?
+    let count = read_count(mut d, MAX_BLOCK_TXS)?
+    let short_ids: Vec<u64> = []
+    for _ in 0..count {
+        let low = d.read_u32()?.to_u64()
+        let high = d.read_u16()?.to_u64()
+        short_ids.push((high << 32) | low)
+    }
+    let whole = read_count(mut d, MAX_BLOCK_TXS)?
+    let prefilled: Vec<(u64, bitcoin.Tx)> = []
+    let next: u64 = 0
+    for _ in 0..whole {
+        let at = read_place(mut d, next)?
+        next = at + 1
+        prefilled.push((at, bitcoin.Tx.read(mut d)?))
+    }
+    CompactBlock { header, nonce, short_ids, prefilled }
+}
+
+/// The payload of `getblocktxn`: which transactions of a block to send. `places` must go up.
+pub fn encode_getblocktxn(hash: bitcoin.Hash256, places: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hash.bytes)
+    bitcoin.push_size(mut out, places.len())
+    let next: u64 = 0
+    for at in places {
+        bitcoin.push_size(mut out, at - next)
+        next = at + 1
+    }
+    out
+}
+
+/// The payload of `blocktxn`, the answer.
+pub fn encode_blocktxn(hash: bitcoin.Hash256, txs: [bitcoin.Tx]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hash.bytes)
+    bitcoin.push_size(mut out, txs.len())
+    for tx in txs { tx.write(mut out, .Include) }
+    out
+}
+
+/// A compact block with the transactions that we have.
+pub struct Partial {
+    priv at: u32
+    priv header: bitcoin.BlockHeader
+    priv txs: Vec<Option<bitcoin.Tx>>
+}
+
+@derive(Copy, Eq)
+pub enum PartialError {
+    /// Nobody makes a block like this by mistake.
+    Bad
+    /// Two transactions have the same short id, by chance. Ask for the whole block.
+    Unlucky
+}
+
+/// Looks in the pool and in `extra` for what a compact block leaves out.
+pub fn Partial.new(
+    c: CompactBlock,
+    at: u32,
+    pool: mempool.Pool,
+    extra: [(bitcoin.Hash256, bitcoin.Tx)],
+) -> Partial fails { PartialError } {
+    let count = c.short_ids.len() + c.prefilled.len()
+    if count == 0 || count > MAX_BLOCK_TXS { fail .Bad }
+    let txs: Vec<Option<bitcoin.Tx>> = []
+    for _ in 0..count { txs.push(.None) }
+    for item in c.prefilled {
+        if item.0 >= count { fail .Bad }
+        txs[item.0] = .Some(item.1.clone())
+    }
+    let place_of: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    for id in c.short_ids {
+        while txs[next] is .Some(_) { next += 1 }
+        if place_of.lookup(id) is .Some(_) { fail .Unlucky }
+        place_of.insert(id, next)
+        next += 1
+    }
+    let keys = short_id_keys(c.header, c.nonce)
+    // Which transaction took each place. If two match, neither can be trusted.
+    let taken: Map<u64, bitcoin.Hash256> = Map.new()
+    for id in pool.ids() {
+        let wtxid = pool.entry(id).wtxid
+        if place_of.lookup(short_id(keys, wtxid)) is .Some(place) {
+            txs[place] = if taken.lookup(place) is .Some(_) { .None } else { .Some(pool.entry(id).tx.clone()) }
+            taken.insert(place, wtxid)
+        }
+    }
+    for item in extra {
+        if place_of.lookup(short_id(keys, item.0)) is .Some(place) {
+            if taken.lookup(place) is .Some(other) {
+                if other != item.0 { txs[place] = .None }
+                continue
+            }
+            txs[place] = .Some(item.1.clone())
+            taken.insert(place, item.0)
+        }
+    }
+    Partial { at, header: c.header.clone(), txs }
+}
+
+/// The places that are still empty.
+pub fn Partial.missing(p: Partial) -> Vec<u64> {
+    let places: Vec<u64> = []
+    for k in 0..p.txs.len() { if p.txs[k] is .None { places.push(k) } }
+    places
+}
+
+/// Puts the block together with what was missing. Fails if it's not that many, or if the block isn't
+/// the one that the header says.
+pub fn Partial.fill(p: Partial, given: [bitcoin.Tx]) -> bitcoin.Block fails { PartialError } {
+    if p.missing().len() != given.len() { fail .Bad }
+    let txs = Vec.with_capacity<bitcoin.Tx>(p.txs.len())
+    let next: u64 = 0
+    for k in 0..p.txs.len() {
+        if p.txs[k] is .Some(tx) {
+            txs.push(tx.clone())
+        } else {
+            txs.push(given[next].clone())
+            next += 1
+        }
+    }
+    let block = bitcoin.Block { header: p.header.clone(), txs }
+    // A wrong witness must not count against the block either.
+    if block.merkle_root().root != block.header.merkle_root || (try bitcoin.check_witness(block, true)) is .Err(_) { fail .Unlucky }
+    block
+}

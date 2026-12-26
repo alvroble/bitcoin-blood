@@ -8,6 +8,9 @@ priv const MIN_PEER_VERSION: u32 = 31800
 priv const ADDRV2_VERSION: u32 = 70016
 priv const SENDHEADERS_VERSION: u32 = 70012
 priv const PING_NONCE_VERSION: u32 = 60000
+priv const FEE_FILTER_VERSION: u32 = 70013
+priv const COMPACT_BLOCKS_VERSION: u32 = 70014
+priv const WTXID_VERSION: u32 = 70016
 
 /// The most bytes a message can have after its header.
 pub const MAX_PAYLOAD: u64 = 4_000_000
@@ -79,6 +82,18 @@ pub enum Message {
     GetData(Vec<Inventory>)
     NotFound(Vec<Inventory>)
     Block(bitcoin.Block)
+    /// The sender wants transactions announced by their wtxid (BIP339).
+    WtxidRelay
+    /// The least that a transaction must pay for the sender to want it, in satoshis per 1000 virtual
+    /// bytes (BIP133).
+    FeeFilter(i64)
+    Tx(bitcoin.Tx)
+    /// The sender can use compact blocks of this version. If `at_once`, it wants them without asking.
+    SendCompact { at_once: bool, version: u64 }
+    Compact(CompactBlock)
+    /// Asks for some transactions of a block, by their place in it.
+    GetBlockTxs { hash: bitcoin.Hash256, places: Vec<u64> }
+    BlockTxs { hash: bitcoin.Hash256, txs: Vec<bitcoin.Tx> }
     /// A message this node has no use for.
     Other
 }
@@ -232,6 +247,34 @@ priv fn read_message(command: str, mut d: bitcoin.Decoder) -> Message fails { bi
         "getdata" => .GetData(read_inventory(mut d)?),
         "notfound" => .NotFound(read_inventory(mut d)?),
         "block" => .Block(bitcoin.Block.read(mut d)?),
+        "wtxidrelay" => .WtxidRelay,
+        "feefilter" => .FeeFilter(d.read_u64()?.cast_signed()),
+        "tx" => .Tx(bitcoin.Tx.read(mut d)?),
+        "sendcmpct" => {
+            let flag = d.read_u8()?
+            if flag > 1 { fail .TooLong }
+            .SendCompact { at_once: flag == 1, version: d.read_u64()? }
+        }
+        "cmpctblock" => .Compact(read_compact(mut d)?),
+        "getblocktxn" => {
+            let hash = d.read_hash()?
+            let count = read_count(mut d, MAX_BLOCK_TXS)?
+            let places: Vec<u64> = []
+            let next: u64 = 0
+            for _ in 0..count {
+                let at = read_place(mut d, next)?
+                places.push(at)
+                next = at + 1
+            }
+            .GetBlockTxs { hash, places: move places }
+        }
+        "blocktxn" => {
+            let hash = d.read_hash()?
+            let count = read_count(mut d, MAX_BLOCK_TXS)?
+            let txs: Vec<bitcoin.Tx> = []
+            for _ in 0..count { txs.push(bitcoin.Tx.read(mut d)?) }
+            .BlockTxs { hash, txs: move txs }
+        }
         _ => .Other,
     }
 }
@@ -266,6 +309,14 @@ pub fn encode_version(v: Version) -> std.bytes.Bytes {
 pub fn encode_nonce(nonce: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(nonce)
+    out
+}
+
+/// The payload of `sendcmpct`.
+pub fn encode_send_compact(at_once: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if at_once { 1 } else { 0 })
+    out.push_u64_le(COMPACT_VERSION)
     out
 }
 

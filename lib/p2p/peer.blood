@@ -79,6 +79,26 @@ pub struct Peer {
     priv requests: Vec<Inventory> = []
     priv served: u64 = 0
 
+    // Transactions. `wants_txs` is whether to tell it about them.
+    pub wants_txs: bool = false
+    priv wtxid_relay: bool = false
+    // Hashes that it told us, or we told it, of the kind that `wtxid_relay` says.
+    priv known_txs: Recent
+    // By txid.
+    priv to_announce: Vec<bitcoin.Hash256> = []
+    priv next_inv: i64 = 0
+    // It may know about what entered the pool before this.
+    priv last_sequence: u64 = 0
+    // The lowest rate that it wants, and that it knows we want.
+    pub fee_filter: i64 = 0
+    priv fee_sent: i64 = 0
+    priv next_fee_filter: i64 = 0
+
+    // Compact blocks. `wants_compact` is whether to send new blocks at once.
+    priv gives_compact: bool = false
+    priv wants_compact: bool = false
+    priv partial: Option<Partial> = .None
+
     priv addresses_allowed: f64 = 1.0
     priv addresses_counted: i64 = 0
     priv sent_getaddr: bool = false

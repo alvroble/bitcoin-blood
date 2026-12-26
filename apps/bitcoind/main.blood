@@ -3,6 +3,8 @@ namespace bitcoind
 priv const LOG_INTERVAL: i64 = 10_000
 priv const SAVE_INTERVAL: i64 = 60 * 60_000
 priv const BOOK_INTERVAL: i64 = 15 * 60_000
+priv const MEMPOOL_FILE: str = "mempool.dat"
+priv const FEES_FILE: str = "fee_estimates.dat"
 
 /// Why the node couldn't start or go on, in words for the person who ran it.
 pub struct Failure { message: str }
@@ -25,12 +27,35 @@ priv fn save_book(book: p2p.Book, path: str) needs { std.sys.Fs, std.sys.Stdio, 
     if (try std.sys.Fs.write_atomic(path, book.encode())) is .Err(e) { say("can't save the address book: $e") }
 }
 
+/// Puts back the transactions and the fee statistics from the last time. The node can do without both.
+priv fn load_mempool(mut n: p2p.Node, settings: Settings, now: p2p.Now) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, secp.Native
+} {
+    if (try std.sys.Fs.read("${settings.dir}/$FEES_FILE")) is .Ok(bytes) {
+        let loaded: Option<()> = try n.fees.load(bytes)
+        if loaded is .None { say("can't use $FEES_FILE, starting without it") }
+    }
+    if !settings.keep_mempool { return }
+    if (try std.sys.Fs.read("${settings.dir}/$MEMPOOL_FILE")) is .Ok(bytes) {
+        match try n.pool.load(mut n.chain, bytes, now.wall) {
+            .Ok(count) => say("$count transactions from $MEMPOOL_FILE"),
+            .Err(_) => say("can't use all of $MEMPOOL_FILE"),
+        }
+    }
+}
+
+priv fn save_mempool(mut n: p2p.Node, settings: Settings) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if (try std.sys.Fs.write_atomic("${settings.dir}/$FEES_FILE", n.fees.finish())) is .Err(e) { say("can't save $FEES_FILE: $e") }
+    if !settings.keep_mempool { return }
+    if (try std.sys.Fs.write_atomic("${settings.dir}/$MEMPOOL_FILE", n.pool.encode())) is .Err(e) { say("can't save $MEMPOOL_FILE: $e") }
+}
+
 priv fn progress(n: p2p.Node) -> str {
     let tip = n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64()
     let time = std.time.format_rfc3339(std.time.Timestamp { ns: tip * 1_000_000_000 })
     let presync = n.presync_height()
     let extra = if presync > n.header_height() { ", first look at headers at $presync" } else { "" }
-    "height ${n.chain.height()} of ${n.header_height()}$extra, $time, ${n.peers.len()} peers"
+    "height ${n.chain.height()} of ${n.header_height()}$extra, $time, ${n.peers.len()} peers, ${n.pool.len()} transactions"
 }
 
 priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -117,7 +142,11 @@ priv fn start(settings: Settings) needs {
             fail Failure { message: "can't listen for connections: $e" }
         }
     }
-    let config = p2p.Config { find_peers: settings.connect.is_empty() && settings.network != bitcoin.Network.Regtest }
+    let config = p2p.Config {
+        find_peers: settings.connect.is_empty() && settings.network != bitcoin.Network.Regtest
+        relay_txs: settings.relay_txs
+        max_mempool: settings.max_mempool
+    }
     let n = match move try p2p.Node.new(move c, book, config, served.now()) {
         .Ok(n) => n,
         .Err(_) => {
@@ -134,6 +163,7 @@ priv fn start(settings: Settings) needs {
         }
     }
     say("started on ${settings.network} in $dir: ${progress(n)}")
+    load_mempool(mut n, settings, served.now())
     let result = try run_node(mut n, mut served, settings, book_path, watcher)
     let _ = try watcher.close()
     served.close()
@@ -146,6 +176,7 @@ priv fn start(settings: Settings) needs {
     say("block $shown is ${n.chain.index.entries[n.chain.at_height(shown).to_u64()].hash}")
     say("saving")
     save_book(n.book, book_path)
+    save_mempool(mut n, settings)
     match try n.close() {
         .Ok(_) => say("stopped"),
         .Err(e) => fail Failure { message: explain(e, dir) },

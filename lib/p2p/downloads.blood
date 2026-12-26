@@ -1,0 +1,339 @@
+/// Which transactions to ask for, and from whom. Everyone announces the same ones, and some peers may not
+/// answer, or may send a parent after its child.
+namespace p2p
+
+priv const MAX_TX_ANNOUNCED: u64 = 5000
+priv const MAX_TX_IN_FLIGHT: u64 = 100
+priv const TX_DELAY: i64 = 2 * SECOND
+priv const TX_TIMEOUT: i64 = MIN_MS
+priv const MAX_ORPHANS: u64 = 3000
+priv const ORPHAN_WEIGHT_PER_PEER: u64 = 404_000
+priv const RECENT_TXS: u64 = 60_000
+
+@derive(Copy, Eq)
+pub enum Offer {
+    /// We can ask this peer from this time on.
+    Waiting(i64)
+    /// We asked, and it has until this time.
+    Asked(i64)
+    /// It didn't have it, or didn't answer.
+    Failed
+}
+
+@derive(Copy)
+pub struct Announcer {
+    priv peer: u64
+    priv offer: Offer
+    priv is_preferred: bool
+    // Decides between equal peers, so that nobody can know who we ask first.
+    priv luck: u64
+}
+
+/// A transaction that someone has.
+pub struct Wanted {
+    // Whether the hash is a wtxid.
+    priv by_witness: bool
+    priv announcers: Vec<Announcer>
+}
+
+/// A transaction whose parents we don't have.
+pub struct Orphan {
+    priv tx: bitcoin.Tx
+    priv wtxid: bitcoin.Hash256
+    priv peers: Vec<u64>
+    priv weight: u64
+}
+
+@derive(Copy, Default)
+pub struct Load {
+    priv announced: u64
+    priv in_flight: u64
+}
+
+pub struct Downloads {
+    priv wanted: std.SecureMap<bitcoin.Hash256, Wanted>
+    priv loads: Map<u64, Load>
+    // Nothing can change before this time.
+    priv next_at: i64
+    priv orphans: std.SecureMap<bitcoin.Hash256, Orphan>
+    // Orphans whose parents arrived.
+    priv ready: Vec<(u64, bitcoin.Hash256)>
+    // What the pool refused, by either hash. The second is what paid too little by itself.
+    priv refused: Recent
+    priv too_cheap: Recent
+    priv mined: Recent
+    priv random: std.rand.Rng
+}
+
+pub fn Downloads.new(key: std.crypto.SipKey, seed: u64) -> Downloads {
+    Downloads {
+        wanted: std.SecureMap.with_key<bitcoin.Hash256, Wanted>(key)
+        loads: Map.new()
+        next_at: 0
+        orphans: std.SecureMap.with_key<bitcoin.Hash256, Orphan>(key)
+        ready: []
+        refused: Recent.new(RECENT_TXS, key)
+        too_cheap: Recent.new(RECENT_TXS, key)
+        mined: Recent.new(RECENT_TXS, key)
+        random: std.rand.seeded(seed)
+    }
+}
+
+/// Whether there's no use in asking for a transaction. `hash` can be either kind.
+pub fn Downloads.has(d: Downloads, pool: mempool.Pool, hash: bitcoin.Hash256, by_witness: bool, cheap_too: bool) -> bool {
+    // Without a witness both hashes are the same.
+    if d.orphans.contains(hash) || d.mined.has(hash) || d.refused.has(hash) { return true }
+    if cheap_too && d.too_cheap.has(hash) { return true }
+    if by_witness { pool.find_wtxid(hash) is .Some(_) } else { pool.find(hash) is .Some(_) }
+}
+
+pub fn Downloads.load(d: Downloads, peer: u64) -> Load { d.loads.lookup(peer) ?? Load { announced: 0, in_flight: 0 } }
+
+/// How long to wait before asking a peer. Those we chose go first, and hashes that cover the witness.
+pub fn Downloads.delay(d: Downloads, peer: u64, is_preferred: bool, by_witness: bool, others_do: bool) -> i64 {
+    let delay: i64 = 0
+    if !is_preferred { delay += TX_DELAY }
+    if !by_witness && others_do { delay += TX_DELAY }
+    if d.load(peer).in_flight >= MAX_TX_IN_FLIGHT { delay += TX_DELAY }
+    delay
+}
+
+/// Notes that a peer has a transaction.
+pub fn Downloads.announced(
+    mut d: Downloads,
+    peer: u64,
+    hash: bitcoin.Hash256,
+    by_witness: bool,
+    is_preferred: bool,
+    at: i64,
+) {
+    let load = d.load(peer)
+    if load.announced >= MAX_TX_ANNOUNCED { return }
+    let wanted = d.wanted.remove(hash) ?? Wanted { by_witness, announcers: [] }
+    let known = false
+    for a in wanted.announcers { if a.peer == peer { known = true } }
+    if !known {
+        let luck = d.random.next()
+        wanted.announcers.push(Announcer { peer, offer: .Waiting(at), is_preferred, luck })
+        load.announced += 1
+        d.loads.insert(peer, load)
+        d.next_at = std.num.min(d.next_at, at)
+    }
+    d.wanted.insert(hash, wanted)
+}
+
+pub fn Downloads.release(mut d: Downloads, a: Announcer) {
+    let load = d.load(a.peer)
+    load.announced -= 1
+    if a.offer is .Asked(_) { load.in_flight -= 1 }
+    if load.announced == 0 { let _ = d.loads.remove(a.peer) } else { d.loads.insert(a.peer, load) }
+}
+
+/// Stops looking for a transaction.
+pub fn Downloads.forget(mut d: Downloads, hash: bitcoin.Hash256) {
+    let .Some(wanted) = d.wanted.remove(hash) else { return }
+    for a in wanted.announcers { d.release(a) }
+}
+
+/// A peer answered about a transaction, with it or without it. Someone else can be next.
+pub fn Downloads.answered(mut d: Downloads, peer: u64, hash: bitcoin.Hash256) {
+    let .Some(wanted) = d.wanted.remove(hash) else { return }
+    for k in 0..wanted.announcers.len() {
+        let a = wanted.announcers[k]
+        if a.peer != peer { continue }
+        if a.offer is .Asked(_) {
+            let load = d.load(peer)
+            load.in_flight -= 1
+            d.loads.insert(peer, load)
+        }
+        wanted.announcers[k].offer = .Failed
+    }
+    d.next_at = 0
+    d.wanted.insert(hash, wanted)
+}
+
+/// A request to send.
+@derive(Copy)
+pub struct Ask {
+    priv peer: u64
+    priv hash: bitcoin.Hash256
+    priv by_witness: bool
+}
+
+/// What to ask for now. Each transaction is asked from one peer at a time.
+pub fn Downloads.due(mut d: Downloads, pool: mempool.Pool, now: i64) -> Vec<Ask> {
+    let asks: Vec<Ask> = []
+    if now < d.next_at { return asks }
+    let next = std.i64.MAX
+    for hash in d.wanted.keys() {
+        let .Some(wanted) = d.wanted.remove(hash) else { continue }
+        let best: Option<u64> = .None
+        let is_asked = false
+        let is_open = false
+        for k in 0..wanted.announcers.len() {
+            let a = wanted.announcers[k]
+            match a.offer {
+                .Asked(until) => {
+                    if until > now {
+                        is_asked = true
+                        next = std.num.min(next, until)
+                    } else {
+                        wanted.announcers[k].offer = .Failed
+                        let load = d.load(a.peer)
+                        load.in_flight -= 1
+                        d.loads.insert(a.peer, load)
+                    }
+                }
+                .Waiting(from) => {
+                    is_open = true
+                    if from > now {
+                        next = std.num.min(next, from)
+                        continue
+                    }
+                    if best is .Some(b) {
+                        let other = wanted.announcers[b]
+                        if a.is_preferred == other.is_preferred && a.luck < other.luck { continue }
+                        if other.is_preferred && !a.is_preferred { continue }
+                    }
+                    best = .Some(k)
+                }
+                .Failed => {}
+            }
+        }
+        if (!is_open && !is_asked) || d.has(pool, hash, wanted.by_witness, false) {
+            for a in wanted.announcers { d.release(a) }
+            continue
+        }
+        if !is_asked {
+            if best is .Some(k) {
+                let peer = wanted.announcers[k].peer
+                wanted.announcers[k].offer = .Asked(now + TX_TIMEOUT)
+                let load = d.load(peer)
+                load.in_flight += 1
+                d.loads.insert(peer, load)
+                next = std.num.min(next, now + TX_TIMEOUT)
+                asks.push(Ask { peer, hash, by_witness: wanted.by_witness })
+            }
+        }
+        d.wanted.insert(hash, wanted)
+    }
+    d.next_at = next
+    asks
+}
+
+/// Forgets a peer that left.
+pub fn Downloads.lost_peer(mut d: Downloads, peer: u64) {
+    if d.loads.lookup(peer) is .Some(_) {
+        for hash in d.wanted.keys() {
+            let .Some(wanted) = d.wanted.remove(hash) else { continue }
+            wanted.announcers.retain { a => a.peer != peer }
+            if !wanted.announcers.is_empty() { d.wanted.insert(hash, wanted) }
+        }
+        let _ = d.loads.remove(peer)
+        d.next_at = 0
+    }
+    for wtxid in d.orphans.keys() { d.drop_orphan_from(wtxid, peer) }
+    d.ready.retain { r => r.0 != peer }
+}
+
+pub fn Downloads.drop_orphan_from(mut d: Downloads, wtxid: bitcoin.Hash256, peer: u64) {
+    let .Some(orphan) = d.orphans.remove(wtxid) else { return }
+    orphan.peers.retain { p => p != peer }
+    if !orphan.peers.is_empty() { d.orphans.insert(wtxid, orphan) }
+}
+
+/// Keeps a transaction until its parents come.
+pub fn Downloads.add_orphan(mut d: Downloads, tx: bitcoin.Tx, wtxid: bitcoin.Hash256, peer: u64) {
+    let orphan = d.orphans.remove(wtxid) ?? Orphan { tx: tx.clone(), wtxid, peers: [], weight: tx.weight() }
+    if !orphan.peers.contains(peer) { orphan.peers.push(peer) }
+    d.orphans.insert(wtxid, orphan)
+    d.limit_orphans()
+}
+
+/// Makes room by taking from whoever uses the most.
+pub fn Downloads.limit_orphans(mut d: Downloads) {
+    loop {
+        let weights: Map<u64, u64> = Map.new()
+        let total: u64 = 0
+        for o in d.orphans.values_view() {
+            total += o.weight
+            for peer in o.peers { weights.insert(peer, (weights.lookup(peer) ?? 0) + o.weight) }
+        }
+        if d.orphans.len() <= MAX_ORPHANS && total <= ORPHAN_WEIGHT_PER_PEER * weights.len() { return }
+        let worst: (u64, u64) = (0, 0)
+        for peer in weights.keys() {
+            let weight = weights.lookup(peer) ?? 0
+            if weight > worst.1 { worst = (peer, weight) }
+        }
+        let mine: Vec<bitcoin.Hash256> = []
+        for o in d.orphans.values_view() { if o.peers.contains(worst.0) { mine.push(o.wtxid) } }
+        d.drop_orphan_from(mine[d.random.below(mine.len())], worst.0)
+    }
+}
+
+/// Orphans that spend from a transaction and came from this peer.
+pub fn Downloads.children_from(d: Downloads, txid: bitcoin.Hash256, peer: u64) -> Vec<bitcoin.Tx> {
+    let found: Vec<bitcoin.Tx> = []
+    for o in d.orphans.values_view() { if o.peers.contains(peer) && spends(o.tx, txid) { found.push(o.tx.clone()) } }
+    found
+}
+
+priv fn spends(tx: bitcoin.Tx, txid: bitcoin.Hash256) -> bool {
+    for input in tx.inputs { if input.prevout.txid == txid { return true } }
+    false
+}
+
+/// Notes that a transaction's outputs are there now, so its orphans can be tried again.
+pub fn Downloads.wake_children(mut d: Downloads, txid: bitcoin.Hash256) {
+    for o in d.orphans.values_view() {
+        if !spends(o.tx, txid) { continue }
+        let queued = false
+        for r in d.ready { if r.1 == o.wtxid { queued = true } }
+        if !queued { d.ready.push((o.peers[0], o.wtxid)) }
+    }
+}
+
+/// The next orphan to try again.
+pub fn Downloads.next_ready(mut d: Downloads) -> Option<(u64, bitcoin.Tx)> {
+    while !d.ready.is_empty() {
+        let (peer, wtxid) = d.ready.remove(0) ?? (0u64, bitcoin.Hash256.ZERO)
+        if d.orphans.get_view(wtxid) is .Some(o) { return .Some((peer, o.tx.clone())) }
+    }
+    .None
+}
+
+/// Follows a new block.
+pub fn Downloads.block_connected(mut d: Downloads, block: bitcoin.Block) {
+    let spent: Set<bitcoin.OutPoint> = Set.new()
+    for tx in block.txs {
+        let txid = tx.txid()
+        let wtxid = tx.wtxid()
+        d.mined.insert(txid)
+        if wtxid != txid { d.mined.insert(wtxid) }
+        d.forget(txid)
+        d.forget(wtxid)
+        if d.orphans.is_empty() { continue }
+        let _ = d.orphans.remove(wtxid)
+        for input in tx.inputs { let _ = spent.insert(input.prevout) }
+        d.wake_children(txid)
+    }
+    // These can't be valid any more.
+    for wtxid in d.orphans.keys() {
+        let lost = false
+        if d.orphans.get_view(wtxid) is .Some(o) { for input in o.tx.inputs { if spent.contains(input.prevout) { lost = true } } }
+        if lost { let _ = d.orphans.remove(wtxid) }
+    }
+}
+
+/// Who said that they have a transaction.
+pub fn Downloads.announcers(d: Downloads, hash: bitcoin.Hash256) -> Vec<u64> {
+    let peers: Vec<u64> = []
+    if d.wanted.get_view(hash) is .Some(w) { for a in w.announcers { peers.push(a.peer) } }
+    peers
+}
+
+pub fn Downloads.orphan(d: Downloads, wtxid: bitcoin.Hash256) -> Option<bitcoin.Tx> {
+    if d.orphans.get_view(wtxid) is .Some(o) { .Some(o.tx.clone()) } else { .None }
+}
+
+pub fn Downloads.drop_orphan(mut d: Downloads, wtxid: bitcoin.Hash256) { let _ = d.orphans.remove(wtxid) }

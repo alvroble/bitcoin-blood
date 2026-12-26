@@ -1,0 +1,422 @@
+/// Transactions that go from node to node.
+namespace p2p
+
+priv const INBOUND_INV_INTERVAL: i64 = 5 * SECOND
+priv const OUTBOUND_INV_INTERVAL: i64 = 2 * SECOND
+// How many transactions to announce at once: 14 per second, and more when many wait.
+priv const INV_TARGET: u64 = 70
+priv const INV_MAX: u64 = 1000
+priv const FEE_FILTER_INTERVAL: i64 = 10 * MIN_MS
+priv const FEE_FILTER_DELAY: u64 = 300_000
+priv const MAX_EXTRA_TXS: u64 = 100
+
+/// Whether we said to a peer that we take transactions from it.
+priv fn takes_txs(n: Node, i: u64) -> bool {
+    n.config.relay_txs && n.peers[i].kind != Kind.BlocksOnly && n.peers[i].kind != Kind.Feeler
+}
+
+/// A random time with this average, so that nobody can tell when we got something.
+priv fn random_delay(mut n: Node, average: i64) -> i64 {
+    (-(1.0 - n.random.unit()).ln() * average.to_f64()).to_i64()
+}
+
+priv fn wtxid_peers(n: Node) -> bool {
+    for p in n.peers { if p.is_ready && p.wtxid_relay { return true } }
+    false
+}
+
+/// Notes who to ask for a transaction, and when.
+priv fn want_tx(mut n: Node, peer: u64, hash: bitcoin.Hash256, by_witness: bool, now: Now) {
+    let .Some(i) = n.find(peer) else { return }
+    let first = n.peers[i].kind != Kind.Inbound
+    let delay = n.downloads.delay(peer, first, by_witness, wtxid_peers(n))
+    n.downloads.announced(peer, hash, by_witness, first, now.ms + delay)
+}
+
+/// Asks for the parents of a transaction that we don't have. Peers only have to know them by txid.
+priv fn want_parents(mut n: Node, peer: u64, tx: bitcoin.Tx, now: Now) {
+    let done: Vec<bitcoin.Hash256> = []
+    for input in tx.inputs {
+        let txid = input.prevout.txid
+        if done.contains(txid) { continue }
+        done.push(txid)
+        if !n.downloads.has(n.pool, txid, false, false) { want_tx(mut n, peer, txid, false, now) }
+    }
+}
+
+priv fn on_tx_announced(mut n: Node, i: u64, item: Inventory, now: Now) {
+    let by_witness = item.kind == INV_WTX
+    // Each peer has to use the kind that it chose.
+    if by_witness != n.peers[i].wtxid_relay { return }
+    n.peers[i].known_txs.insert(item.hash)
+    if n.is_syncing { return }
+    let peer = n.peers[i].id
+    if by_witness {
+        if n.downloads.orphan(item.hash) is .Some(tx) {
+            // This peer should have the parents too.
+            n.downloads.add_orphan(tx, item.hash, peer)
+            want_parents(mut n, peer, tx, now)
+            return
+        }
+    }
+    if !n.downloads.has(n.pool, item.hash, by_witness, true) { want_tx(mut n, peer, item.hash, by_witness, now) }
+}
+
+/// Keeps a transaction that isn't in the pool for a while, in case that a block has it.
+priv fn keep_extra(mut n: Node, tx: bitcoin.Tx) {
+    let item = (tx.wtxid(), tx.clone())
+    if n.extra.len() < MAX_EXTRA_TXS {
+        n.extra.push(item)
+        return
+    }
+    n.extra[n.next_extra] = item
+    n.next_extra = (n.next_extra + 1) % MAX_EXTRA_TXS
+}
+
+/// Takes what left the pool out of the statistics.
+priv fn note_removed(mut n: Node) {
+    let removed = n.pool.take_removed()
+    n.fees.left(removed)
+    for r in removed { keep_extra(mut n, r.tx) }
+}
+
+/// A transaction is in the pool now: tells everyone.
+priv fn entered(mut n: Node, tx: bitcoin.Tx, txid: bitcoin.Hash256, wtxid: bitcoin.Hash256) {
+    n.downloads.forget(txid)
+    n.downloads.forget(wtxid)
+    n.downloads.drop_orphan(wtxid)
+    n.downloads.wake_children(txid)
+    for i in 0..n.peers.len() { if n.peers[i].is_ready && n.peers[i].wants_txs { n.peers[i].to_announce.push(txid) } }
+}
+
+/// Tries to put a transaction in the pool and tells other nodes. For transactions that come from the user.
+pub fn Node.submit_tx(
+    mut n: Node,
+    tx: bitcoin.Tx,
+    now: Now,
+) -> mempool.Accepted needs { std.sys.Fs, secp.Native } fails { mempool.AcceptError } {
+    let done = try mempool.accept(mut n.pool, mut n.chain, tx, now.wall)
+    if done is .Ok(a) {
+        if !n.is_syncing { if n.pool.find(a.txid) is .Some(id) { n.fees.entered(n.pool.entry(id)) } }
+        entered(mut n, tx, a.txid, a.wtxid)
+    }
+    note_removed(mut n)
+    done?
+}
+
+/// Remembers not to ask again for a transaction that was refused.
+priv fn refused(
+    mut n: Node,
+    tx: bitcoin.Tx,
+    txid: bitcoin.Hash256,
+    wtxid: bitcoin.Hash256,
+    kind: mempool.RefusalKind,
+) {
+    n.downloads.forget(wtxid)
+    match kind {
+        // Someone took the witness away, and the real one is still welcome.
+        .WitnessStripped => return,
+        .Reconsiderable => n.downloads.too_cheap.insert(wtxid),
+        .InputsNotStandard => {
+            n.downloads.refused.insert(wtxid)
+            // The witness doesn't matter for this one.
+            n.downloads.refused.insert(txid)
+            n.downloads.forget(txid)
+        }
+        _ => n.downloads.refused.insert(wtxid),
+    }
+    n.downloads.drop_orphan(wtxid)
+    keep_extra(mut n, tx)
+}
+
+priv fn missing_parents(mut n: Node, i: u64, tx: bitcoin.Tx, txid: bitcoin.Hash256, wtxid: bitcoin.Hash256, now: Now) {
+    let cheap: Vec<bitcoin.Hash256> = []
+    for input in tx.inputs {
+        let parent = input.prevout.txid
+        if n.downloads.too_cheap.has(parent) && !cheap.contains(parent) { cheap.push(parent) }
+        // The child of something bad is bad. One cheap parent is fine, because the child can pay for it.
+        if n.downloads.refused.has(parent) || cheap.len() > 1 {
+            n.downloads.refused.insert(txid)
+            n.downloads.refused.insert(wtxid)
+            n.downloads.forget(txid)
+            n.downloads.forget(wtxid)
+            return
+        }
+    }
+    let peers = n.downloads.announcers(txid)
+    for peer in n.downloads.announcers(wtxid) { if !peers.contains(peer) { peers.push(peer) } }
+    let id = n.peers[i].id
+    if !peers.contains(id) { peers.push(id) }
+    n.downloads.forget(txid)
+    n.downloads.forget(wtxid)
+    for peer in peers {
+        n.downloads.add_orphan(tx, wtxid, peer)
+        want_parents(mut n, peer, tx, now)
+    }
+}
+
+/// Tries a parent that pays too little together with a child from the same peer.
+priv fn try_with_child(
+    mut n: Node,
+    peer: u64,
+    tx: bitcoin.Tx,
+    txid: bitcoin.Hash256,
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    for child in n.downloads.children_from(txid, peer) {
+        let hash = package_hash(tx, child)
+        if n.downloads.too_cheap.has(hash) { continue }
+        let txs = [tx.clone(), child.clone()]
+        let result = mempool.accept_package(mut n.pool, mut n.chain, txs, now.wall)?
+        if result.reason is .Some(_) { n.downloads.too_cheap.insert(hash) }
+        for k in 0..result.outcomes.len() {
+            match result.outcomes[k] {
+                .Accepted(a) => entered(mut n, txs[k], a.txid, a.wtxid),
+                .Refused(r) => {
+                    if r.kind != .MissingInputs { refused(mut n, txs[k], txs[k].txid(), txs[k].wtxid(), r.kind) }
+                }
+                _ => {}
+            }
+        }
+        note_removed(mut n)
+        return
+    }
+}
+
+priv fn package_hash(a: bitcoin.Tx, b: bitcoin.Tx) -> bitcoin.Hash256 {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(a.wtxid().bytes)
+    bytes.push_bytes(b.wtxid().bytes)
+    bitcoin.sha256d(bytes)
+}
+
+priv fn on_tx(
+    mut n: Node,
+    i: u64,
+    tx: bitcoin.Tx,
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    if !takes_txs(n, i) {
+        drop_peer(mut n, i, "sent a transaction that we said we don't want", now)
+        return
+    }
+    if n.is_syncing { return }
+    let peer = n.peers[i].id
+    let txid = tx.txid()
+    let wtxid = tx.wtxid()
+    n.peers[i].known_txs.insert(if n.peers[i].wtxid_relay { wtxid } else { txid })
+    n.downloads.answered(peer, txid)
+    if wtxid != txid { n.downloads.answered(peer, wtxid) }
+    if n.downloads.has(n.pool, wtxid, true, false) { return }
+    if n.downloads.too_cheap.has(wtxid) {
+        try_with_child(mut n, peer, tx, txid, now)?
+    } else {
+        match try n.submit_tx(tx, now) {
+            .Ok(_) => {}
+            .Err(.Chain(e)) => fail e,
+            .Err(.Refused(r)) => {
+                if r.kind == .MissingInputs {
+                    missing_parents(mut n, i, tx, txid, wtxid, now)
+                } else {
+                    refused(mut n, tx, txid, wtxid, r.kind)
+                    if r.kind == .Reconsiderable { try_with_child(mut n, peer, tx, txid, now)? }
+                }
+            }
+        }
+    }
+    retry_orphans(mut n, now)?
+}
+
+/// Tries the orphans whose parents came.
+priv fn retry_orphans(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    while n.downloads.next_ready() is .Some((_, tx)) {
+        match try n.submit_tx(tx, now) {
+            .Ok(_) => {}
+            .Err(.Chain(e)) => fail e,
+            .Err(.Refused(r)) => { if r.kind != .MissingInputs { refused(mut n, tx, tx.txid(), tx.wtxid(), r.kind) } }
+        }
+    }
+}
+
+/// Sends a transaction that a peer asked for, if it can know that we have it. Returns the size.
+priv fn serve_tx(mut n: Node, i: u64, item: Inventory, mut missing: Vec<Inventory>) -> u64 {
+    if n.peers[i].kind == Kind.BlocksOnly { return 0 }
+    let found: Option<bitcoin.Tx> = .None
+    if (if item.kind == INV_WTX { n.pool.find_wtxid(item.hash) } else { n.pool.find(item.hash) }) is .Some(id) {
+        // Otherwise anyone could ask when something reached us.
+        if n.pool.entry(id).sequence < n.peers[i].last_sequence { found = .Some(n.pool.entry(id).tx.clone()) }
+    }
+    if found is .None { found = n.last_block_txs.get_cloned(item.hash) }
+    let .Some(tx) = found else {
+        missing.push(item)
+        return 0
+    }
+    let bytes = tx.encode(if item.kind == INV_TX { .Strip } else { .Include })
+    let size = bytes.len()
+    send(mut n, i, "tx", bytes)
+    size
+}
+
+/// Follows the chain with everything that depends on it.
+priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let steps = n.chain.take_steps()
+    if steps.is_empty() { return }
+    // What was wrong may be right now.
+    n.downloads.refused.clear()
+    n.downloads.too_cheap.clear()
+    let back: Vec<bitcoin.Block> = []
+    for step in steps {
+        match step {
+            .Connected(at) => {
+                let height = height_of(n, at)
+                if n.is_syncing && n.pool.len() == 0 {
+                    n.fees.block_connected(height, [])
+                    continue
+                }
+                let block = n.chain.read_block(at)?
+                n.pool.block_connected(block, now.wall)
+                let removed = n.pool.take_removed()
+                n.fees.left(removed)
+                n.fees.block_connected(height, removed)
+                n.downloads.block_connected(block)
+                n.last_block_txs.clear()
+                for tx in block.txs {
+                    n.last_block_txs.insert(tx.txid(), tx.clone())
+                    n.last_block_txs.insert(tx.wtxid(), tx.clone())
+                }
+            }
+            .Disconnected(at) => {
+                n.downloads.mined.clear()
+                n.last_block_txs.clear()
+                if !n.is_syncing { back.push(n.chain.read_block(at)?) }
+            }
+        }
+    }
+    if !back.is_empty() {
+        let txs: Vec<bitcoin.Tx> = []
+        for k in 0..back.len() { for tx in back[back.len() - 1 - k].txs { txs.push(tx.clone()) } }
+        mempool.reorganize(mut n.pool, mut n.chain, txs, now.wall)?
+        note_removed(mut n)
+    }
+    retry_orphans(mut n, now)?
+}
+
+/// Asks for transactions, and tells peers about ours and what they have to pay.
+priv fn tick_txs(mut n: Node, now: Now) {
+    let asks = n.downloads.due(n.pool, now.ms)
+    for i in 0..n.peers.len() {
+        if !n.peers[i].is_ready { continue }
+        let list: Vec<Inventory> = []
+        for ask in asks {
+            if ask.peer != n.peers[i].id { continue }
+            list.push(Inventory { kind: if ask.by_witness { INV_WTX } else { INV_TX | INV_WITNESS }, hash: ask.hash })
+            if list.len() == INV_MAX {
+                send(mut n, i, "getdata", encode_inventory(list))
+                list = []
+            }
+        }
+        if !list.is_empty() { send(mut n, i, "getdata", encode_inventory(list)) }
+        send_fee_filter(mut n, i, now)
+        if !n.peers[i].wants_txs || now.ms < n.peers[i].next_inv { continue }
+        if n.peers[i].kind == Kind.Inbound {
+            if now.ms >= n.next_inbound_inv { n.next_inbound_inv = now.ms + random_delay(mut n, INBOUND_INV_INTERVAL) }
+            n.peers[i].next_inv = n.next_inbound_inv
+        } else {
+            n.peers[i].next_inv = now.ms + random_delay(mut n, OUTBOUND_INV_INTERVAL)
+        }
+        announce_txs(mut n, i)
+    }
+}
+
+/// Where a transaction goes in an announcement.
+priv struct Place {
+    priv rate: mempool.Rate
+    priv cluster: u32
+    priv position: u64
+    priv txid: bitcoin.Hash256
+    priv hash: bitcoin.Hash256
+}
+
+priv fn place_of(n: Node, id: u32, hash: bitcoin.Hash256) -> Place {
+    let cluster = n.pool.cluster_of(id)
+    let position: u64 = 0
+    while cluster.order[position] != id { position += 1 }
+    let end: u64 = 0
+    let rate = mempool.Rate.ZERO
+    for chunk in cluster.chunks {
+        rate = chunk.rate
+        end += chunk.count
+        if position < end { break }
+    }
+    Place { rate, cluster: cluster.order[0], position, txid: n.pool.entry(id).txid, hash }
+}
+
+/// Announces the best transactions that a peer doesn't know. The order says nothing about when they came.
+priv fn announce_txs(mut n: Node, i: u64) {
+    let waiting = std.mem.replace(mut n.peers[i].to_announce, [])
+    let places: Vec<Place> = []
+    for txid in waiting {
+        let .Some(id) = n.pool.find(txid) else { continue }
+        let hash = if n.peers[i].wtxid_relay { n.pool.entry(id).wtxid } else { txid }
+        if n.peers[i].known_txs.has(hash) { continue }
+        if n.pool.entry(id).fee < mempool.fee_at(n.peers[i].fee_filter, n.pool.entry(id).vsize()) { continue }
+        places.push(place_of(n, id, hash))
+    }
+    places.sort_by { a, b =>
+        let by_rate = b.rate.compare(a.rate)
+        if by_rate != .Equal { by_rate } else if a.cluster != b.cluster { a.cluster.cmp(b.cluster) } else { a.position.cmp(b.position) }
+    }
+    let count = std.num.min(INV_MAX, INV_TARGET + places.len() / 1000 * 5)
+    let kind = if n.peers[i].wtxid_relay { INV_WTX } else { INV_TX }
+    let list: Vec<Inventory> = []
+    for place in places {
+        if list.len() < count {
+            list.push(Inventory { kind, hash: place.hash })
+            n.peers[i].known_txs.insert(place.hash)
+        } else {
+            n.peers[i].to_announce.push(place.txid)
+        }
+    }
+    if !list.is_empty() { send(mut n, i, "inv", encode_inventory(list)) }
+    n.peers[i].last_sequence = n.pool.sequence()
+}
+
+/// Rounds a rate to one of a few values, so that it doesn't tell this node from others.
+priv fn round_rate(mut n: Node, rate: i64) -> i64 {
+    let before = 0.0
+    let next = (mempool.MIN_RELAY_RATE / 2).to_f64()
+    while next <= 10_000_000.0 && next < rate.to_f64() {
+        before = next
+        next = next * 1.1
+    }
+    if rate > 0 && (next > 10_000_000.0 || n.random.below(3) != 0) { before.to_i64() } else { next.to_i64() }
+}
+
+priv fn send_fee_filter(mut n: Node, i: u64, now: Now) {
+    if !takes_txs(n, i) || n.peers[i].version < FEE_FILTER_VERSION { return }
+    let rate = n.pool.floor(now.wall)
+    if n.is_syncing {
+        rate = bitcoin.MAX_MONEY
+    } else if n.peers[i].fee_sent == round_top() {
+        // Now we do want them.
+        n.peers[i].next_fee_filter = 0
+    }
+    let sent = n.peers[i].fee_sent
+    if now.ms >= n.peers[i].next_fee_filter {
+        let shown = std.num.max(round_rate(mut n, rate), mempool.MIN_RELAY_RATE)
+        if shown != sent {
+            send(mut n, i, "feefilter", encode_nonce(shown.cast_unsigned()))
+            n.peers[i].fee_sent = shown
+        }
+        n.peers[i].next_fee_filter = now.ms + random_delay(mut n, FEE_FILTER_INTERVAL)
+    } else if now.ms + FEE_FILTER_DELAY.to_i64() < n.peers[i].next_fee_filter && (rate < 3 * sent / 4 || rate > 4 * sent / 3) {
+        n.peers[i].next_fee_filter = now.ms + n.random.below(FEE_FILTER_DELAY).to_i64()
+    }
+}
+
+/// What `round_rate` gives while we want nothing.
+priv fn round_top() -> i64 {
+    let top = (mempool.MIN_RELAY_RATE / 2).to_f64()
+    while top * 1.1 <= 10_000_000.0 { top = top * 1.1 }
+    top.to_i64()
+}

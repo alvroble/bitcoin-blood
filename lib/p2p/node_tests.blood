@@ -2,6 +2,13 @@
 /// makes up to misbehave.
 namespace p2p
 
+/// Pays to the hash of a script that is just `OP_TRUE`. Unlike the script itself, it's standard.
+priv fn anyone_can_spend() -> Vec<u8> {
+    let script: Vec<u8> = [0, 32]
+    for b in std.crypto.sha256([0x51u8]) { script.push(b) }
+    script
+}
+
 /// Mines a regtest block with just a coinbase. `tag` makes blocks at the same height differ.
 priv fn mine(parent: bitcoin.BlockHeader, height: u32, tag: u8, value: i64) -> bitcoin.Block {
     let script_sig = chain.height_push(height)
@@ -10,7 +17,7 @@ priv fn mine(parent: bitcoin.BlockHeader, height: u32, tag: u8, value: i64) -> b
     let coinbase = bitcoin.Tx {
         version: 1
         inputs: [bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig }]
-        outputs: [bitcoin.TxOut { value, script_pubkey: [0x51] }]
+        outputs: [bitcoin.TxOut { value, script_pubkey: anyone_can_spend() }]
         lock_time: 0
     }
     let header = bitcoin.BlockHeader {

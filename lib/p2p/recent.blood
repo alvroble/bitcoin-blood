@@ -1,0 +1,31 @@
+namespace p2p
+
+/// Hashes seen lately. Remembers at least the last `limit`, and at most twice as many.
+pub struct Recent {
+    priv limit: u64
+    priv new: std.SecureMap<bitcoin.Hash256, ()>
+    priv old: std.SecureMap<bitcoin.Hash256, ()>
+}
+
+pub fn Recent.new(limit: u64, key: std.crypto.SipKey) -> Recent {
+    Recent {
+        limit
+        new: std.SecureMap.with_key<bitcoin.Hash256, ()>(key)
+        old: std.SecureMap.with_key<bitcoin.Hash256, ()>(key)
+    }
+}
+
+pub fn Recent.insert(mut r: Recent, hash: bitcoin.Hash256) {
+    if r.new.len() >= r.limit {
+        r.old.clear()
+        std.mem.swap(mut r.old, mut r.new)
+    }
+    r.new.insert(hash, ())
+}
+
+pub fn Recent.has(r: Recent, hash: bitcoin.Hash256) -> bool { r.new.contains(hash) || r.old.contains(hash) }
+
+pub fn Recent.clear(mut r: Recent) {
+    r.new.clear()
+    r.old.clear()
+}

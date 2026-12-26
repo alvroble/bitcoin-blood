@@ -1,0 +1,181 @@
+/// New blocks as compact blocks: whom to get them from, and what to do when something is missing.
+namespace p2p
+
+priv const MAX_FAST_PEERS: u64 = 3
+priv const MAX_SAME_BLOCK: u64 = 3
+// Older blocks go whole, because nobody has their transactions any more.
+priv const MAX_COMPACT_DEPTH: u32 = 5
+priv const MAX_BLOCK_TXS_DEPTH: u32 = 10
+
+/// Whether our tip is so new that the next block must be too.
+priv fn is_tip_recent(n: Node, now: Now) -> bool {
+    n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64() > now.wall - 20 * n.chain.params.pow_spacing
+}
+
+/// Asks the peers that give us blocks first to send the next ones without asking.
+priv fn prefer_fast(mut n: Node, id: u64) {
+    if !n.config.relay_txs { return }
+    let .Some(i) = n.find(id) else { return }
+    if !n.peers[i].gives_compact { return }
+    if n.fast_peers.contains(id) {
+        n.fast_peers.retain { other => other != id }
+        n.fast_peers.push(id)
+        return
+    }
+    if n.fast_peers.len() >= MAX_FAST_PEERS {
+        // Keep one that we chose ourselves, because strangers could all be the same person.
+        let chosen: Vec<u64> = []
+        for other in n.fast_peers { if n.find(other) is .Some(k) { if n.peers[k].kind != Kind.Inbound { chosen.push(other) } } }
+        if n.peers[i].kind == Kind.Inbound && chosen.len() == 1 && n.fast_peers[0] == chosen[0] { n.fast_peers.swap(0, 1) }
+        let old = n.fast_peers.remove(0) ?? id
+        if n.find(old) is .Some(k) { send(mut n, k, "sendcmpct", encode_send_compact(false)) }
+    }
+    send(mut n, i, "sendcmpct", encode_send_compact(true))
+    n.fast_peers.push(id)
+}
+
+/// Sends a block that follows our tip to the peers that want it at once. Only its proof of work and its
+/// own rules are checked, which is what BIP152 asks for.
+priv fn send_at_once(mut n: Node, at: u32, block: bitcoin.Block) {
+    let parent = n.chain.index.entries[at.to_u64()].parent
+    if n.is_syncing || parent != n.chain.tip() { return }
+    let payload: Option<std.bytes.Bytes> = .None
+    for i in 0..n.peers.len() {
+        if !n.peers[i].is_ready || !n.peers[i].wants_compact || peer_has(n, i, at) || !peer_has(n, i, parent) { continue }
+        let bytes = payload ?? encode_compact(CompactBlock.of(block, n.random.next()))
+        send(mut n, i, "cmpctblock", bytes.clone())
+        payload = .Some(bytes)
+        n.peers[i].best_sent = .Some(at)
+    }
+}
+
+/// Notes that a peer is sending a block.
+priv fn expect_block(mut n: Node, i: u64, at: u32, now: Now) {
+    if n.peers[i].in_flight.contains(at) { return }
+    if n.peers[i].in_flight.is_empty() { n.peers[i].downloading_since = now.ms }
+    n.peers[i].in_flight.push(at)
+    if n.in_flight.lookup(at) is .None { n.in_flight.insert(at, n.peers[i].id) }
+}
+
+priv fn ask_whole(mut n: Node, i: u64, at: u32, now: Now) {
+    expect_block(mut n, i, at, now)
+    let hash = n.chain.index.entries[at.to_u64()].hash
+    send(mut n, i, "getdata", encode_inventory([Inventory { kind: INV_BLOCK | INV_WITNESS, hash }]))
+}
+
+priv fn on_compact(
+    mut n: Node,
+    i: u64,
+    c: CompactBlock,
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let .Some(parent) = n.chain.index.find(c.header.prev_block) else {
+        if !n.is_syncing { let _ = ask_headers_after(mut n, i, n.best_header, now) }
+        return
+    }
+    let hash = c.header.hash()
+    let was_known = n.chain.index.find(hash) is .Some(_)
+    let work = work_of(n, parent).wrapping_add(bitcoin.block_work(c.header.bits))
+    if !was_known && work < needed_work(n) { return }
+    let at = match try n.chain.submit_header(c.header, now.wall) {
+        .Ok(at) => at,
+        .Err(.Invalid(why)) => {
+            if why != chain.Invalid.Rule(.TimeTooNew) { punish(mut n, i, "invalid header: ${why.reason()}", now) }
+            return
+        }
+        .Err(e) => fail e,
+    }
+    if work_of(n, at) > work_of(n, n.best_header) { n.best_header = at }
+    if !was_known && work > work_of(n, n.chain.tip()) { n.peers[i].last_news = now.ms }
+    note_known(mut n, i, at)
+    if n.chain.index.entries[at.to_u64()].data is .Some(_) { return }
+
+    let requested = n.peers[i].in_flight.contains(at)
+    let is_near = height_of(n, at) <= n.chain.height() + 2
+    if work <= work_of(n, n.chain.tip()) || !is_near {
+        // It isn't next, so there's no hurry, and the pool doesn't help.
+        if requested { ask_whole(mut n, i, at, now) }
+        return
+    }
+    let holders: u64 = 0
+    for p in n.peers { if p.in_flight.contains(at) { holders += 1 } }
+    if holders == 0 && !is_tip_recent(n, now) { return }
+    if n.peers[i].partial is .Some(p) { if p.at == at { return } }
+    if !requested {
+        if holders >= MAX_SAME_BLOCK || n.peers[i].in_flight.len() >= MAX_IN_FLIGHT { return }
+        // Someone else is sending it. Ask again only peers that proved to be fast, and leave the last place
+        // to one that we chose.
+        if holders > 0 && !n.fast_peers.contains(n.peers[i].id) { return }
+        if holders == MAX_SAME_BLOCK - 1 && n.peers[i].kind == Kind.Inbound { return }
+    }
+    let made = try Partial.new(c, at, n.pool, n.extra)
+    if made is .Err(e) {
+        if e == PartialError.Bad { punish(mut n, i, "impossible compact block", now) } else { ask_whole(mut n, i, at, now) }
+        return
+    }
+    let .Ok(p) = made else { return }
+    let missing = p.missing()
+    if missing.is_empty() {
+        finish_partial(mut n, i, p, [], now)?
+        return
+    }
+    expect_block(mut n, i, at, now)
+    n.peers[i].partial = .Some(p)
+    send(mut n, i, "getblocktxn", encode_getblocktxn(hash, missing))
+}
+
+priv fn finish_partial(
+    mut n: Node,
+    i: u64,
+    p: Partial,
+    given: [bitcoin.Tx],
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    match try p.fill(given) {
+        .Ok(block) => take_block(mut n, i, block, true, now)?,
+        .Err(.Bad) => punish(mut n, i, "wrong transactions for a compact block", now),
+        .Err(.Unlucky) => ask_whole(mut n, i, p.at, now),
+    }
+}
+
+priv fn on_block_txs(
+    mut n: Node,
+    i: u64,
+    hash: bitcoin.Hash256,
+    txs: [bitcoin.Tx],
+    now: Now,
+) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let .Some(at) = n.chain.index.find(hash) else { return }
+    let .Some(p) = std.mem.replace(mut n.peers[i].partial, .None) else { return }
+    if p.at != at {
+        n.peers[i].partial = .Some(p)
+        return
+    }
+    finish_partial(mut n, i, p, txs, now)?
+}
+
+priv fn on_get_block_txs(
+    mut n: Node,
+    i: u64,
+    hash: bitcoin.Hash256,
+    places: [u64],
+    now: Now,
+) needs { std.sys.Fs } fails { chain.ChainError } {
+    let .Some(at) = n.chain.index.find(hash) else { return }
+    if n.chain.index.entries[at.to_u64()].data is .None { return }
+    if height_of(n, at) + MAX_BLOCK_TXS_DEPTH < n.chain.height() {
+        // Whoever needs this isn't following the tip.
+        n.peers[i].requests.push(Inventory { kind: INV_BLOCK | INV_WITNESS, hash })
+        return
+    }
+    let block = n.chain.read_block(at)?
+    let txs: Vec<bitcoin.Tx> = []
+    for place in places {
+        if place >= block.txs.len() {
+            punish(mut n, i, "asked for a transaction that isn't in the block", now)
+            return
+        }
+        txs.push(block.txs[place].clone())
+    }
+    send(mut n, i, "blocktxn", encode_blocktxn(hash, txs))
+}
