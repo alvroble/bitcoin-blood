@@ -1,0 +1,388 @@
+namespace descriptor
+
+/// Why a text isn't a descriptor, in Bitcoin Core's words.
+pub struct BadDescriptor {
+    pub why: str
+}
+
+priv fn bad(move why: str) -> BadDescriptor { BadDescriptor { why } }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Pk
+    Pkh
+    Wpkh
+    Combo
+    Multi
+    MultiA
+    Sh
+    Wsh
+    Tr
+    RawTr
+    Raw
+    Addr
+    /// A key that a wallet keeps without any script.
+    Unused
+}
+
+/// The kinds of address that a wallet can ask for.
+@derive(Copy, Eq)
+pub enum OutputType {
+    Legacy
+    P2shSegwit
+    Bech32
+    Bech32m
+}
+
+pub fn OutputType.to_text(t: OutputType) -> str {
+    match t {
+        .Legacy => "legacy",
+        .P2shSegwit => "p2sh-segwit",
+        .Bech32 => "bech32",
+        .Bech32m => "bech32m",
+    }
+}
+
+pub fn OutputType.parse(text: str) -> Option<OutputType> {
+    for t in [OutputType.Legacy, .P2shSegwit, .Bech32, .Bech32m] { if t.to_text() == text { return .Some(t) } }
+    .None
+}
+
+/// A descriptor, or a part of one.
+@derive(Eq)
+pub struct Node {
+    pub kind: Kind
+    pub keys: Vec<KeyExpr>
+    pub children: Vec<Node>
+    /// How deep each child is in the tree of `tr()`.
+    pub depths: Vec<u8>
+    /// How many signatures a multisig needs.
+    pub needed: u64
+    pub sorted: bool
+    /// It's inside `tr()`, where keys have 32 bytes.
+    pub xonly: bool
+    /// The script of `raw()` and `addr()`.
+    pub script: Vec<u8>
+}
+
+pub fn Node.new(kind: Kind) -> Node { Node { kind, keys: [], children: [], depths: [], needed: 0, sorted: false, xonly: false, script: [] } }
+
+priv fn name_of(n: Node) -> str {
+    match n.kind {
+        .Pk => "pk",
+        .Pkh => "pkh",
+        .Wpkh => "wpkh",
+        .Combo => "combo",
+        .Multi => if n.sorted { "sortedmulti" } else { "multi" },
+        .MultiA => if n.sorted { "sortedmulti_a" } else { "multi_a" },
+        .Sh => "sh",
+        .Wsh => "wsh",
+        .Tr => "tr",
+        .RawTr => "rawtr",
+        .Raw => "raw",
+        .Addr => "addr",
+        .Unused => "unused",
+    }
+}
+
+pub fn Node.to_text(n: Node, form: Form, network: bitcoin.Network) -> Option<str> {
+    let parts: Vec<str> = []
+    match n.kind {
+        .Raw => parts.push(std.enc.hex_str(n.script)),
+        .Addr => parts.push(address.address_of(n.script, network) ?? ""),
+        .Multi | .MultiA => parts.push("${n.needed}"),
+        _ => {}
+    }
+    for k in n.keys { parts.push(k.to_text(form, network)?) }
+    if n.kind != .Tr {
+        for c in n.children { parts.push(c.to_text(form, network)?) }
+    } else if !n.children.is_empty() {
+        let tree = ""
+        // For each level, whether we're on its right side.
+        let path: Vec<bool> = []
+        for k in 0..n.children.len() {
+            if k > 0 { tree.push(",") }
+            while path.len() <= n.depths[k].to_u64() {
+                if !path.is_empty() { tree.push("{") }
+                path.push(false)
+            }
+            tree.push(n.children[k].to_text(form, network)?)
+            while !path.is_empty() && path[path.len() - 1] {
+                if path.len() > 1 { tree.push("}") }
+                let _ = try path.pop()
+            }
+            if !path.is_empty() { path[path.len() - 1] = true }
+        }
+        parts.push(tree)
+    }
+    let out = "${name_of(n)}("
+    for k in 0..parts.len() {
+        if k > 0 { out.push(",") }
+        out.push(parts[k])
+    }
+    out.push(")")
+    .Some(out)
+}
+
+/// The descriptor with its checksum. `.None` only if [[Form.Normalized]] needs keys that aren't there.
+pub fn Node.text(n: Node, form: Form, network: bitcoin.Network) -> Option<str> { .Some(with_checksum(n.to_text(form, network)?)) }
+
+/// Every key, in the order of the text.
+pub fn Node.key_list(n: Node) -> Vec<KeyExpr> {
+    let out: Vec<KeyExpr> = []
+    for k in n.keys { out.push(k.clone()) }
+    for c in n.children { for k in c.key_list() { out.push(k.clone()) } }
+    out
+}
+
+pub fn Node.is_range(n: Node) -> bool {
+    for k in n.key_list() { if k.is_range() { return true } }
+    false
+}
+
+/// Whether we know what it takes to spend from it.
+pub fn Node.is_solvable(n: Node) -> bool { n.kind != .Raw && n.kind != .Addr }
+
+/// Whether some of the secret keys are there.
+pub fn Node.has_secrets(n: Node) -> bool {
+    for k in n.key_list() { if k.has_secret() { return true } }
+    false
+}
+
+pub fn Node.has_all_secrets(n: Node) -> bool {
+    let list = n.key_list()
+    for k in list { if !k.has_secret() { return false } }
+    !list.is_empty()
+}
+
+pub fn Node.can_expand(n: Node) -> bool {
+    for k in n.key_list() { if k.root is .Some(_) && k.parent is .None && k.derived.is_empty() { return false } }
+    true
+}
+
+/// Whether each place of the range is one script and not several.
+pub fn Node.is_single(n: Node) -> bool { n.kind != .Combo }
+
+priv fn type_of_script(s: [u8]) -> Option<OutputType> {
+    match signer.shape_of(s) {
+        .KeyHash(_) | .ScriptHash(_) => .Some(.Legacy),
+        .WitnessKeyHash(_) | .WitnessScriptHash(_) => .Some(.Bech32),
+        .Taproot(_) => .Some(.Bech32m),
+        _ => .None,
+    }
+}
+
+pub fn Node.output_type(n: Node) -> Option<OutputType> {
+    match n.kind {
+        .Pkh => .Some(.Legacy),
+        .Wpkh | .Wsh => .Some(.Bech32),
+        .Sh => if n.children[0].output_type() == .Some(.Bech32) { .Some(.P2shSegwit) } else { .Some(.Legacy) },
+        .Tr | .RawTr => .Some(.Bech32m),
+        .Raw | .Addr => type_of_script(n.script),
+        _ => .None,
+    }
+}
+
+/// The instruction that puts a number from 1 to 999 on the stack.
+priv fn number(n: u64) -> Vec<u8> {
+    if n <= 16 { return [0x50 + n.to_u8()] }
+    if n < 128 { return [1, n.to_u8()] }
+    [2, n.to_u8(), (n >> 8).to_u8()]
+}
+
+/// The scripts of one place, with the keys and scripts that they need put in `p`. `.None` if it needs secret
+/// keys that aren't there.
+pub fn Node.expand(n: Node, place: u32, mut p: signer.Provider) -> Option<Vec<Vec<u8>>> needs { secp.Native } {
+    let list: Vec<Vec<u8>> = []
+    let known: Vec<signer.KnownKey> = []
+    for k in n.keys {
+        let one = k.at(place)?
+        list.push(one.key.clone())
+        known.push(one)
+    }
+    let inner: Vec<Vec<u8>> = []
+    for c in n.children {
+        let scripts = c.expand(place, mut p)?
+        inner.push(scripts[0].clone())
+    }
+    for one in known { p.add_key(one.clone()) }
+    match n.kind {
+        .Raw | .Addr => .Some([n.script.clone()]),
+        .Unused => .Some([]),
+        .Pk => {
+            let key = if n.xonly { list[0][1..33].to_vec() } else { list[0].clone() }
+            .Some([signer.join([[key.len().to_u8()], key, [script.OP_CHECKSIG]])])
+        }
+        .Pkh => .Some([signer.pay_to_key_hash(bitcoin.hash160(list[0]))]),
+        .Wpkh => .Some([signer.join([[0, 20], bitcoin.hash160(list[0])])]),
+        .Combo => {
+            let hash = bitcoin.hash160(list[0])
+            let out: Vec<Vec<u8>> = [signer.join([[list[0].len().to_u8()], list[0], [script.OP_CHECKSIG]]), signer.pay_to_key_hash(hash)]
+            if list[0].len() == 33 {
+                let witness = signer.join([[0, 20], hash])
+                out.push(witness.clone())
+                out.push(signer.pay_to_script(witness))
+                p.add_script(witness)
+            }
+            .Some(out)
+        }
+        .Multi => {
+            if n.sorted { list.sort_by { a, b => std.bytes.cmp(a, b) } }
+            let out = number(n.needed)
+            for k in list {
+                out.push(k.len().to_u8())
+                out.append_copy(k)
+            }
+            out.append_copy(number(list.len()))
+            out.push(script.OP_CHECKMULTISIG)
+            .Some([out])
+        }
+        .MultiA => {
+            if n.sorted { list.sort_by { a, b => std.bytes.cmp(a[1..33], b[1..33]) } }
+            let out: Vec<u8> = []
+            for k in 0..list.len() {
+                out.push(32)
+                out.append_copy(list[k][1..33].to_vec())
+                out.push(if k == 0 { script.OP_CHECKSIG } else { script.OP_CHECKSIGADD })
+            }
+            out.append_copy(number(n.needed))
+            out.push(script.OP_NUMEQUAL)
+            .Some([out])
+        }
+        .Sh => {
+            p.add_script(inner[0].clone())
+            .Some([signer.pay_to_script(inner[0])])
+        }
+        .Wsh => {
+            p.add_script(inner[0].clone())
+            .Some([signer.pay_to_witness_script(inner[0])])
+        }
+        .RawTr => .Some([signer.join([[0x51, 32], list[0][1..33]])]),
+        .Tr => {
+            let leaves: Vec<(u8, u8, Vec<u8>)> = []
+            for k in 0..inner.len() { leaves.push((n.depths[k], 0xc0, inner[k].clone())) }
+            let tree = signer.Tree.new(list[0][1..33], leaves)?
+            let out = signer.join([[0x51, 32], tree.output])
+            p.trees.push(tree)
+            .Some([out])
+        }
+    }
+}
+
+/// Forgets the secret keys. The places from `from` to `to` can still be expanded.
+pub fn Node.lock(mut n: Node, from: u32, to: u32) needs { secp.Native } {
+    for i in 0..n.keys.len() { n.keys[i].lock(from, to) }
+    for i in 0..n.children.len() { n.children[i].lock(from, to) }
+}
+
+/// Puts back the secret keys. `secrets` has them with the start of their descriptor's key: the public key.
+pub fn Node.unlock(mut n: Node, secrets: [(Vec<u8>, [u8; 32])]) needs { secp.Native } {
+    for i in 0..n.keys.len() {
+        for s in secrets {
+            if n.keys[i].root is .Some(r) {
+                if r.key == s.0 {
+                    let full = r.clone()
+                    full.secret = .Some(s.1)
+                    n.keys[i].root = .Some(full)
+                    n.keys[i].parent = .None
+                    n.keys[i].prepare()
+                }
+            } else if n.keys[i].key == s.0 || (n.keys[i].xonly && n.keys[i].key[1..33] == s.0[1..33]) {
+                n.keys[i].secret = .Some(s.1)
+            }
+        }
+    }
+    for i in 0..n.children.len() { n.children[i].unlock(secrets) }
+}
+
+/// The secret keys as they're written, each with its public key.
+pub fn Node.secrets(n: Node) -> Vec<(Vec<u8>, [u8; 32])> {
+    let out: Vec<(Vec<u8>, [u8; 32])> = []
+    for k in n.key_list() {
+        let one: Option<(Vec<u8>, [u8; 32])> = .None
+        if k.root is .Some(r) { if r.secret is .Some(s) { one = .Some((r.key.clone(), s)) } }
+        if k.secret is .Some(s) { one = .Some((k.key.clone(), s)) }
+        let .Some(pair) = one else { continue }
+        let is_new = true
+        for other in out { if other.0 == pair.0 { is_new = false } }
+        if is_new { out.push(pair) }
+    }
+    out
+}
+
+/// Uses what another reading of the same descriptor saved of its keys, without the secrets.
+pub fn Node.restore(mut n: Node, saved: [KeyExpr]) needs { secp.Native } {
+    for i in 0..n.keys.len() {
+        for s in saved {
+            if s.index != n.keys[i].index { continue }
+            n.keys[i].derived = s.derived.clone()
+            if n.keys[i].parent is .None { n.keys[i].parent = s.parent.clone() }
+            if n.keys[i].hardened is .None { n.keys[i].hardened = s.hardened.clone() }
+            n.keys[i].prepare()
+        }
+    }
+    for i in 0..n.children.len() { n.children[i].restore(saved) }
+}
+
+// Sizes, to know what an input will weigh before it's signed.
+
+pub fn Node.script_size(n: Node) -> Option<u64> {
+    match n.kind {
+        .Raw | .Addr => .Some(n.script.len()),
+        .Pk => .Some(if n.xonly { 34 } else { n.keys[0].size() + 2 }),
+        .Pkh => .Some(25),
+        .Wpkh => .Some(22),
+        .Multi => {
+            let total = 1 + number(n.keys.len()).len() + number(n.needed).len()
+            for k in n.keys { total += 1 + k.size() }
+            .Some(total)
+        }
+        .MultiA => .Some(34 * n.keys.len() + number(n.needed).len() + 1),
+        .Sh => .Some(23),
+        .Wsh | .Tr | .RawTr => .Some(34),
+        .Combo | .Unused => .None,
+    }
+}
+
+priv fn Node.unlock_size(n: Node, max_sig: bool) -> Option<u64> {
+    let sig: u64 = if max_sig { 72 } else { 71 }
+    match n.kind {
+        .Pk => .Some(if n.xonly { 66 } else { 1 + sig }),
+        .Pkh => .Some(1 + sig + 1 + n.keys[0].size()),
+        .Wpkh => .Some(1 + sig + 1 + 33),
+        .Multi => .Some(1 + (1 + sig) * n.needed),
+        .MultiA => .Some(66 * n.needed + n.keys.len() - n.needed),
+        .Wsh => {
+            let size = n.children[0].script_size()?
+            .Some(bitcoin.size_len(size) + size + n.children[0].unlock_size(max_sig)?)
+        }
+        _ => .None,
+    }
+}
+
+/// The most that the scripts of an input can weigh, without the lengths in front.
+pub fn Node.unlock_weight(n: Node, max_sig: bool) -> Option<u64> {
+    match n.kind {
+        .Pk | .Pkh | .Multi => .Some(n.unlock_size(max_sig)? * 4),
+        .Wpkh | .Wsh => n.unlock_size(max_sig),
+        .Sh => {
+            let under = (1 + n.children[0].script_size()?) * 4
+            let size = n.children[0].unlock_size(max_sig)?
+            .Some(under + if n.output_type() == .Some(.P2shSegwit) { size } else { size * 4 })
+        }
+        .Tr | .RawTr => .Some(66),
+        _ => .None,
+    }
+}
+
+/// How many pieces the scripts of an input have.
+pub fn Node.unlock_count(n: Node) -> Option<u64> {
+    match n.kind {
+        .Pk | .Tr | .RawTr => .Some(1),
+        .Pkh | .Wpkh => .Some(2),
+        .Multi => .Some(1 + n.needed),
+        .MultiA => .Some(n.keys.len()),
+        .Sh | .Wsh => .Some(1 + n.children[0].unlock_count()?),
+        _ => .None,
+    }
+}

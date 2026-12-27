@@ -56,13 +56,13 @@ priv fn follow(mut p: Pool, mut e: Estimator, mut c: chain.Chain, now: i64) need
                 e.left(removed)
                 e.block_connected(c.index.entries[at.to_u64()].height, removed)
             }
-            .Disconnected(at) => back.push(c.read_block(at)?),
+            .Disconnected(at) | .Forgotten(at) => back.push(c.read_block(at)?),
         }
     }
     if back.is_empty() { return }
     let txs: Vec<bitcoin.Tx> = []
     for k in 0..back.len() { for tx in back[back.len() - 1 - k].txs { txs.push(tx.clone()) } }
-    reorganize(mut p, mut c, txs, now)?
+    reorganize(mut p, mut c, txs, 0, now)?
     e.left(p.take_removed())
 }
 

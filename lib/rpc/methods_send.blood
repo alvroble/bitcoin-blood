@@ -1,0 +1,662 @@
+/// Making, signing and sending transactions with a wallet.
+namespace rpc
+
+// A tip older than this means that we're behind.
+priv const CURRENT_AGE: i64 = 8 * 3600
+priv const LONGEST_TARGET: u64 = 1008
+priv const MIN_INPUT_WEIGHT: i64 = 165
+priv const MAX_STANDARD_WEIGHT: i64 = 400_000
+/// Version 3 transactions can't be big (BIP431).
+priv const MAX_V3_WEIGHT: i64 = 40_000
+priv const MAX_V3_CHILD_WEIGHT: i64 = 4000
+
+/// What the pool takes now.
+priv fn market(mut n: p2p.Node, now: p2p.Now) -> wallet.Market {
+    let long: Option<i64> = .None
+    if n.fees.estimate(LONGEST_TARGET, false) is .Some(e) { long = .Some(e.rate) }
+    let tip = n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64()
+    let relay_rate = n.pool.policy.min_relay_rate
+    wallet.Market { floor: n.pool.floor(now.wall), relay_rate, long_estimate: long, is_current: tip >= now.wall - CURRENT_AGE }
+}
+
+/// What someone says about the fee: a target and a mode, or a rate.
+priv struct FeeWish {
+    priv target: Json = .Null
+    priv mode: Json = .Null
+    priv rate: Json = .Null
+    /// Use the rate even if it's below the least that the wallet uses.
+    priv force: bool = false
+}
+
+priv fn set_fee(mut plan: wallet.Plan, v: Service, mut n: p2p.Node, w: wallet.Wallet, wish: FeeWish, now: p2p.Now) fails { Problem } {
+    let mode = if wish.mode.is_null() { "unset" } else { std.text.ascii_lower_str(as_text(wish.mode)?) }
+    if !wish.rate.is_null() {
+        if !wish.target.is_null() {
+            fail problem(BAD_PARAMETER, "Cannot specify both conf_target and fee_rate. Please provide either a confirmation target in blocks for automatic fee estimation, or an explicit fee rate.")
+        }
+        if mode != "unset" { fail problem(BAD_PARAMETER, "Cannot specify both estimate_mode and fee_rate") }
+        plan.rate = .Some(as_rate(wish.rate)?)
+        plan.force_rate = wish.force
+        if plan.replaceable is .None { plan.replaceable = .Some(true) }
+        return
+    }
+    if mode != "unset" && mode != "economical" && mode != "conservative" { fail problem(BAD_PARAMETER, BAD_MODE.clone()) }
+    let target = if wish.target.is_null() { w.options.target } else { conf_target(wish.target)? }
+    let conservative = mode == "conservative" || (mode == "unset" && !(plan.replaceable ?? w.options.replaceable))
+    plan.estimate = best_rate(v, mut n, target, conservative, now)
+}
+
+/// Reads a rate in satoshis per virtual byte, with up to three decimals, as satoshis per 1000.
+priv fn as_rate(j: Json) -> i64 fails { Problem } {
+    let digits = match j {
+        .Number(n) => n.clone(),
+        .Text(s) => s.clone(),
+        _ => fail problem(TYPE_ERROR, "Amount is not a number or string"),
+    }
+    let rate = fixed_point(digits, 3) ?? fail problem(TYPE_ERROR, "Invalid amount")
+    if rate < 0 || rate > bitcoin.MAX_MONEY { fail problem(TYPE_ERROR, "Amount out of range") }
+    rate
+}
+
+/// The names of the outputs in a parameter, which can say who pays the fee.
+priv fn output_names(given: Json) -> Vec<str> {
+    match given {
+        .Object(fields) => [f.name.clone() for f in fields],
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items { if item is .Object(fields) { for f in fields { out.push(f.name.clone()) } } }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Which outputs pay the fee, by their address or their place.
+priv fn read_payers(given: Json, names: [str]) -> Vec<bool> fails { Problem } {
+    let out: Vec<bool> = Vec.filled(names.len(), false)
+    if given.is_null() { return out }
+    for item in as_list(given)? {
+        let at: i64 = -1
+        match item {
+            .Text(name) => {
+                for k in 0..names.len() { if at < 0 && names[k] == name { at = k.to_i64() } }
+                if at < 0 { fail problem(BAD_PARAMETER, "Invalid parameter 'subtract fee from output', destination $name not found in tx outputs") }
+            }
+            .Number(_) => { at = as_i32(item)? }
+            _ => fail problem(BAD_PARAMETER, "Invalid parameter 'subtract fee from output', invalid value type: ${item.type_name()}"),
+        }
+        if at < 0 { fail problem(BAD_PARAMETER, "Invalid parameter 'subtract fee from output', negative position: $at") }
+        if at >= names.len().to_i64() { fail problem(BAD_PARAMETER, "Invalid parameter 'subtract fee from output', position too large: $at") }
+        if out[at.to_u64()] { fail problem(BAD_PARAMETER, "Invalid parameter 'subtract fee from output', duplicated position: $at") }
+        out[at.to_u64()] = true
+    }
+    out
+}
+
+priv fn payments_of(outputs: [bitcoin.TxOut], payers: [bool]) -> Vec<wallet.Payment> {
+    let out: Vec<wallet.Payment> = []
+    for k in 0..outputs.len() { out.push(wallet.Payment { script: outputs[k].script_pubkey.clone(), value: outputs[k].value, pays_fee: payers[k] }) }
+    out
+}
+
+/// Keeps a transaction in the wallet and sends it. If the pool doesn't take it, the wallet tries again later.
+priv fn send_tx(mut n: p2p.Node, mut w: wallet.Wallet, tx: bitcoin.Tx, replaces: Option<u64>, comment: str, comment_to: str, now: p2p.Now) needs { std.sys.Fs, secp.Native } {
+    w.commit(tx, now.wall, replaces, comment, comment_to)
+    if w.options.broadcast {
+        let txid = tx.txid()
+        match try n.submit_tx(tx, now) {
+            .Ok(_) => n.broadcast(txid, true),
+            .Err(.Refused(why)) => n.events.push("the pool doesn't take $txid from wallet \"${w.name}\" yet: ${why.explain()}"),
+            .Err(.Chain(_)) => {}
+        }
+    }
+    w.follow_pool(n.pool, now.wall)
+    w.check_pool(n.pool)
+}
+
+priv fn send_money(
+    mut n: p2p.Node,
+    mut w: wallet.Wallet,
+    payments: [wallet.Payment],
+    plan: wallet.Plan,
+    comments: (str, str),
+    verbose: bool,
+    now: p2p.Now,
+) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    need_keys(w)?
+    if w.is_watch_only { fail problem(WALLET_ERROR, "Error: Private keys are disabled for this wallet") }
+    // So that the order doesn't tell anything.
+    let dice = wallet.Dice.new() catch { e => fail wallet_problem(e) }
+    let mixed: Vec<wallet.Payment> = [payments[k].clone() for k in dice.order(payments.len())]
+    let m = market(mut n, now)
+    let made = w.create(mixed, plan, m, n.pool) catch { e => fail problem(-6, e.why.clone()) }
+    send_tx(mut n, mut w, made.tx, .None, comments.0, comments.1, now)
+    if !verbose { return hash_text(made.tx.txid()) }
+    let out = Json.object()
+    out.set("txid", hash_text(made.tx.txid()))
+    out.set("fee_reason", text(made.reason))
+    out
+}
+
+priv fn text_or(a: Args, k: u64) -> str fails { Problem } { if a.has(k) { a.text(k)? } else { "" } }
+
+priv fn sendtoaddress(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let plan = wallet.Plan {}
+    if a.has(5) { plan.replaceable = .Some(a.flag_or(5, true)?) }
+    plan.avoid_reuse = wants_no_reuse(w, a, 8)?
+    plan.avoid_partial = plan.avoid_reuse
+    set_fee(mut plan, v, mut n, w, FeeWish { target: a.at(6), mode: a.at(7), rate: a.at(9) }, now)?
+    need_keys(w)?
+    let to = Json.object()
+    to.set(a.text(0)?, a.at(1))
+    let payments = payments_of(read_outputs(n, to)?, [a.flag_or(4, false)?])
+    send_money(mut n, mut w, payments, plan, (text_or(a, 2)?, text_or(a, 3)?), a.flag_or(10, false)?, now)?
+}
+
+priv fn sendmany(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    if a.has(0) { if !a.text(0)?.is_empty() { fail problem(BAD_PARAMETER, "Dummy value must be set to \"\"") } }
+    let plan = wallet.Plan {}
+    if a.has(5) { plan.replaceable = .Some(a.flag_or(5, true)?) }
+    set_fee(mut plan, v, mut n, w, FeeWish { target: a.at(6), mode: a.at(7), rate: a.at(8) }, now)?
+    let outputs = read_outputs(n, a.at(1))?
+    let payments = payments_of(outputs, read_payers(a.at(4), output_names(a.at(1)))?)
+    send_money(mut n, mut w, payments, plan, (text_or(a, 3)?, ""), a.flag_or(9, false)?, now)?
+}
+
+// Transactions that someone starts and the wallet completes.
+
+priv const FUND_FIELDS: [(str, str); 27] = [
+    ("add_inputs", "bool"), ("include_unsafe", "bool"), ("add_to_wallet", "bool"), ("changeAddress", "string"),
+    ("change_address", "string"), ("changePosition", "number"), ("change_position", "number"), ("change_type", "string"),
+    ("includeWatching", "bool"), ("include_watching", "bool"), ("inputs", "array"), ("lockUnspents", "bool"),
+    ("lock_unspents", "bool"), ("locktime", "number"), ("fee_rate", ""), ("feeRate", ""), ("psbt", "bool"),
+    ("solving_data", "object"), ("subtractFeeFromOutputs", "array"), ("subtract_fee_from_outputs", "array"),
+    ("replaceable", "bool"), ("conf_target", "number"), ("estimate_mode", "string"), ("minconf", "number"),
+    ("maxconf", "number"), ("input_weights", "array"), ("max_tx_weight", "number"),
+]
+
+/// The first of two fields that is there. One is the old name of the other.
+priv fn either(o: Json, name: str, old: str) -> Json { if o.get(name).is_null() { o.get(old) } else { o.get(name) } }
+
+/// The keys and scripts that someone gives to know how big the signatures will be.
+priv fn read_solving_data(given: Json, network: bitcoin.Network) -> signer.Provider needs { secp.Native } fails { Problem } {
+    let p = signer.Provider.new()
+    if given.is_null() { return p }
+    for item in if given.get("pubkeys").is_null() { [] } else { as_list(given.get("pubkeys"))? } {
+        let digits = as_text(item)?
+        let key = from_hex(digits) ?? fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must be a hex string")
+        if key.len() != 33 && key.len() != 65 { fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must have a length of either 33 or 65 bytes") }
+        if secp.read_key(key, true) is .None { fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must be cryptographically valid.") }
+        p.add_script(signer.join([[0x00, 0x14], bitcoin.hash160(key)]))
+        p.add_key(signer.KnownKey.new(key, .None, .None))
+    }
+    for item in if given.get("scripts").is_null() { [] } else { as_list(given.get("scripts"))? } {
+        let digits = as_text(item)?
+        p.add_script(from_hex(digits) ?? fail problem(BAD_ADDRESS_OR_KEY, "'$digits' is not hex"))
+    }
+    for item in if given.get("descriptors").is_null() { [] } else { as_list(given.get("descriptors"))? } {
+        let one = as_text(item)?
+        let nodes = descriptor.parse(one, network, true) catch { e => fail problem(BAD_PARAMETER, "Unable to parse descriptor '$one': ${e.why}") }
+        for d in nodes { let _ = d.expand(0, mut p) }
+    }
+    p
+}
+
+priv fn read_weights(given: Json) -> Vec<(bitcoin.OutPoint, i64)> fails { Problem } {
+    let out: Vec<(bitcoin.OutPoint, i64)> = []
+    if given.is_null() { return out }
+    for item in as_list(given)? {
+        let txid = as_hash(item.get("txid"), "txid")?
+        if item.get("vout") is .Number(_) {} else { fail problem(BAD_PARAMETER, "Invalid parameter, missing vout key") }
+        let index = as_i32(item.get("vout"))?
+        if index < 0 { fail problem(BAD_PARAMETER, "Invalid parameter, vout cannot be negative") }
+        if item.get("weight") is .Number(_) {} else { fail problem(BAD_PARAMETER, "Invalid parameter, missing weight key") }
+        let weight = as_int(item.get("weight"))?
+        if weight < MIN_INPUT_WEIGHT {
+            fail problem(BAD_PARAMETER, "Invalid parameter, weight cannot be less than 165 (41 bytes (size of outpoint + sequence + empty scriptSig) * 4 (witness scaling factor)) + 1 (empty witness)")
+        }
+        if weight > MAX_STANDARD_WEIGHT { fail problem(BAD_PARAMETER, "Invalid parameter, weight cannot be greater than the maximum standard tx weight of $MAX_STANDARD_WEIGHT") }
+        out.push((bitcoin.OutPoint { txid, index: index.to_u32() }, weight))
+    }
+    out
+}
+
+/// The weights that go with the inputs instead of in their own option.
+priv fn move_weights(mut options: Json, inputs: Json) fails { Problem } {
+    if !options.get("input_weights").is_null() { fail problem(BAD_PARAMETER, "Input weights should be specified in inputs rather than in options.") }
+    if inputs is .List(items) {
+        let list: Vec<Json> = []
+        for item in items { if !item.get("weight").is_null() { list.push(item.clone()) } }
+        if !list.is_empty() { options.put("input_weights", .List(list)) }
+    }
+}
+
+/// Reads the options that several methods share into a plan.
+priv fn read_fund_options(mut plan: wallet.Plan, options: Json, v: Service, mut n: p2p.Node, w: wallet.Wallet, outputs: u64, force: bool, now: p2p.Now) needs {
+    std.sys.Fs, secp.Native
+} fails { Problem } {
+    check_fields(options, FUND_FIELDS, false)?
+    plan.add_inputs = field_flag(options, "add_inputs", plan.add_inputs)?
+    let to = either(options, "change_address", "changeAddress")
+    if !to.is_null() { plan.change_script = address.script_of(as_text(to)?, w.network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Change address must be a valid bitcoin address") }
+    let place = either(options, "change_position", "changePosition")
+    if !place.is_null() {
+        let k = as_i32(place)?
+        if k < 0 || k.to_u64() > outputs { fail problem(BAD_PARAMETER, "changePosition out of bounds") }
+        plan.change_place = .Some(k.to_u64())
+    }
+    if options.has("change_type") {
+        if !to.is_null() { fail problem(BAD_PARAMETER, "Cannot specify both change address and address type options") }
+        let name = as_text(options.get("change_type"))?
+        plan.change_type = .Some(descriptor.OutputType.parse(name) ?? fail problem(BAD_ADDRESS_OR_KEY, "Unknown change type '$name'"))
+    }
+    plan.with_unsafe = field_flag(options, "include_unsafe", false)?
+    let old_rate = options.get("feeRate")
+    if !old_rate.is_null() {
+        if !options.get("fee_rate").is_null() { fail problem(BAD_PARAMETER, "Cannot specify both fee_rate (sat/vB) and feeRate (BTC/kvB)") }
+        if !options.get("conf_target").is_null() {
+            fail problem(BAD_PARAMETER, "Cannot specify both conf_target and feeRate. Please provide either a confirmation target in blocks for automatic fee estimation, or an explicit fee rate.")
+        }
+        if !options.get("estimate_mode").is_null() { fail problem(BAD_PARAMETER, "Cannot specify both estimate_mode and feeRate") }
+    }
+    if !options.get("replaceable").is_null() { plan.replaceable = .Some(as_flag(options.get("replaceable"))?) }
+    read_depths(mut plan, options, "Negative minconf")?
+    set_fee(mut plan, v, mut n, w, FeeWish { target: options.get("conf_target"), mode: options.get("estimate_mode"), rate: options.get("fee_rate"), force }, now)?
+    if !old_rate.is_null() {
+        plan.rate = .Some(as_amount(old_rate)?)
+        plan.force_rate = true
+    }
+    plan.others = read_solving_data(options.get("solving_data"), w.network)?
+    for pair in read_weights(options.get("input_weights"))? {
+        let is_there = false
+        for k in 0..plan.inputs.len() {
+            if plan.inputs[k].outpoint == pair.0 {
+                plan.inputs[k].weight = .Some(pair.1)
+                is_there = true
+            }
+        }
+        // Giving a coin's weight chooses it too, as in Bitcoin Core.
+        if !is_there {
+            let output = if w.our_output(pair.0) is .None { find_output(mut n, pair.0)? } else { Option<bitcoin.TxOut>.None }
+            plan.inputs.push(wallet.Chosen { outpoint: pair.0, sequence: .None, output, weight: .Some(pair.1), script_sig: [], witness: [] })
+        }
+    }
+    if !options.get("max_tx_weight").is_null() { plan.max_weight = .Some(as_i32(options.get("max_tx_weight"))?) }
+    if plan.version == 3 { plan.max_weight = .Some(std.num.min(plan.max_weight ?? MAX_V3_WEIGHT, MAX_V3_WEIGHT)) }
+}
+
+priv fn read_depths(mut plan: wallet.Plan, options: Json, negative: str) fails { Problem } {
+    if !options.get("minconf").is_null() {
+        plan.min_depth = as_i32(options.get("minconf"))?
+        if plan.min_depth < 0 { fail problem(BAD_PARAMETER, negative.clone()) }
+    }
+    if !options.get("maxconf").is_null() {
+        plan.max_depth = as_i32(options.get("maxconf"))?
+        if plan.max_depth < plan.min_depth { fail problem(BAD_PARAMETER, "maxconf can't be lower than minconf: ${plan.max_depth} < ${plan.min_depth}") }
+    }
+}
+
+/// Completes a transaction with coins of the wallet and change. `tx` has the inputs that it must have.
+priv fn fund(
+    v: Service,
+    mut n: p2p.Node,
+    mut w: wallet.Wallet,
+    tx: bitcoin.Tx,
+    payers: [bool],
+    options: Json,
+    add_inputs: bool,
+    force: bool,
+    now: p2p.Now,
+) -> wallet.Made needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let plan = wallet.Plan { add_inputs, lock_time: .Some(tx.lock_time), version: tx.version, sign: false }
+    let has_all = true
+    for i in tx.inputs {
+        let one = wallet.Chosen { outpoint: i.prevout, sequence: .Some(i.sequence), output: .None, weight: .None, script_sig: i.script_sig.clone(), witness: i.witness.clone() }
+        if w.our_output(i.prevout) is .None {
+            one.output = find_output(mut n, i.prevout)?
+            if one.output is .None { has_all = false }
+        }
+        plan.inputs.push(one)
+    }
+    read_fund_options(mut plan, options, v, mut n, w, tx.outputs.len(), force, now)?
+    if tx.outputs.is_empty() { fail problem(BAD_PARAMETER, "TX must have at least one output") }
+    if !has_all { fail problem(WALLET_ERROR, "Unable to find UTXO for external input") }
+    let m = market(mut n, now)
+    let made = w.create(payments_of(tx.outputs, payers), plan, m, n.pool) catch { e => fail problem(WALLET_ERROR, e.why.clone()) }
+    if as_flag(if either(options, "lock_unspents", "lockUnspents").is_null() { flag(false) } else { either(options, "lock_unspents", "lockUnspents") })? { lock_inputs(mut w, made.tx) }
+    made
+}
+
+/// Keeps other transactions from spending the same, until the node stops.
+priv fn lock_inputs(mut w: wallet.Wallet, tx: bitcoin.Tx) { for i in tx.inputs { if !w.is_coin_locked(i.prevout) { w.locked.push((i.prevout, false)) } } }
+
+priv fn describe_funded(mut out: Json, made: wallet.Made) {
+    out.set("fee", amount(made.fee))
+    out.set("changepos", if made.change_place is .Some(k) { uint_of(k) } else { int(-1) })
+}
+
+priv fn fundrawtransaction(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let .Some(tx) = read_new_tx(a.text(0)?, a.maybe_flag(2)?) else { fail problem(BAD_ENCODING, "TX decode failed") }
+    let options = if a.has(1) { a.at(1) } else { Json.object() }
+    let payers = read_payers(options.get("subtractFeeFromOutputs"), ["dummy" for _ in tx.outputs])?
+    let made = fund(v, mut n, mut w, tx, payers, options, true, true, now)?
+    let out = Json.object()
+    out.set("hex", hex_text(made.tx.encode(.Include)))
+    describe_funded(mut out, made)
+    out
+}
+
+/// Joins the parameters about the fee with the options that say the same.
+priv fn join_fee_options(mut options: Json, target: Json, mode: Json, rate: Json) fails { Problem } {
+    if !options.get("conf_target").is_null() || !options.get("estimate_mode").is_null() {
+        if !target.is_null() || !mode.is_null() { fail problem(BAD_PARAMETER, "Pass conf_target and estimate_mode either as arguments or in the options object, but not both") }
+    } else {
+        if !target.is_null() { options.put("conf_target", target.clone()) }
+        if !mode.is_null() { options.put("estimate_mode", mode.clone()) }
+    }
+    if !options.get("fee_rate").is_null() {
+        if !rate.is_null() { fail problem(BAD_PARAMETER, "Pass the fee_rate either as an argument, or in the options object, but not both") }
+    } else if !rate.is_null() {
+        options.put("fee_rate", rate.clone())
+    }
+    let has_mode = !options.get("estimate_mode").is_null() && options.get("estimate_mode") != Json.Text("unset")
+    if !options.get("conf_target").is_null() && !has_mode { fail problem(BAD_PARAMETER, "Specify estimate_mode") }
+    for pair in [("changeAddress", "change_address"), ("changePosition", "change_position"), ("lockUnspents", "lock_unspents"), ("subtractFeeFromOutputs", "subtract_fee_from_outputs")] {
+        if !options.get(pair.0).is_null() { fail problem(BAD_PARAMETER, "Use ${pair.1} instead of ${pair.0}") }
+    }
+    if !options.get("feeRate").is_null() { fail problem(BAD_PARAMETER, "Use fee_rate (sat/vB) instead of feeRate") }
+}
+
+/// Adds to a PSBT what the wallet knows, and its signatures if `sign`.
+priv fn fill_psbt(w: wallet.Wallet, mut p: signer.Psbt, sign: bool, kind: Option<u32>, finalize: bool, origins: bool) needs {
+    std.sys.Random, secp.Native
+} fails { Problem } {
+    for k in 0..p.inputs.len() {
+        if p.inputs[k].is_final() || p.inputs[k].full_tx is .Some(_) { continue }
+        if w.find_tx(p.inputs[k].prevout.txid) is .Some(at) { p.inputs[k].full_tx = .Some(w.txs[at].tx.clone()) }
+    }
+    let job = p.job() ?? fail psbt_problem(.InvalidTx)
+    for k in 0..p.inputs.len() {
+        let help = signer.Provider.new()
+        if p.inputs[k].spent() is .Some(o) {
+            if w.provider(o.script_pubkey) is .Some(q) {
+                help = q
+            } else {
+                // It can be a script with others that the wallet doesn't have, but that needs our keys.
+                for pair in p.inputs[k].origins { if w.provider_of_key(pair.0) is .Some(q) { help.merge(q) } }
+                for t in p.inputs[k].tap_keys { if w.provider_of_key(t.x) is .Some(q) { help.merge(q) } }
+            }
+        }
+        if !sign { help = help.public() }
+        if !origins { help = without_origins(help) }
+        let missing = signer.Missing.new()
+        match try p.sign_input(mut job, k, help, kind, finalize, mut missing) {
+            .Ok(_) | .Err(.MissingInputs) | .Err(.Incomplete) => {}
+            .Err(why) => fail psbt_problem(why),
+        }
+    }
+    for k in 0..p.outputs.len() {
+        let help = w.provider(p.outputs[k].output.script_pubkey) ?? continue
+        p.update_output(k, if origins { help.public() } else { without_origins(help.public()) })
+    }
+    p.drop_full_txs()
+}
+
+/// Signs a transaction, and keeps it and sends it unless the options say something else.
+priv fn finish_tx(mut n: p2p.Node, mut w: wallet.Wallet, options: Json, given: bitcoin.Tx, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let tx = given.clone()
+    let is_free = options.get("locktime").is_null()
+    for i in tx.inputs { if i.sequence != 0xfffffffe && i.sequence != 0xfffffffd { is_free = false } }
+    if is_free { tx.lock_time = if market(mut n, now).is_current { w.recent_height() catch { e => fail wallet_problem(e) } } else { 0 } }
+    let p = signer.Psbt.new(tx, 2)
+    fill_psbt(w, mut p, false, .None, true, true)?
+    fill_psbt(w, mut p, true, .None, true, false)?
+    let is_done = p.finalize()
+    let wants_psbt = field_flag(options, "psbt", false)?
+    let keeps = field_flag(options, "add_to_wallet", true)?
+    let out = Json.object()
+    if wants_psbt || !is_done || !keeps { out.set("psbt", text(p.to_text())) }
+    if is_done {
+        if p.extract() is .Some(full) {
+            out.set("txid", hash_text(full.txid()))
+            if keeps && !wants_psbt { send_tx(mut n, mut w, full, .None, "", "", now) } else { out.set("hex", hex_text(full.encode(.Include))) }
+        }
+    }
+    out.set("complete", flag(is_done))
+    out
+}
+
+/// Whether the inputs of a new transaction let others replace it.
+priv fn is_replaceable(options: Json, w: wallet.Wallet) -> bool fails { Problem } { field_flag(options, "replaceable", w.options.replaceable)? }
+
+priv fn number_or(j: Json, other: i64) -> i64 fails { Problem } { if j.is_null() { other } else { as_int(j)? } }
+
+priv fn send(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let options = if a.has(4) { a.at(4) } else { Json.object() }
+    join_fee_options(mut options, a.at(1), a.at(2), a.at(3))?
+    let outputs = read_outputs(n, a.at(0))?
+    let payers = read_payers(options.get("subtract_fee_from_outputs"), output_names(a.at(0)))?
+    let tx = construct_tx(n, options.get("inputs"), a.at(0), number_or(options.get("locktime"), 0)?, .Some(is_replaceable(options, w)?), a.int_or(5, 2)?)?
+    tx.outputs = outputs
+    move_weights(mut options, options.get("inputs"))?
+    let made = fund(v, mut n, mut w, tx, payers, options, tx.inputs.is_empty(), false, now)?
+    finish_tx(mut n, mut w, options, made.tx, now)?
+}
+
+priv fn walletcreatefundedpsbt(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let options = if a.has(3) { a.at(3) } else { Json.object() }
+    let tx = construct_tx(n, a.at(0), a.at(1), a.int_or(2, 0)?, .Some(is_replaceable(options, w)?), a.int_or(5, 2)?)?
+    let payers = read_payers(options.get("subtractFeeFromOutputs"), output_names(a.at(1)))?
+    move_weights(mut options, a.at(0))?
+    let made = fund(v, mut n, mut w, tx, payers, options, tx.inputs.is_empty(), true, now)?
+    let p = signer.Psbt.new(made.tx, psbt_version(a.at(6))?)
+    fill_psbt(w, mut p, false, .None, true, a.flag_or(4, true)?)?
+    let out = Json.object()
+    out.set("psbt", text(p.to_text()))
+    describe_funded(mut out, made)
+    out
+}
+
+priv fn walletprocesspsbt(w: wallet.Wallet, a: Args) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    let p = read_psbt(a.text(0)?)?
+    let kind = read_hash_type(a.at(2))?
+    let sign = a.flag_or(1, true)?
+    if sign { need_keys(w)? }
+    fill_psbt(w, mut p, sign, kind, a.flag_or(4, true)?, a.flag_or(3, true)?)?
+    describe_processed(p, true)
+}
+
+priv fn signrawtransactionwithwallet(mut n: p2p.Node, w: wallet.Wallet, a: Args) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let tx = read_tx_or_fail(a.at(0))?
+    need_keys(w)?
+    let spent = find_spent(mut n, tx)?
+    let unused = signer.Provider.new()
+    read_prevouts(a.at(1), tx, mut spent, mut unused, false)?
+    let kind = read_hash_type(a.at(2))? ?? 0
+    let providers: Vec<signer.Provider> = []
+    for o in spent { providers.push(if o is .Some(x) { w.help_for(x.script_pubkey) } else { signer.Provider.new() }) }
+    let errors: Vec<wallet.InputError> = []
+    let signed = wallet.sign_with(tx, spent, providers, kind.to_u8(), mut errors)
+    describe_signed(signed, spent, errors)?
+}
+
+// Replacing what's already sent.
+
+priv const BUMP_FIELDS: [(str, str); 8] = [
+    ("confTarget", "number"), ("conf_target", "number"), ("fee_rate", ""), ("replaceable", "bool"), ("estimate_mode", "string"),
+    ("outputs", ""), ("original_change_index", "number"), ("psbt_version", "number"),
+]
+
+priv fn bumpfee(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now, wants_psbt: bool) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    if w.is_watch_only && !wants_psbt { fail problem(WALLET_ERROR, "bumpfee is not available with wallets that have private keys disabled. Use psbtbumpfee instead.") }
+    let txid = a.hash(0, "txid")?
+    let options = if a.has(1) { a.at(1) } else { Json.object() }
+    check_fields(options, BUMP_FIELDS, false)?
+    if !options.get("confTarget").is_null() && !options.get("conf_target").is_null() {
+        fail problem(BAD_PARAMETER, "confTarget and conf_target options should not both be set. Use conf_target (confTarget is deprecated).")
+    }
+    let plan = wallet.Plan { replaceable: .Some(field_flag(options, "replaceable", true)?) }
+    set_fee(mut plan, v, mut n, w, FeeWish { target: either(options, "conf_target", "confTarget"), mode: options.get("estimate_mode"), rate: options.get("fee_rate") }, now)?
+    let outputs: Vec<bitcoin.TxOut> = []
+    if !options.get("outputs").is_null() {
+        if options.get("outputs") == Json.List([]) { fail problem(BAD_PARAMETER, "Invalid parameter, output argument cannot be an empty array") }
+        outputs = read_outputs(n, options.get("outputs"))?
+    }
+    let change_at: Option<u64> = .None
+    if !options.get("original_change_index").is_null() {
+        let k = as_int(options.get("original_change_index"))?
+        if k < 0 || k > 0xffffffff { fail problem(MISC_ERROR, "JSON integer out of range") }
+        change_at = .Some(k.to_u64())
+    }
+    let version = psbt_version(options.get("psbt_version"))?
+    need_keys(w)?
+    let at = w.find_tx(txid) ?? fail problem(BAD_ADDRESS_OR_KEY, "Invalid or non-wallet transaction id")
+    let spent: Vec<bitcoin.TxOut> = []
+    for i in w.txs[at].tx.inputs.clone() {
+        spent.push(find_output(mut n, i.prevout)? ?? fail problem(MISC_ERROR, "${i.prevout.txid}:${i.prevout.index} is already spent"))
+    }
+    let m = market(mut n, now)
+    let done = w.bump(at, plan, spent, outputs, change_at, !wants_psbt, m, n.pool) catch { e => fail wallet_problem(e) }
+    let out = Json.object()
+    if wants_psbt {
+        let p = signer.Psbt.new(done.made.tx, version)
+        fill_psbt(w, mut p, false, .None, true, true)?
+        out.set("psbt", text(p.to_text()))
+    } else {
+        let errors: Vec<wallet.InputError> = []
+        let signed = w.sign(done.made.tx, [], script.SIGHASH_DEFAULT, mut errors)
+        if !errors.is_empty() { fail problem(WALLET_ERROR, "Can't sign transaction.") }
+        let comments = (w.txs[at].comment.clone(), w.txs[at].comment_to.clone())
+        send_tx(mut n, mut w, signed, .Some(at), comments.0, comments.1, now)
+        out.set("txid", hash_text(signed.txid()))
+    }
+    out.set("origfee", amount(done.old_fee))
+    out.set("fee", amount(done.made.fee))
+    out.set("errors", .List([]))
+    out
+}
+
+// Sending everything.
+
+priv const ALL_FIELDS: [(str, str); 14] = [
+    ("add_to_wallet", "bool"), ("fee_rate", ""), ("include_watching", "bool"), ("inputs", "array"), ("locktime", "number"),
+    ("lock_unspents", "bool"), ("psbt", "bool"), ("send_max", "bool"), ("minconf", "number"), ("maxconf", "number"),
+    ("version", "number"), ("conf_target", "number"), ("estimate_mode", "string"), ("replaceable", "bool"),
+]
+
+priv const NO_SIZE: str = "Unable to determine the size of the transaction, the wallet contains unsolvable descriptors"
+
+priv fn sendall(v: Service, mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs {
+    std.sys.Fs, std.sys.Random, secp.Native
+} fails { Problem } {
+    let options = if a.has(4) { a.at(4) } else { Json.object() }
+    join_fee_options(mut options, a.at(1), a.at(2), a.at(3))?
+    // The addresses that share what's left are the ones without an amount.
+    let given: Vec<Json> = []
+    let sharers: Vec<bool> = []
+    for item in as_list(a.at(0))? {
+        if item is .Text(name) {
+            let one = Json.object()
+            one.set(name, uint_of(0))
+            given.push(one)
+            sharers.push(true)
+        } else {
+            given.push(item.clone())
+            sharers.push(false)
+        }
+    }
+    let share_count: i64 = 0
+    for s in sharers { if s { share_count += 1 } }
+    if share_count == 0 { fail problem(BAD_PARAMETER, "Must provide at least one address without a specified amount") }
+    let version = number_or(options.get("version"), 2)?
+    let plan = wallet.Plan { avoid_reuse: false }
+    set_fee(mut plan, v, mut n, w, FeeWish { target: options.get("conf_target"), mode: options.get("estimate_mode"), rate: options.get("fee_rate") }, now)?
+    if !options.get("minconf").is_null() {
+        let depth = as_i32(options.get("minconf"))?
+        if depth < 0 { fail problem(BAD_PARAMETER, "Invalid minconf (minconf cannot be negative): $depth") }
+    }
+    read_depths(mut plan, options, "Negative minconf")?
+    let max_weight = if version == 3 { MAX_V3_WEIGHT } else { MAX_STANDARD_WEIGHT }
+    let m = market(mut n, now)
+    let (rate, reason) = w.fee_rate(plan, m)
+    if plan.rate is .Some(asked) {
+        if rate > asked {
+            let why = "Fee rate (${wallet.rate_text(asked)}) is lower than the minimum fee rate setting (${wallet.rate_text(rate)})."
+            fail problem(BAD_PARAMETER, "$why\nConsider modifying -mintxfee (${wallet.rate_text(w.options.min_rate)}) or -minrelaytxfee (${wallet.rate_text(m.relay_rate)}).")
+        }
+    }
+    if rate == 0 && reason == "Fallback fee" { fail problem(WALLET_ERROR, "Fee estimation failed. Fallbackfee is disabled. Wait a few blocks or enable -fallbackfee.") }
+    let replaceable = is_replaceable(options, w)?
+    let tx = construct_tx(n, options.get("inputs"), .List(given), number_or(options.get("locktime"), 0)?, .Some(replaceable), version)?
+    plan.version = tx.version
+    let send_max = field_flag(options, "send_max", false)?
+    let has_inputs = !options.get("inputs").is_null()
+    if has_inputs && !options.get("send_max").is_null() { fail problem(BAD_PARAMETER, "Cannot combine send_max with specific inputs.") }
+    if has_inputs && (!options.get("minconf").is_null() || !options.get("maxconf").is_null()) {
+        fail problem(BAD_PARAMETER, "Cannot combine minconf or maxconf with specific inputs.")
+    }
+    let coins: Vec<wallet.Coin> = []
+    if has_inputs {
+        for i in tx.inputs {
+            let name = "${i.prevout.txid}:${i.prevout.index}"
+            if w.is_spent(i.prevout) { fail problem(BAD_PARAMETER, "Input not available. UTXO ($name) was already spent.") }
+            if w.our_output(i.prevout) is .None { fail problem(BAD_PARAMETER, "Input not found. UTXO ($name) is not part of wallet.") }
+            plan.inputs.push(wallet.Chosen { outpoint: i.prevout, sequence: .None, output: .None, weight: .None })
+        }
+        coins = w.preset_coins(plan, rate, n.pool) catch {
+            e => fail if e.cause is .Unsolvable { problem(WALLET_ERROR, NO_SIZE.clone()) } else { problem(BAD_PARAMETER, e.why.clone()) }
+        }
+    } else {
+        let want = wallet.Wanted { min_depth: plan.min_depth, max_depth: plan.max_depth, min_amount: 0, version: .Some(plan.version) }
+        for c in w.coins(n.pool, want) {
+            if send_max && mempool.fee_at(rate, c.size ?? 0) > c.output.value { continue }
+            if c.depth == 0 && version == 3 { max_weight = MAX_V3_CHILD_WEIGHT }
+            tx.inputs.push(bitcoin.TxIn { prevout: c.outpoint, sequence: if replaceable { 0xfffffffd } else { 0xfffffffe } })
+            coins.push(c.clone())
+        }
+    }
+    let total: i64 = 0
+    for c in coins { total += c.output.value }
+    let weight = w.signed_weight(tx, coins, plan) ?? fail problem(WALLET_ERROR, NO_SIZE.clone())
+    let fee = mempool.fee_at(rate, (weight + 3) / 4)
+    let left = total - fee - wallet.bump_of_all(n.pool, [i.prevout for i in tx.inputs], rate)
+    if fee > w.options.max_fee { fail problem(WALLET_ERROR, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)") }
+    if left <= 0 {
+        fail problem(-6, if send_max {
+            "Total value of UTXO pool too low to pay for transaction, try using lower feerate."
+        } else {
+            "Total value of UTXO pool too low to pay for transaction. Try using lower feerate or excluding uneconomic UTXOs with 'send_max' option."
+        })
+    }
+    if weight > max_weight { fail problem(WALLET_ERROR, "Transaction too large.") }
+    let claimed: i64 = 0
+    for o in tx.outputs { claimed += o.value }
+    if claimed > total { fail problem(-6, "Assigned more value to outputs than available funds.") }
+    if left < claimed { fail problem(-6, "Insufficient funds for fees after creating specified outputs.") }
+    let extra = (left - claimed) % share_count
+    for k in 0..tx.outputs.len() {
+        if sharers[k] {
+            tx.outputs[k].value = (left - claimed) / share_count + extra
+            extra = 0
+            if mempool.is_dust(tx.outputs[k], n.pool.policy.dust_rate) { fail problem(-6, "Dynamically assigned remainder results in dust output.") }
+        } else if mempool.is_dust(tx.outputs[k], n.pool.policy.dust_rate) {
+            fail problem(BAD_PARAMETER, "Specified output amount to ${show_address(w, tx.outputs[k].script_pubkey)} is below dust threshold.")
+        }
+    }
+    if field_flag(options, "lock_unspents", false)? { lock_inputs(mut w, tx) }
+    finish_tx(mut n, mut w, options, tx, now)?
+}

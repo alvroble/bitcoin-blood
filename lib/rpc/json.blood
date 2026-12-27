@@ -251,6 +251,12 @@ pub fn Json.get(j: Json, name: str) -> Json {
     .Null
 }
 
+/// Whether it has a field, even if it's `null`.
+pub fn Json.has(j: Json, name: str) -> bool {
+    if j is .Object(fields) { for f in fields { if f.name == name { return true } } }
+    false
+}
+
 pub fn Json.object() -> Json { .Object([]) }
 
 /// Adds a field to an object.
@@ -262,6 +268,12 @@ pub fn Json.set(mut j: Json, name: str, move value: Json) {
     }
     fields.push(Field { name: name.clone(), value })
     j = .Object(fields)
+}
+
+/// Changes a field of an object, or adds it. It takes longer than [[Json.set]].
+pub fn Json.put(mut j: Json, name: str, move value: Json) {
+    if j is .Object(fields) { j = .Object([f.clone() for f in fields if f.name != name]) }
+    j.set(name, move value)
 }
 
 priv fn int(n: i64) -> Json { .Number("$n") }

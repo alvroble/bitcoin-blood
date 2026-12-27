@@ -6,8 +6,17 @@ pub shareable extern service Native {
     priv fn ecdsa_is_low_s(@ptr sig64: [u8]) -> i32 = "bitcoin_blood_ecdsa_is_low_s";
     priv fn schnorr_verify(@ptr sig64: [u8], @ptr hash32: [u8], @ptr key32: [u8]) -> i32 = "bitcoin_blood_schnorr_verify";
     priv fn tweak_check(@ptr output32: [u8], parity: i32, @ptr internal32: [u8], @ptr tweak32: [u8]) -> i32 = "bitcoin_blood_tweak_check";
-    priv fn ellswift_create(@ptr mut out64: [u8], @ptr seckey32: [u8], @ptr entropy32: [u8], @ptr blind32: [u8]) -> i32 = "bitcoin_blood_ellswift_create";
+    priv fn ellswift_create(@ptr mut out64: [u8], @ptr seckey32: [u8], @ptr entropy32: [u8]) -> i32 = "bitcoin_blood_ellswift_create";
     priv fn ellswift_xdh(@ptr mut out32: [u8], @ptr initiator64: [u8], @ptr responder64: [u8], @ptr seckey32: [u8], is_responder: i32) -> i32 = "bitcoin_blood_ellswift_xdh";
+    priv fn key_read(@ptr mut out65: [u8], key: [u8], compressed: i32) -> i32 = "bitcoin_blood_key_read";
+    priv fn key_create(@ptr mut out65: [u8], @ptr seckey32: [u8], compressed: i32) -> i32 = "bitcoin_blood_key_create";
+    priv fn secret_add(@ptr mut seckey32: [u8], @ptr tweak32: [u8]) -> i32 = "bitcoin_blood_secret_add";
+    priv fn key_add(@ptr mut out65: [u8], @ptr key33: [u8], @ptr tweak32: [u8]) -> i32 = "bitcoin_blood_key_add";
+    priv fn xonly_add(@ptr mut out32: [u8], @ptr key32: [u8], @ptr tweak32: [u8]) -> i32 = "bitcoin_blood_xonly_add";
+    priv fn ecdsa_sign(@ptr mut out72: [u8], @ptr seckey32: [u8], @ptr hash32: [u8]) -> i32 = "bitcoin_blood_ecdsa_sign";
+    priv fn schnorr_sign(@ptr mut out64: [u8], @ptr seckey32: [u8], @ptr hash32: [u8], @ptr random32: [u8], @ptr tweak32: [u8], has_tweak: i32) -> i32 = "bitcoin_blood_schnorr_sign";
+    priv fn sign_recoverable(@ptr mut out64: [u8], @ptr seckey32: [u8], @ptr hash32: [u8]) -> i32 = "bitcoin_blood_sign_recoverable";
+    priv fn recover(@ptr mut out65: [u8], @ptr sig64: [u8], which: i32, @ptr hash32: [u8], compressed: i32) -> i32 = "bitcoin_blood_recover";
 }
 
 /// Reads a length in a DER signature and moves `at` past it. It accepts longer forms than DER allows.
@@ -102,13 +111,12 @@ pub fn tweak_check(output: [u8], odd: bool, internal: [u8], tweak: [u8; 32]) -> 
     Native.tweak_check(output, if odd { 1 } else { 0 }, internal, tweak) == 1
 }
 
-/// The public key of `secret` as 64 bytes that look random (ElligatorSwift, BIP324). `entropy` and
-/// `blind` are random bytes: the first picks one of the key's many forms, and the second hides the
-/// secret from someone who measures the computer. Fails only if `secret` isn't a valid key, which random
-/// bytes practically never do.
-pub fn ellswift_create(secret: [u8; 32], entropy: [u8; 32], blind: [u8; 32]) -> Option<[u8; 64]> needs { Native } {
+/// The public key of `secret` as 64 bytes that look random (ElligatorSwift, BIP324). `entropy` is random and
+/// picks one of the key's many forms. Fails only if `secret` isn't a valid key, which random bytes
+/// practically never do.
+pub fn ellswift_create(secret: [u8; 32], entropy: [u8; 32]) -> Option<[u8; 64]> needs { Native } {
     let out: [u8; 64] = [0; 64]
-    if Native.ellswift_create(mut out, secret, entropy, blind) != 1 { return .None }
+    if Native.ellswift_create(mut out, secret, entropy) != 1 { return .None }
     .Some(out)
 }
 
@@ -123,4 +131,87 @@ pub fn ellswift_shared_secret(
     let out: [u8; 32] = [0; 32]
     if Native.ellswift_xdh(mut out, initiator, responder, secret, if is_responder { 1 } else { 0 }) != 1 { return .None }
     .Some(out)
+}
+
+priv fn cut_key(out: [u8; 65], compressed: bool) -> Vec<u8> {
+    let len: u64 = if compressed { 33 } else { 65 }
+    out[0..len].to_vec()
+}
+
+/// Checks that a public key is on the curve and writes it in 33 or 65 bytes.
+pub fn read_key(key: [u8], compressed: bool) -> Option<Vec<u8>> needs { Native } {
+    if key.len() != 33 && key.len() != 65 { return .None }
+    let out: [u8; 65] = [0; 65]
+    if Native.key_read(mut out, key, if compressed { 1 } else { 0 }) != 1 { return .None }
+    .Some(cut_key(out, compressed))
+}
+
+/// The public key of a secret one. `.None` if it's zero or too large.
+pub fn key_of(secret: [u8; 32], compressed: bool) -> Option<Vec<u8>> needs { Native } {
+    let out: [u8; 65] = [0; 65]
+    if Native.key_create(mut out, secret, if compressed { 1 } else { 0 }) != 1 { return .None }
+    .Some(cut_key(out, compressed))
+}
+
+/// `secret` plus `tweak`. `.None` if that isn't a valid key.
+pub fn add_to_secret(secret: [u8; 32], tweak: [u8; 32]) -> Option<[u8; 32]> needs { Native } {
+    let out = secret
+    if Native.secret_add(mut out, tweak) != 1 { return .None }
+    .Some(out)
+}
+
+/// A 33-byte public key plus `tweak` times the generator.
+pub fn add_to_key(key: [u8], tweak: [u8; 32]) -> Option<Vec<u8>> needs { Native } {
+    if key.len() != 33 { return .None }
+    let out: [u8; 65] = [0; 65]
+    if Native.key_add(mut out, key, tweak) != 1 { return .None }
+    .Some(cut_key(out, true))
+}
+
+/// The Taproot output key for an internal key of 32 bytes, and whether its Y coordinate is odd (BIP341).
+pub fn tweak_xonly(key: [u8], tweak: [u8; 32]) -> Option<([u8; 32], bool)> needs { Native } {
+    if key.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    let done = Native.xonly_add(mut out, key, tweak)
+    if done == 0 { .None } else { .Some((out, done == 2)) }
+}
+
+/// Signs with ECDSA, and gives the signature in DER without a hash type. It's the same signature that
+/// Bitcoin Core makes.
+pub fn ecdsa_sign(secret: [u8; 32], hash: [u8; 32]) -> Option<Vec<u8>> needs { Native } {
+    let out: [u8; 72] = [0; 72]
+    let len = Native.ecdsa_sign(mut out, secret, hash)
+    if len <= 0 { return .None }
+    .Some(out[0..len.to_u64()].to_vec())
+}
+
+/// Signs with Schnorr (BIP340). With a tweak, it signs for the Taproot output key. `random` can be all
+/// zeros, but random bytes protect the key better.
+pub fn schnorr_sign(
+    secret: [u8; 32],
+    hash: [u8; 32],
+    random: [u8; 32],
+    tweak: Option<[u8; 32]>,
+) -> Option<[u8; 64]> needs { Native } {
+    let out: [u8; 64] = [0; 64]
+    let done = if tweak is .Some(t) {
+        Native.schnorr_sign(mut out, secret, hash, random, t, 1)
+    } else {
+        Native.schnorr_sign(mut out, secret, hash, random, hash, 0)
+    }
+    if done == 1 { .Some(out) } else { .None }
+}
+
+/// Signs so that [[recover_key]] can find the public key, with the number from 0 to 3 that it needs.
+pub fn sign_recoverable(secret: [u8; 32], hash: [u8; 32]) -> Option<([u8; 64], u8)> needs { Native } {
+    let out: [u8; 64] = [0; 64]
+    let done = Native.sign_recoverable(mut out, secret, hash)
+    if done == 0 { .None } else { .Some((out, (done - 1).to_u8())) }
+}
+
+pub fn recover_key(sig: [u8], which: u8, hash: [u8; 32], compressed: bool) -> Option<Vec<u8>> needs { Native } {
+    if sig.len() != 64 || which > 3 { return .None }
+    let out: [u8; 65] = [0; 65]
+    if Native.recover(mut out, sig, which.to_i32(), hash, if compressed { 1 } else { 0 }) != 1 { return .None }
+    .Some(cut_key(out, compressed))
 }

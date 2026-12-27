@@ -1,0 +1,455 @@
+/// Chooses which coins to spend, with the same four ways as Bitcoin Core.
+namespace wallet
+
+// The change is at least this, and at most about this other.
+priv const CHANGE_LOWER: i64 = 50_000
+priv const CHANGE_UPPER: i64 = 1_000_000
+priv const MAX_TRIES: u64 = 100_000
+
+/// Coins that are spent together or not at all.
+priv struct Group {
+    coins: Vec<Coin>
+    /// What they add: with or without what they cost, as the case may be.
+    amount: i64
+    fee: i64
+    long_fee: i64
+    weight: i64
+}
+
+/// What a choice has to do.
+priv struct Task {
+    target: i64
+    /// Someone who gets the money pays the fee, so coins count whole.
+    from_outputs: bool
+    max_weight: i64
+    change_weight: i64
+    min_change: i64
+    change_fee: i64
+    cost_of_change: i64
+    /// Less than this isn't worth an output.
+    viable_change: i64
+    is_dear: bool
+}
+
+pub struct Choice {
+    pub coins: Vec<Coin>
+    pub target: i64
+    pub waste: i64
+    priv amount: i64
+    priv fees: i64
+    /// What we counted twice when some coins share the transactions that they depend on.
+    priv discount: i64
+}
+
+/// Nothing found. The text says why, if it isn't only that there's not enough.
+priv struct NoChoice { why: str }
+
+priv const TOO_HEAVY: str = "The inputs size exceeds the maximum weight. Please try sending a smaller amount or manually consolidating your wallet's UTXOs"
+
+priv fn new_choice(coins: [Coin], t: Task) -> Choice {
+    let out = Choice { coins: [], target: t.target, waste: 0, amount: 0, fees: 0, discount: 0 }
+    out.add(coins, t)
+    out
+}
+
+pub fn Choice.add(mut c: Choice, coins: [Coin], t: Task) {
+    for coin in coins {
+        c.amount += if t.from_outputs { coin.output.value } else { coin.effective() }
+        c.fees += coin.fee + coin.bump - coin.long_fee
+        c.coins.push(coin.clone())
+    }
+    c.weigh(t)
+}
+
+/// What stays for the change, or 0.
+pub fn Choice.change(c: Choice, t: Task) -> i64 {
+    // If the outputs pay the fee, the change doesn't pay any of it.
+    let left = if t.from_outputs { c.amount - c.target } else { c.amount + c.discount - c.target - t.change_fee }
+    if left < t.viable_change { 0 } else { left }
+}
+
+/// How much worse it is than waiting for low fees and not needing change.
+pub fn Choice.weigh(mut c: Choice, t: Task) {
+    c.waste = c.fees - c.discount
+    if c.change(t) > 0 { c.waste += t.cost_of_change } else { c.waste += c.amount + c.discount - c.target }
+}
+
+pub fn Choice.set_discount(mut c: Choice, discount: i64, t: Task) {
+    c.discount = discount
+    c.weigh(t)
+}
+
+pub fn Choice.weight(c: Choice) -> i64 {
+    let sum: i64 = 0
+    for coin in c.coins { sum += (coin.size ?? 0) * 4 }
+    sum
+}
+
+pub fn Choice.value(c: Choice) -> i64 {
+    let sum: i64 = 0
+    for coin in c.coins { sum += coin.output.value }
+    sum
+}
+
+/// What the coins add over what they spend for the transactions they depend on.
+pub fn Choice.bumps(c: Choice) -> i64 {
+    let sum: i64 = 0 - c.discount
+    for coin in c.coins { sum += coin.bump }
+    sum
+}
+
+priv fn new_group(coins: [Coin], from_outputs: bool) -> Group {
+    let g = Group { coins: coins.to_vec(), amount: 0, fee: 0, long_fee: 0, weight: 0 }
+    for c in coins {
+        g.amount += if from_outputs { c.output.value } else { c.effective() }
+        g.fee += c.fee
+        g.long_fee += c.long_fee
+        g.weight += (c.size ?? 0) * 4
+    }
+    g
+}
+
+priv fn pick(groups: [Group], which: [u64], t: Task) -> Choice {
+    let out = new_choice([], t)
+    for k in which { out.add(groups[k].coins, t) }
+    out
+}
+
+/// Looks for coins that add just what's needed, so that there's no change: the least wasteful of them.
+priv fn branch_and_bound(given: [Group], t: Task) -> Choice fails { NoChoice } {
+    let groups = given.to_vec()
+    groups.sort_by { a, b =>
+        if a.amount != b.amount { b.amount.cmp(a.amount) } else { (a.fee - a.long_fee).cmp(b.fee - b.long_fee) }
+    }
+    let left: i64 = 0
+    for g in groups { left += g.amount }
+    if left < t.target { fail NoChoice { why: "" } }
+    let amount: i64 = 0
+    let weight: i64 = 0
+    let waste: i64 = 0
+    let chosen: Vec<u64> = []
+    let best: Vec<u64> = []
+    let best_waste = bitcoin.MAX_MONEY
+    let is_heavy = false
+    let next: u64 = 0
+    let is_dear = groups[0].fee > groups[0].long_fee
+    for _ in 0..MAX_TRIES {
+        let back = false
+        if amount + left < t.target || amount > t.target + t.cost_of_change || (waste > best_waste && is_dear) {
+            back = true
+        } else if weight > t.max_weight {
+            is_heavy = true
+            back = true
+        } else if amount >= t.target {
+            back = true
+            let total = waste + amount - t.target
+            if total <= best_waste {
+                best = chosen.clone()
+                best_waste = total
+            }
+        }
+        if back || next == groups.len() {
+            if chosen.is_empty() { break }
+            // Leave out the last one that is in, and go on after it.
+            let last = chosen[chosen.len() - 1]
+            while next > last + 1 {
+                next -= 1
+                left += groups[next].amount
+            }
+            let g = groups[last]
+            amount -= g.amount
+            weight -= g.weight
+            waste -= g.fee - g.long_fee
+            let _ = try chosen.pop()
+            continue
+        }
+        let g = groups[next]
+        left -= g.amount
+        // One like the last that was left out would only repeat the search.
+        let is_repeat = next > 0 && (chosen.is_empty() || chosen[chosen.len() - 1] != next - 1) && g.amount == groups[next - 1].amount && g.fee == groups[next - 1].fee
+        if !is_repeat {
+            chosen.push(next)
+            amount += g.amount
+            weight += g.weight
+            waste += g.fee - g.long_fee
+        }
+        next += 1
+    }
+    if best.is_empty() { fail NoChoice { why: if is_heavy { TOO_HEAVY.clone() } else { "" } } }
+    pick(groups, best, t)
+}
+
+/// Takes coins at random until there's enough with some change.
+priv fn random_draw(groups: [Group], t: Task, mut d: Dice) -> Choice fails { NoChoice } {
+    let target = t.target + CHANGE_LOWER + t.change_fee
+    let chosen: Vec<u64> = []
+    let amount: i64 = 0
+    let weight: i64 = 0
+    let is_heavy = false
+    for k in d.order(groups.len()) {
+        chosen.push(k)
+        amount += groups[k].amount
+        weight += groups[k].weight
+        while weight > t.max_weight && !chosen.is_empty() {
+            is_heavy = true
+            // The smallest goes.
+            let least: u64 = 0
+            for n in 1..chosen.len() { if groups[chosen[n]].amount < groups[chosen[least]].amount { least = n } }
+            amount -= groups[chosen[least]].amount
+            weight -= groups[chosen[least]].weight
+            let _ = try chosen.remove(least)
+        }
+        if amount >= target { return pick(groups, chosen, t) }
+    }
+    fail NoChoice { why: if is_heavy { TOO_HEAVY.clone() } else { "" } }
+}
+
+/// The sum closest to `target` from above that a thousand random tries find.
+priv fn best_subset(groups: [Group], total: i64, target: i64, max_weight: i64, mut d: Dice) -> (Vec<u64>, i64) {
+    let best: Vec<u64> = [k for k in 0..groups.len()]
+    let best_sum = total
+    for _ in 0..1000u64 {
+        if best_sum == target { break }
+        let is_in: Vec<bool> = Vec.filled(groups.len(), false)
+        let sum: i64 = 0
+        let weight: i64 = 0
+        let reached = false
+        for pass in 0..2u64 {
+            if reached { break }
+            let coins: u64 = 0
+            for k in 0..groups.len() {
+                if pass == 0 && k % 64 == 0 { coins = d.below(1 << 63) }
+                let take = if pass == 0 { (coins >> (k % 63)) & 1 == 1 } else { !is_in[k] }
+                if !take { continue }
+                sum += groups[k].amount
+                weight += groups[k].weight
+                is_in[k] = true
+                if sum >= target && weight <= max_weight {
+                    reached = true
+                    if sum < best_sum {
+                        best_sum = sum
+                        best = [n for n in 0..groups.len() if is_in[n]]
+                    }
+                    sum -= groups[k].amount
+                    weight -= groups[k].weight
+                    is_in[k] = false
+                }
+            }
+        }
+    }
+    (best, best_sum)
+}
+
+/// The old way: a sum as close as possible to the target, or the smallest coin that is enough.
+priv fn knapsack(groups: [Group], t: Task, mut d: Dice) -> Choice fails { NoChoice } {
+    let enough = t.target + t.min_change
+    let is_heavy = false
+    let larger: Option<u64> = .None
+    let smaller: Vec<Group> = []
+    let total: i64 = 0
+    for k in d.order(groups.len()) {
+        let g = groups[k]
+        if g.weight > t.max_weight {
+            is_heavy = true
+            continue
+        }
+        if g.amount == t.target { return pick(groups, [k], t) }
+        if g.amount < enough {
+            smaller.push(g.clone())
+            total += g.amount
+        } else if larger is .None || g.amount < groups[larger ?? 0].amount {
+            larger = .Some(k)
+        }
+    }
+    let all: Vec<u64> = [k for k in 0..smaller.len()]
+    if total == t.target {
+        let out = pick(smaller, all, t)
+        if !out.coins.is_empty() && out.weight() <= t.max_weight { return out }
+        is_heavy = true
+    }
+    if total < t.target {
+        if larger is .Some(k) { return pick(groups, [k], t) }
+        fail NoChoice { why: if is_heavy { TOO_HEAVY.clone() } else { "" } }
+    }
+    smaller.sort_by { a, b => b.amount.cmp(a.amount) }
+    let (best, sum) = best_subset(smaller, total, t.target, t.max_weight, mut d)
+    if sum != t.target && total >= enough {
+        let (other, other_sum) = best_subset(smaller, total, enough, t.max_weight, mut d)
+        best = other
+        sum = other_sum
+    }
+    if larger is .Some(k) { if (sum != t.target && sum < enough) || groups[k].amount <= sum { return pick(groups, [k], t) } }
+    let out = pick(smaller, best, t)
+    if out.weight() > t.max_weight {
+        if larger is .Some(k) { return pick(groups, [k], t) }
+        fail NoChoice { why: TOO_HEAVY.clone() }
+    }
+    out
+}
+
+/// For high fees: looks for the lightest coins that are enough with change.
+priv fn lightest(given: [Group], t: Task) -> Choice fails { NoChoice } {
+    let groups = given.to_vec()
+    groups.sort_by { a, b => if a.amount != b.amount { b.amount.cmp(a.amount) } else { a.weight.cmp(b.weight) } }
+    let count = groups.len()
+    // What there is after each one, and the lightest of them.
+    let after: Vec<i64> = Vec.filled(count, 0i64)
+    let least: Vec<i64> = Vec.filled(count, bitcoin.MAX_MONEY)
+    let total: i64 = 0
+    let light = bitcoin.MAX_MONEY
+    let k = count
+    while k > 0 {
+        k -= 1
+        after[k] = total
+        least[k] = light
+        total += groups[k].amount
+        light = std.num.min(light, groups[k].weight)
+    }
+    let target = t.target + t.min_change
+    if total < target { fail NoChoice { why: "" } }
+    let chosen: Vec<u64> = []
+    let best: Vec<u64> = []
+    let best_amount = bitcoin.MAX_MONEY
+    let best_weight = t.max_weight
+    let is_heavy = false
+    let amount: i64 = 0
+    let weight: i64 = 0
+    let next: u64 = 0
+    for _ in 0..MAX_TRIES {
+        if next >= count { break }
+        chosen.push(next)
+        amount += groups[next].amount
+        weight += groups[next].weight
+        let last = next
+        next += 1
+        let cut = false
+        let shift = false
+        if amount + after[last] < target {
+            cut = true
+        } else if weight > best_weight {
+            if weight > t.max_weight { is_heavy = true }
+            // Something lighter could still fit here, unless nothing after is lighter.
+            if groups[last].weight <= least[last] { cut = true } else { shift = true }
+        } else if amount >= target {
+            shift = true
+            if weight < best_weight || (weight == best_weight && amount < best_amount) {
+                best = chosen.clone()
+                best_weight = weight
+                best_amount = amount
+            }
+        } else if !best.is_empty() && weight + least[last] > best_weight {
+            // One more is needed, and there isn't any light enough.
+            if groups[last].weight <= least[last] { cut = true } else { shift = true }
+        }
+        if next == count { cut = true }
+        if cut {
+            let _ = try chosen.pop()
+            amount -= groups[last].amount
+            weight -= groups[last].weight
+            shift = true
+        }
+        if !shift { continue }
+        if chosen.is_empty() {
+            // The first one was left out: there's nothing behind it.
+            if cut { break }
+        }
+        let gone = chosen[chosen.len() - 1]
+        let _ = try chosen.pop()
+        amount -= groups[gone].amount
+        weight -= groups[gone].weight
+        next = gone + 1
+        while next < count && groups[next].amount == groups[next - 1].amount && groups[next].weight >= groups[next - 1].weight { next += 1 }
+    }
+    if best.is_empty() { fail NoChoice { why: if is_heavy { TOO_HEAVY.clone() } else { "" } } }
+    pick(groups, best, t)
+}
+
+/// The least wasteful of the choices that each way finds. `discount` says what the pool counts twice.
+priv fn choose_from(groups: [Group], t: Task, mut d: Dice, p: mempool.Pool, rate: i64) -> Choice fails { NoChoice } {
+    let useful: Vec<Group> = [g.clone() for g in groups if g.amount > 0]
+    let found: Vec<Choice> = []
+    let why = ""
+    if t.max_weight <= 0 { fail NoChoice { why: "Maximum transaction weight is less than transaction weight without inputs" } }
+    if !t.from_outputs && !useful.is_empty() {
+        match try branch_and_bound(useful, t) {
+            .Ok(c) => found.push(c.clone()),
+            .Err(e) => { why = e.why.clone() }
+        }
+    }
+    let rest = t.clone()
+    rest.max_weight -= t.change_weight
+    if rest.max_weight < 0 && found.is_empty() { fail NoChoice { why: "Maximum transaction weight is too low, can not accommodate change output" } }
+    let others: Vec<Result<Choice, NoChoice>> = [try knapsack(groups, rest, mut d)]
+    if t.is_dear && !useful.is_empty() { others.push(try lightest(useful, rest)) }
+    others.push(try random_draw(useful, rest, mut d))
+    for o in others {
+        match o {
+            .Ok(c) => found.push(c.clone()),
+            .Err(e) => { if why.is_empty() { why = e.why.clone() } }
+        }
+    }
+    if found.is_empty() { fail NoChoice { why } }
+    let best: u64 = 0
+    for k in 0..found.len() {
+        found[k].set_discount(shared_bump(p, found[k].coins, rate), t)
+        // With the same waste, the one that spends more coins is better.
+        let is_better = found[k].waste < found[best].waste || (found[k].waste == found[best].waste && found[k].coins.len() > found[best].coins.len())
+        if is_better { best = k }
+    }
+    found[best].clone()
+}
+
+// What unconfirmed coins depend on.
+
+/// The transactions of the pool that `ids` need and that pay less than `rate`, themselves included.
+priv fn cheap_ancestors(p: mempool.Pool, ids: [u32], rate: i64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in p.ancestors(ids) {
+        let c = p.cluster_of(id)
+        // A miner takes it with its chunk.
+        let start: u64 = 0
+        for chunk in c.chunks {
+            for k in start..start + chunk.count {
+                if c.order[k] == id && chunk.rate.per_thousand() * 4 < rate { out.push(id) }
+            }
+            start += chunk.count
+        }
+    }
+    out
+}
+
+priv fn missing_fee(p: mempool.Pool, ids: [u32], rate: i64) -> i64 {
+    let fee: i64 = 0
+    let size: i64 = 0
+    for id in cheap_ancestors(p, ids, rate) {
+        fee += p.entry(id).modified_fee
+        size += p.entry(id).vsize()
+    }
+    std.num.max(0, mempool.fee_at(rate, size) - fee)
+}
+
+/// What a coin must add for the transactions that it depends on to pay `rate`.
+pub fn bump_of(p: mempool.Pool, o: bitcoin.OutPoint, rate: i64) -> i64 {
+    let id = p.find(o.txid) ?? return 0
+    missing_fee(p, [id], rate)
+}
+
+/// The same for several coins, which can depend on the same transactions.
+pub fn bump_of_all(p: mempool.Pool, coins: [bitcoin.OutPoint], rate: i64) -> i64 {
+    let ids: Vec<u32> = []
+    for o in coins { if p.find(o.txid) is .Some(id) { ids.push(id) } }
+    if ids.is_empty() { 0 } else { missing_fee(p, ids, rate) }
+}
+
+/// How much [[bump_of]] each coin adds to more than what all of them need.
+priv fn shared_bump(p: mempool.Pool, coins: [Coin], rate: i64) -> i64 {
+    let ids: Vec<u32> = []
+    let sum: i64 = 0
+    for c in coins {
+        if c.bump == 0 { continue }
+        sum += c.bump
+        if p.find(c.outpoint.txid) is .Some(id) { ids.push(id) }
+    }
+    if ids.len() < 2 { return 0 }
+    std.num.max(0, sum - missing_fee(p, ids, rate))
+}

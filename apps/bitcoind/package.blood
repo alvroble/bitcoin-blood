@@ -8,11 +8,13 @@ Package {
         Dep { name: "bitcoin" }
         Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "config", caps: [.Fs] }
+        Dep { name: "descriptor", caps: [.Random], allow_ffi: true }
         Dep { name: "mempool", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "mining", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "p2p", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
         Dep { name: "rpc", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
         Dep { name: "secp", allow_ffi: true }
         Dep { name: "uint", source: .Blood }
+        Dep { name: "wallet", caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

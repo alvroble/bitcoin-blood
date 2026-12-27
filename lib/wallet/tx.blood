@@ -1,0 +1,57 @@
+namespace wallet
+
+/// What became of a transaction.
+@derive(Copy, Eq)
+pub enum State {
+    /// It's in this block of the best chain, at this position.
+    Confirmed { height: u32, hash: bitcoin.Hash256, place: u32 }
+    /// It isn't in the chain. It may be in the pool.
+    Waiting
+    /// Someone gave it up, so what it spends is free again.
+    Abandoned
+    /// Another transaction that spends the same is in this block.
+    Conflicted { height: u32, hash: bitcoin.Hash256 }
+}
+
+/// A transaction that pays the wallet or spends from it.
+@derive(Eq)
+pub struct WalletTx {
+    /// The same transaction with other signatures in its witnesses.
+    pub others: Vec<bitcoin.Tx>
+    pub tx: bitcoin.Tx
+    pub txid: bitcoin.Hash256
+    pub state: State
+    /// When we saw it, and the time to show, which agrees better with the blocks.
+    pub received: i64
+    pub time: i64
+    /// They go up in the order in which transactions came.
+    pub order: i64
+    pub comment: str
+    pub comment_to: str
+    /// The transactions that this one replaced and that replaced it.
+    pub replaces: Option<bitcoin.Hash256>
+    pub replaced_by: Option<bitcoin.Hash256>
+    // The rest is worked out again each time.
+    /// It's in the pool.
+    pub in_pool: bool
+    /// Transactions of the pool that spend what this one does, or what it depends on.
+    pub pool_conflicts: Vec<bitcoin.Hash256>
+}
+
+pub fn WalletTx.is_confirmed(t: WalletTx) -> bool { t.state is .Confirmed { height: _, hash: _, place: _ } }
+
+pub fn WalletTx.is_conflicted(t: WalletTx) -> bool { t.state is .Conflicted { height: _, hash: _ } }
+
+pub fn WalletTx.is_abandoned(t: WalletTx) -> bool { t.state == State.Abandoned }
+
+pub fn WalletTx.is_coinbase(t: WalletTx) -> bool { t.tx.inputs.len() == 1 && t.tx.inputs[0].prevout == bitcoin.OutPoint.NULL }
+
+/// How something of ours was spent.
+@derive(Copy, Eq)
+pub enum Spent {
+    No
+    InBlock
+    InPool
+    /// Only the wallet knows the transaction that spends it.
+    Elsewhere
+}

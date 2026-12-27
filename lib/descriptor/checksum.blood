@@ -1,0 +1,56 @@
+namespace descriptor
+
+priv const INPUT_CHARSET: str = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ "
+priv const CHECKSUM_CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const GENERATOR: [u64; 5] = [0xf5dee51989, 0xa9fdca3312, 0x1bab10e32d, 0x3706b1677a, 0x644d626ffd]
+
+priv fn step(c: u64, value: u64) -> u64 {
+    let top = c >> 35
+    let next = ((c & 0x7ffffffff) << 5) ^ value
+    for k in 0..5u64 { if (top >> k) & 1 == 1 { next ^= GENERATOR[k] } }
+    next
+}
+
+/// The eight characters that protect a descriptor from typing errors. `.None` if it has others than those
+/// that a descriptor can have.
+pub fn checksum(text: str) -> Option<str> {
+    let known = std.bytes.of_str(INPUT_CHARSET)
+    let c: u64 = 1
+    let group: u64 = 0
+    let count: u64 = 0
+    for ch in std.bytes.of_str(text) {
+        let place: Option<u64> = .None
+        for k in 0..known.len() { if known[k] == ch { place = .Some(k) } }
+        let at = place?
+        c = step(c, at & 31)
+        group = group * 3 + (at >> 5)
+        count += 1
+        if count == 3 {
+            c = step(c, group)
+            group = 0
+            count = 0
+        }
+    }
+    if count > 0 { c = step(c, group) }
+    for _ in 0..8u64 { c = step(c, 0) }
+    c ^= 1
+    let letters = std.bytes.of_str(CHECKSUM_CHARSET)
+    let out: Vec<u8> = []
+    for k in 0..8u64 { out.push(letters[(c >> (5 * (7 - k))) & 31]) }
+    (try std.bytes.to_str_ascii(out)).ok()
+}
+
+pub fn with_checksum(text: str) -> str { "$text#${checksum(text) ?? ""}" }
+
+/// Takes the checksum off a descriptor, once it's right.
+priv fn without_checksum(text: str, required: bool) -> str fails { BadDescriptor } {
+    let parts = text.split("#")
+    if parts.len() > 2 { fail bad("Multiple '#' symbols") }
+    let body: str = parts[0].clone()
+    if parts.len() == 1 && required { fail bad("Missing checksum") }
+    let given: str = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if parts.len() == 2 && given.len() != 8 { fail bad("Expected 8 character checksum, not ${given.len()} characters") }
+    let right = checksum(body) ?? fail bad("Invalid characters in payload")
+    if parts.len() == 2 && given != right { fail bad("Provided checksum '$given' does not match computed checksum '$right'") }
+    body
+}

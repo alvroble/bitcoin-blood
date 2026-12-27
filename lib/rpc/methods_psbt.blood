@@ -1,0 +1,547 @@
+/// Partially signed transactions (BIP174, BIP370 and BIP371).
+namespace rpc
+
+priv fn read_psbt(given: str) -> signer.Psbt needs { secp.Native } fails { Problem } {
+    signer.Psbt.parse(given) catch { e => fail problem(BAD_ENCODING, "TX decode failed ${e.why}") }
+}
+
+priv fn read_psbts(j: Json) -> Vec<signer.Psbt> needs { secp.Native } fails { Problem } {
+    let list: Vec<signer.Psbt> = []
+    for item in as_list(j)? { list.push(read_psbt(as_text(item)?)?) }
+    list
+}
+
+priv fn psbt_version(j: Json) -> u32 fails { Problem } {
+    let version: i64 = if j.is_null() { 2 } else { as_i32(j)? }
+    if version != 2 && version != 0 { fail problem(BAD_PARAMETER, "The PSBT version can only be 2 or 0") }
+    version.to_u32()
+}
+
+priv fn createpsbt(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let tx = construct_from(n, a)?
+    text(signer.Psbt.new(tx, psbt_version(a.at(5))?).to_text())
+}
+
+priv fn converttopsbt(a: Args) -> Json fails { Problem } {
+    let tx = read_new_tx(a.text(0)?, a.maybe_flag(2)?) ?? fail problem(BAD_ENCODING, "TX decode failed")
+    for k in 0..tx.inputs.len() {
+        if (!tx.inputs[k].script_sig.is_empty() || !tx.inputs[k].witness.is_empty()) && !a.flag_or(1, false)? {
+            fail problem(BAD_ENCODING, "Inputs must not have scriptSigs and scriptWitnesses")
+        }
+        tx.inputs[k].script_sig = []
+        tx.inputs[k].witness = []
+    }
+    text(signer.Psbt.new(tx, psbt_version(a.at(3))?).to_text())
+}
+
+// Showing one.
+
+/// A script without the address and the descriptor.
+priv fn plain_script(s: [u8]) -> Json {
+    let out = Json.object()
+    out.set("asm", text(assembly(s, false)))
+    out.set("hex", hex_text(s))
+    out.set("type", text(kind_text(mempool.script_kind(s))))
+    out
+}
+
+priv fn add_origin(mut out: Json, o: signer.Origin) {
+    out.set("master_fingerprint", hex_text(o.fingerprint))
+    out.set("path", text("m${keys.path_text(o.path, false)}"))
+}
+
+priv fn origins_json(list: [(Vec<u8>, signer.Origin)]) -> Json {
+    let out: Vec<Json> = []
+    for pair in list {
+        let one = Json.object()
+        one.set("pubkey", hex_text(pair.0))
+        add_origin(mut one, pair.1)
+        out.push(one)
+    }
+    .List(out)
+}
+
+priv fn tap_keys_json(list: [signer.TapKey]) -> Json {
+    let out: Vec<Json> = []
+    for k in list {
+        let one = Json.object()
+        one.set("pubkey", hex_text(k.x))
+        add_origin(mut one, k.origin)
+        one.set("leaf_hashes", .List([hex_text(l) for l in k.leaves]))
+        out.push(one)
+    }
+    .List(out)
+}
+
+priv fn proprietary_json(list: [signer.Extra]) -> Json {
+    let out: Vec<Json> = []
+    for e in list {
+        // The key is the type (0xfc), who made the record, their own type and the rest.
+        let d = bitcoin.Decoder.new(e.key[1..e.key.len()])
+        let who = d.read_bytes() catch { _ => continue }
+        let kind = d.read_size() catch { _ => continue }
+        let one = Json.object()
+        one.set("identifier", hex_text(who))
+        one.set("subtype", uint_of(kind))
+        one.set("key", hex_text(e.key))
+        one.set("value", hex_text(e.value))
+        out.push(one)
+    }
+    .List(out)
+}
+
+priv fn unknown_json(list: [signer.Extra]) -> Json {
+    let out = Json.object()
+    for e in list { out.set(std.enc.hex_str(e.key), hex_text(e.value)) }
+    out
+}
+
+/// The records of the kinds from BIP373. Their values are the signers' public keys, or something of one of them.
+priv fn add_musig(mut out: Json, list: [signer.Extra], keys_kind: u8) {
+    let groups: Vec<Json> = []
+    let nonces: Vec<Json> = []
+    let sigs: Vec<Json> = []
+    for e in list {
+        let one = Json.object()
+        if e.key[0] == keys_kind {
+            one.set("aggregate_pubkey", hex_text(e.key[1..34]))
+            let all: Vec<Json> = []
+            for k in 0..e.value.len() / 33 { all.push(hex_text(e.value[k * 33..k * 33 + 33])) }
+            one.set("participant_pubkeys", .List(all))
+            groups.push(one)
+            continue
+        }
+        one.set("participant_pubkey", hex_text(e.key[1..34]))
+        one.set("aggregate_pubkey", hex_text(e.key[34..67]))
+        if e.key.len() > 67 { one.set("leaf_hash", hex_text(e.key[67..e.key.len()])) }
+        if e.key[0] == keys_kind + 1 {
+            one.set("pubnonce", hex_text(e.value))
+            nonces.push(one)
+        } else {
+            one.set("partial_sig", hex_text(e.value))
+            sigs.push(one)
+        }
+    }
+    if !groups.is_empty() { out.set("musig2_participant_pubkeys", .List(groups)) }
+    if !nonces.is_empty() { out.set("musig2_pubnonces", .List(nonces)) }
+    if !sigs.is_empty() { out.set("musig2_partial_sigs", .List(sigs)) }
+}
+
+/// The name of a type of signature.
+priv fn hash_type_name(kind: u32) -> str {
+    for pair in HASH_TYPES { if pair.1.to_u32() == kind { return pair.0.clone() } }
+    ""
+}
+
+priv const PREIMAGES: [(u8, str); 4] = [
+    (0x0a, "ripemd160_preimages"), (0x0b, "sha256_preimages"), (0x0c, "hash160_preimages"), (0x0d, "hash256_preimages")
+]
+
+priv fn describe_psbt_input(i: signer.PsbtInput, version: u32, network: bitcoin.Network) -> Json needs { secp.Native } {
+    let out = Json.object()
+    if i.utxo is .Some(o) {
+        let one = Json.object()
+        one.set("amount", amount(o.value))
+        one.set("scriptPubKey", describe_script(o.script_pubkey, network, true))
+        out.set("witness_utxo", one)
+    }
+    if i.full_tx is .Some(tx) {
+        let one = Json.object()
+        describe_tx(tx, TxView { network, with_hex: false }, mut one)
+        out.set("non_witness_utxo", one)
+    }
+    if !i.sigs.is_empty() {
+        let one = Json.object()
+        for pair in i.sigs { one.set(std.enc.hex_str(pair.0), hex_text(pair.1)) }
+        out.set("partial_signatures", one)
+    }
+    if i.sighash is .Some(kind) { out.set("sighash", text(hash_type_name(kind))) }
+    if !i.redeem_script.is_empty() { out.set("redeem_script", plain_script(i.redeem_script)) }
+    if !i.witness_script.is_empty() { out.set("witness_script", plain_script(i.witness_script)) }
+    if !i.origins.is_empty() { out.set("bip32_derivs", origins_json(i.origins)) }
+    if !i.final_sig.is_empty() {
+        let one = Json.object()
+        one.set("asm", text(assembly(i.final_sig, true)))
+        one.set("hex", hex_text(i.final_sig))
+        out.set("final_scriptSig", one)
+    }
+    if !i.final_witness.is_empty() { out.set("final_scriptwitness", .List([hex_text(item) for item in i.final_witness])) }
+    for kind in PREIMAGES {
+        let one = Json.object()
+        for e in i.preimages { if e.key[0] == kind.0 { one.set(std.enc.hex_str(e.key[1..e.key.len()]), hex_text(e.value)) } }
+        if one != Json.object() { out.set(kind.1, one) }
+    }
+    if version >= 2 {
+        out.set("previous_txid", hash_text(i.prevout.txid))
+        out.set("previous_vout", uint_of(i.prevout.index.to_u64()))
+        for pair in [("sequence", i.sequence), ("time_locktime", i.time_lock), ("height_locktime", i.height_lock)] {
+            if pair.1 is .Some(value) { out.set(pair.0, uint_of(value.to_u64())) }
+        }
+    }
+    if !i.tap_sig.is_empty() { out.set("taproot_key_path_sig", hex_text(i.tap_sig)) }
+    if !i.tap_sigs.is_empty() {
+        let list: Vec<Json> = []
+        for s in i.tap_sigs {
+            let one = Json.object()
+            one.set("pubkey", hex_text(s.x))
+            one.set("leaf_hash", hex_text(s.leaf))
+            one.set("sig", hex_text(s.sig))
+            list.push(one)
+        }
+        out.set("taproot_script_path_sigs", .List(list))
+    }
+    if !i.tap_leaves.is_empty() {
+        // One script can be in several places of the tree.
+        let list: Vec<(Vec<u8>, u8, Vec<Json>)> = []
+        for l in i.tap_leaves {
+            let is_new = true
+            for k in 0..list.len() {
+                if list[k].0 == l.script && list[k].1 == l.version {
+                    list[k].2.push(hex_text(l.control))
+                    is_new = false
+                }
+            }
+            if is_new { list.push((l.script.clone(), l.version, [hex_text(l.control)])) }
+        }
+        let all: Vec<Json> = []
+        for l in list {
+            let one = Json.object()
+            one.set("script", hex_text(l.0))
+            one.set("leaf_ver", uint_of(l.1.to_u64()))
+            one.set("control_blocks", .List(l.2.clone()))
+            all.push(one)
+        }
+        out.set("taproot_scripts", .List(all))
+    }
+    if !i.tap_keys.is_empty() { out.set("taproot_bip32_derivs", tap_keys_json(i.tap_keys)) }
+    if !i.tap_internal.is_empty() { out.set("taproot_internal_key", hex_text(i.tap_internal)) }
+    if !i.tap_root.is_empty() { out.set("taproot_merkle_root", hex_text(i.tap_root)) }
+    add_musig(mut out, i.musig, 0x1a)
+    if !i.proprietary.is_empty() { out.set("proprietary", proprietary_json(i.proprietary)) }
+    if !i.unknown.is_empty() { out.set("unknown", unknown_json(i.unknown)) }
+    out
+}
+
+priv fn describe_psbt_output(o: signer.PsbtOutput, version: u32, network: bitcoin.Network) -> Json needs { secp.Native } {
+    let out = Json.object()
+    if !o.redeem_script.is_empty() { out.set("redeem_script", plain_script(o.redeem_script)) }
+    if !o.witness_script.is_empty() { out.set("witness_script", plain_script(o.witness_script)) }
+    if !o.origins.is_empty() { out.set("bip32_derivs", origins_json(o.origins)) }
+    if version >= 2 {
+        out.set("amount", amount(o.output.value))
+        out.set("script", describe_script(o.output.script_pubkey, network, true))
+    }
+    if !o.tap_internal.is_empty() { out.set("taproot_internal_key", hex_text(o.tap_internal)) }
+    if !o.tap_tree.is_empty() {
+        let list: Vec<Json> = []
+        for leaf in o.tap_tree {
+            let one = Json.object()
+            one.set("depth", uint_of(leaf.0.to_u64()))
+            one.set("leaf_ver", uint_of(leaf.1.to_u64()))
+            one.set("script", hex_text(leaf.2))
+            list.push(one)
+        }
+        out.set("taproot_tree", .List(list))
+    }
+    if !o.tap_keys.is_empty() { out.set("taproot_bip32_derivs", tap_keys_json(o.tap_keys)) }
+    add_musig(mut out, o.musig, 0x08)
+    if !o.proprietary.is_empty() { out.set("proprietary", proprietary_json(o.proprietary)) }
+    if !o.unknown.is_empty() { out.set("unknown", unknown_json(o.unknown)) }
+    out
+}
+
+priv fn is_money(sats: i64) -> bool { sats >= 0 && sats <= bitcoin.MAX_MONEY }
+
+/// A sum of amounts, unless one of them or the sum can't be.
+priv fn sum_of(list: [i64]) -> Option<i64> {
+    let sum: i64 = 0
+    for value in list {
+        if !is_money(value) || !is_money(sum + value) { return .None }
+        sum += value
+    }
+    .Some(sum)
+}
+
+priv fn decodepsbt(n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let p = read_psbt(a.text(0)?)?
+    let network = n.chain.params.network
+    let out = Json.object()
+    if p.version < 2 {
+        let one = Json.object()
+        if p.unsigned() is .Some(tx) { describe_tx(tx, TxView { network, with_hex: false }, mut one) }
+        out.set("tx", one)
+    }
+    let xpubs: Vec<Json> = []
+    for pair in p.xpubs {
+        let one = Json.object()
+        one.set("xpub", text(address.base58check_encode(pair.0)))
+        add_origin(mut one, pair.1)
+        xpubs.push(one)
+    }
+    out.set("global_xpubs", .List(xpubs))
+    if p.version >= 2 {
+        out.set("tx_version", uint_of(p.tx_version.to_u64()))
+        if p.lock_time is .Some(time) { out.set("fallback_locktime", uint_of(time.to_u64())) }
+        out.set("input_count", uint_of(p.inputs.len()))
+        out.set("output_count", uint_of(p.outputs.len()))
+        if p.modifiable is .Some(bits) {
+            out.set("inputs_modifiable", flag(bits & 1 != 0))
+            out.set("outputs_modifiable", flag(bits & 2 != 0))
+            out.set("has_sighash_single", flag(bits & 4 != 0))
+        }
+    }
+    out.set("psbt_version", uint_of(p.version.to_u64()))
+    out.set("proprietary", proprietary_json(p.proprietary))
+    out.set("unknown", unknown_json(p.unknown))
+    let ins: Vec<i64> = []
+    let inputs: Vec<Json> = []
+    for i in p.inputs {
+        if i.spent() is .Some(o) { ins.push(o.value) }
+        inputs.push(describe_psbt_input(i, p.version, network))
+    }
+    out.set("inputs", .List(inputs))
+    out.set("outputs", .List([describe_psbt_output(o, p.version, network) for o in p.outputs]))
+    let outs: Vec<i64> = [o.output.value for o in p.outputs]
+    if ins.len() == p.inputs.len() {
+        if sum_of(ins) is .Some(total) { if sum_of(outs) is .Some(paid) { out.set("fee", amount(total - paid)) } }
+    }
+    out
+}
+
+// Putting them together.
+
+priv fn combinepsbt(a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let list = read_psbts(a.at(0))?
+    if list.is_empty() { fail problem(BAD_PARAMETER, "Parameter 'txs' cannot be empty") }
+    let out = list[0].clone()
+    for k in 1..list.len() { if !out.merge(list[k]) { fail problem(BAD_PARAMETER, "PSBTs not compatible (different transactions)") } }
+    text(out.to_text())
+}
+
+priv fn joinpsbts(a: Args) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    let items = as_list(a.at(0))?
+    if items.len() <= 1 { fail problem(BAD_PARAMETER, "At least two PSBTs are required to join PSBTs.") }
+    let out = signer.Psbt.new(bitcoin.Tx { version: 1, inputs: [], outputs: [], lock_time: 0xffffffff }, 0)
+    for item in items {
+        let p = read_psbt(as_text(item)?)?
+        if p.version != 0 { fail problem(BAD_PARAMETER, "joinpsbts only operates on version 0 PSBTs") }
+        out.tx_version = std.num.max(out.tx_version, p.tx_version)
+        out.lock_time = .Some(std.num.min(out.lock_time ?? 0xffffffff, p.lock_time ?? 0))
+        for i in p.inputs {
+            for other in out.inputs {
+                if other.prevout == i.prevout { fail problem(BAD_PARAMETER, "Input ${i.prevout.txid}:${i.prevout.index} exists in multiple PSBTs") }
+            }
+            let bare = i.clone()
+            // The signatures don't cover the new inputs and outputs.
+            bare.sigs = []
+            bare.final_sig = []
+            bare.final_witness = []
+            out.inputs.push(bare)
+        }
+        for o in p.outputs { out.outputs.push(o.clone()) }
+        out.merge_globals(p)
+    }
+    // In any order, so that it doesn't say who brought what.
+    let dice = wallet.Dice.new() catch { e => fail problem(MISC_ERROR, e.why.clone()) }
+    let inputs = out.inputs.clone()
+    let outputs = out.outputs.clone()
+    let k: u64 = 0
+    for at in dice.order(inputs.len()) {
+        out.inputs[k] = inputs[at].clone()
+        k += 1
+    }
+    k = 0
+    for at in dice.order(outputs.len()) {
+        out.outputs[k] = outputs[at].clone()
+        k += 1
+    }
+    text(out.to_text())
+}
+
+priv fn finalizepsbt(a: Args) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    let p = read_psbt(a.text(0)?)?
+    let is_done = p.finalize()
+    let out = Json.object()
+    let tx = if is_done && a.flag_or(1, true)? { p.extract() } else { Option<bitcoin.Tx>.None }
+    if tx is .Some(t) { out.set("hex", hex_text(t.encode(.Include))) } else { out.set("psbt", text(p.to_text())) }
+    out.set("complete", flag(is_done))
+    out
+}
+
+/// Whether every input has a final script that is right.
+priv fn is_all_signed(p: signer.Psbt) -> bool needs { secp.Native } {
+    let .Some(job) = p.job() else { return false }
+    for k in 0..p.inputs.len() { if !p.is_signed(job, k) { return false } }
+    true
+}
+
+// What's missing.
+
+priv fn invalid_psbt(why: str) -> Json {
+    let out = Json.object()
+    out.set("next", text("creator"))
+    out.set("error", text(why))
+    out
+}
+
+priv const ROLES: [str; 4] = ["updater", "signer", "finalizer", "extractor"]
+
+priv fn analyzepsbt(a: Args) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    let p = read_psbt(a.text(0)?)?
+    let job = p.job() ?? return invalid_psbt("PSBT cannot be made into a valid transaction")
+    let total: i64 = 0
+    let lowest: u64 = 3
+    let knows_fee = true
+    let list: Vec<Json> = []
+    for k in 0..p.inputs.len() {
+        let role: u64 = 3
+        let one = Json.object()
+        let spent = p.inputs[k].spent()
+        if spent is .Some(o) {
+            if !is_money(o.value) || !is_money(total + o.value) { return invalid_psbt("PSBT is not valid. Input $k has invalid value") }
+            total += o.value
+            if chain.is_unspendable(o.script_pubkey) { return invalid_psbt("PSBT is not valid. Input $k spends unspendable output") }
+        } else {
+            if p.inputs[k].full_tx is .Some(tx) { if p.inputs[k].prevout.index.to_u64() >= tx.outputs.len() { return invalid_psbt("PSBT is not valid. Input $k specifies invalid prevout") } }
+            role = 0
+            knows_fee = false
+        }
+        let is_final = p.is_signed(job, k)
+        one.set("has_utxo", flag(spent is .Some(_)))
+        one.set("is_final", flag(is_final))
+        let lost = Json.object()
+        if !is_final && spent is .Some(_) {
+            let missing = signer.Missing.new()
+            let copy = p.clone()
+            let its = job.clone()
+            role = 2
+            if (try copy.sign_input(mut its, k, signer.Provider.new(), p.inputs[k].sighash, true, mut missing)) is .Err(_) {
+                if !missing.keys.is_empty() { lost.set("pubkeys", .List([hex_text(h) for h in missing.keys])) }
+                if !missing.redeem_script.is_empty() { lost.set("redeemscript", hex_text(missing.redeem_script)) }
+                if !missing.witness_script.is_empty() { lost.set("witnessscript", hex_text(missing.witness_script)) }
+                let only_sigs = lost == Json.object() && !missing.sigs.is_empty()
+                if !missing.sigs.is_empty() { lost.set("signatures", .List([hex_text(h) for h in missing.sigs])) }
+                role = if only_sigs { 1 } else { 0 }
+            }
+        }
+        one.set("next", text(ROLES[role]))
+        if lost != Json.object() { one.set("missing", lost) }
+        lowest = std.num.min(lowest, role)
+        list.push(one)
+    }
+    let out = Json.object()
+    if !list.is_empty() { out.set("inputs", .List(list)) }
+    if knows_fee {
+        let outs: Vec<i64> = [o.output.value for o in p.outputs]
+        let paid = sum_of(outs) ?? return invalid_psbt("PSBT is not valid. Output amount invalid")
+        let fee = total - paid
+        if guess_size(p) is .Some(size) {
+            out.set("estimated_vsize", int(size))
+            out.set("estimated_feerate", amount((mempool.Rate { fee, size }).per_thousand()))
+        }
+        out.set("fee", amount(fee))
+    }
+    out.set("next", text(ROLES[lowest]))
+    out
+}
+
+/// The virtual size that the transaction will have, if what's there is enough to know.
+priv fn guess_size(p: signer.Psbt) -> Option<i64> needs { std.sys.Random, secp.Native } {
+    let job = p.job()?
+    let tx = p.unsigned()?
+    job.making = .Fake(false)
+    for k in 0..tx.inputs.len() {
+        let o = p.inputs[k].spent()?
+        let s = p.inputs[k].known()
+        if !job.solve(k, o.script_pubkey, signer.Provider.new(), mut s) { return .None }
+        tx.inputs[k].script_sig = s.script_sig.clone()
+        tx.inputs[k].witness = s.witness.clone()
+    }
+    .Some(((tx.weight() + 3) / 4).to_i64())
+}
+
+// Adding what we know.
+
+/// Whether an output is spent with a witness, as far as `p` can tell.
+priv fn is_segwit_output(s: [u8], p: signer.Provider) -> bool {
+    if script.witness_version(s) is .Some(_) { return true }
+    let .ScriptHash(hash) = signer.shape_of(s) else { return false }
+    for inner in p.scripts { if bitcoin.hash160(inner) == hash { return script.witness_version(inner) is .Some(_) } }
+    false
+}
+
+/// Fills a PSBT with what the node and `p` know, and signs with the secrets that `p` has.
+priv fn process_psbt(
+    v: Service,
+    mut n: p2p.Node,
+    given: str,
+    p: signer.Provider,
+    kind: Option<u32>,
+    finalize: bool,
+) -> signer.Psbt needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let out = read_psbt(given)?
+    for k in 0..out.inputs.len() {
+        if out.inputs[k].full_tx is .Some(_) { continue }
+        let at = out.inputs[k].prevout
+        if v.options.index_txs {
+            if find_indexed(mut n, at.txid)? is .Some(known) { out.inputs[k].full_tx = .Some(read_block(n.chain, known.0)?.txs[known.1].clone()) }
+        }
+        if out.inputs[k].full_tx is .None { if n.pool.find(at.txid) is .Some(id) { out.inputs[k].full_tx = .Some(n.pool.entry(id).tx.clone()) } }
+        if out.inputs[k].full_tx is .Some(_) { continue }
+        if find_output(mut n, at)? is .Some(o) { if is_segwit_output(o.script_pubkey, p) { out.inputs[k].utxo = .Some(o) } }
+    }
+    let job = out.job() ?? fail psbt_problem(.InvalidTx)
+    for k in 0..out.inputs.len() {
+        let missing = signer.Missing.new()
+        if (try out.sign_input(mut job, k, p, kind, finalize, mut missing)) is .Err(.SighashMismatch) { fail psbt_problem(.SighashMismatch) }
+    }
+    for k in 0..out.outputs.len() { out.update_output(k, p) }
+    out.drop_full_txs()
+    out
+}
+
+priv fn psbt_problem(why: signer.PsbtProblem) -> Problem {
+    match why {
+        .MissingInputs => problem(VERIFY_ERROR, "Inputs missing or spent"),
+        .SighashMismatch => problem(BAD_ENCODING, "Specified sighash value does not match value stored in PSBT"),
+        .Incomplete => problem(VERIFY_ERROR, "Input needs additional signatures or other data"),
+        .InvalidTx => problem(VERIFY_ERROR, "The transaction cannot be valid"),
+    }
+}
+
+/// The keys and scripts of a list of descriptors.
+priv fn read_providers(j: Json, network: bitcoin.Network) -> signer.Provider needs { secp.Native } fails { Problem } {
+    let p = signer.Provider.new()
+    if j.is_null() { return p }
+    for item in as_list(j)? { let _ = read_scripts(item, network, mut p)? }
+    p
+}
+
+/// The same without saying where the keys come from.
+priv fn without_origins(p: signer.Provider) -> signer.Provider {
+    let out = p.clone()
+    for k in 0..out.keys.len() { out.keys[k].origin = .None }
+    out
+}
+
+priv fn utxoupdatepsbt(v: Service, mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let p = read_providers(a.at(1), n.chain.params.network)?.public()
+    text(process_psbt(v, mut n, a.text(0)?, p, .None, false)?.to_text())
+}
+
+/// A PSBT after signing it, and the transaction if it's ready.
+priv fn describe_processed(p: signer.Psbt, with_hex: bool) -> Json needs { secp.Native } {
+    let is_done = is_all_signed(p)
+    let out = Json.object()
+    out.set("psbt", text(p.to_text()))
+    out.set("complete", flag(is_done))
+    if is_done && with_hex { if p.extract() is .Some(tx) { out.set("hex", hex_text(tx.encode(.Include))) } }
+    out
+}
+
+priv fn descriptorprocesspsbt(v: Service, mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let p = read_providers(a.at(1), n.chain.params.network)?
+    let kind = read_hash_type(a.at(2))?
+    if !a.flag_or(3, true)? { p = without_origins(p) }
+    describe_processed(process_psbt(v, mut n, a.text(0)?, p, kind, a.flag_or(4, true)?)?, true)
+}

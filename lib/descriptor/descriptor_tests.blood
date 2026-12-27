@@ -1,0 +1,91 @@
+namespace descriptor
+
+// `testdata/descriptors.tsv` has the cases of Bitcoin Core's descriptor_tests.cpp. See tools/gen-descriptor-vectors.py.
+priv fn read_rows() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/descriptor/testdata/descriptors.tsv")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() { if !line.is_empty() { rows.push(line.split("\t")) } }
+    rows
+}
+
+priv fn scripts_at(n: Node, place: u32) -> str needs { secp.Native } {
+    let p = signer.Provider.new()
+    let scripts = n.expand(place, mut p) ?? []
+    let out = ""
+    for k in 0..scripts.len() {
+        if k > 0 { out.push(",") }
+        out.push(std.enc.hex_str(scripts[k]))
+    }
+    out
+}
+
+// The texts of the cases use `h` or `'` at will.
+priv fn plain_marks(text: str) -> str { text.replace("'", "h") }
+
+test "descriptors read, write and expand like in Bitcoin Core's descriptor_tests.cpp" {
+    provide { std.sys.Host, secp.Native } {
+        let count: u64 = 0
+        for row in read_rows()? {
+            if row[0] != "ok" { continue }
+            count += 1
+            let expected_text: str = row[2].split("#")[0].clone()
+            let private = parse(row[1], .Mainnet, false)?[0].clone()
+            let public = parse(row[2], .Mainnet, false)?[0].clone()
+            let pub_text = private.to_text(.Public, .Mainnet) ?? ""
+            assert plain_marks(pub_text) == plain_marks(expected_text)
+            assert (public.to_text(.Public, .Mainnet) ?? "") == expected_text
+            if private.has_all_secrets() { assert plain_marks(private.to_text(.Private, .Mainnet) ?? "") == plain_marks(row[1].split("#")[0]) }
+            assert (private.to_text(.Normalized, .Mainnet) ?? "") == row[3].split("#")[0]
+            assert private.is_range() == (row[4] == "range")
+            let kind = "-"
+            if private.output_type() is .Some(t) { kind = t.to_text() }
+            assert kind == row[5]
+            let expected = row[6].split(";")
+            let locked = private.clone()
+            locked.lock(0, 3)
+            assert !locked.has_secrets()
+            for place in 0..expected.len() - 1 {
+                assert scripts_at(private, place.to_u32()) == expected[place]
+                assert scripts_at(locked, place.to_u32()) == expected[place]
+            }
+            if private.is_single() && private.output_type() is .Some(_) {
+                assert private.script_size() == .Some(expected[0].len() / 2)
+                assert private.unlock_weight(true) is .Some(_)
+            }
+            // What was locked opens with its secrets.
+            locked.unlock(private.secrets())
+            assert locked.to_text(.Private, .Mainnet) == private.to_text(.Private, .Mainnet)
+            assert scripts_at(locked, 5) == scripts_at(private, 5)
+        }
+        assert count == 42
+    }
+}
+
+test "what isn't a descriptor gives Bitcoin Core's reasons" {
+    provide { std.sys.Host, secp.Native } {
+        for row in read_rows()? {
+            if row[0] != "bad" { continue }
+            for text in [row[1].clone(), row[2].clone()] {
+                if text.is_empty() { continue }
+                let why = "it was read"
+                if (try parse(text, .Mainnet, false)) is .Err(e) { why = e.why.clone() }
+                if why == "it was read" || (text == row[2] && why != row[3]) { assert "$text: $why" == "$text: ${row[3]}" }
+            }
+        }
+    }
+}
+
+test "a script is described with the keys that are known" {
+    provide { std.sys.Host, secp.Native } {
+        let text = "sh(wsh(multi(2,[00000001/1h]03a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd,0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)))"
+        let n = parse(text, .Mainnet, false)?[0].clone()
+        let p = signer.Provider.new()
+        let scripts = n.expand(0, mut p) ?? []
+        let back = infer(scripts[0], p, .Mainnet)
+        // A key without a known path says where it is: at the start of its own.
+        assert (back.to_text(.Public, .Mainnet) ?? "").contains("multi(2,[00000001/1h]03a34b")
+        assert scripts_at(back, 0) == std.enc.hex_str(scripts[0])
+        let nothing = infer(scripts[0], signer.Provider.new(), .Mainnet)
+        assert nothing.kind == Kind.Addr
+    }
+}

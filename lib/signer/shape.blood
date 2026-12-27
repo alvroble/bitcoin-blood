@@ -1,0 +1,69 @@
+namespace signer
+
+/// The kinds of script that a signer understands.
+pub enum Shape {
+    Key(Vec<u8>)
+    KeyHash(Vec<u8>)
+    ScriptHash(Vec<u8>)
+    Multisig { needed: u64, keys: Vec<Vec<u8>> }
+    WitnessKeyHash(Vec<u8>)
+    WitnessScriptHash(Vec<u8>)
+    Taproot(Vec<u8>)
+    /// Anyone can spend it, with nothing.
+    Anchor
+    Other
+}
+
+priv fn is_key(bytes: [u8]) -> bool {
+    (bytes.len() == 33 && (bytes[0] == 2 || bytes[0] == 3)) || (bytes.len() == 65 && (bytes[0] == 4 || bytes[0] == 6 || bytes[0] == 7))
+}
+
+/// The number that an instruction puts on the stack, if it's a small one in its shortest form.
+priv fn small_number(s: [u8], ins: script.Instruction) -> Option<u64> {
+    if ins.op >= script.OP_1 && ins.op <= script.OP_16 { return .Some((ins.op - 0x50).to_u64()) }
+    if ins.op == 1 && s[ins.start] > 16 && s[ins.start] <= 20 { return .Some(s[ins.start].to_u64()) }
+    .None
+}
+
+priv fn multisig(s: [u8]) -> Option<Shape> {
+    if s.is_empty() || s[s.len() - 1] != script.OP_CHECKMULTISIG { return .None }
+    let at: u64 = 0
+    let needed = small_number(s, script.next_instruction(s, mut at)?)?
+    let keys: Vec<Vec<u8>> = []
+    loop {
+        let ins = script.next_instruction(s, mut at)?
+        let data = s[ins.start..ins.end]
+        if ins.op <= 0x4b && is_key(data) {
+            keys.push(data.to_vec())
+            continue
+        }
+        let count = small_number(s, ins)?
+        if count != keys.len() || needed > count || at + 1 != s.len() { return .None }
+        return .Some(.Multisig { needed, keys })
+    }
+}
+
+pub fn shape_of(s: [u8]) -> Shape {
+    let n = s.len()
+    if n == 25 && s[0..3] == [0x76u8, 0xa9, 0x14] && s[23..25] == [0x88u8, 0xac] { return .KeyHash(s[3..23].to_vec()) }
+    if n == 23 && s[0..2] == [0xa9u8, 0x14] && s[22] == 0x87 { return .ScriptHash(s[2..22].to_vec()) }
+    if n == 22 && s[0..2] == [0u8, 0x14] { return .WitnessKeyHash(s[2..22].to_vec()) }
+    if n == 34 && s[0..2] == [0u8, 0x20] { return .WitnessScriptHash(s[2..34].to_vec()) }
+    if n == 34 && s[0..2] == [0x51u8, 0x20] { return .Taproot(s[2..34].to_vec()) }
+    if s == [0x51u8, 0x02, 0x4e, 0x73] { return .Anchor }
+    if (n == 35 || n == 67) && s[0].to_u64() == n - 2 && s[n - 1] == script.OP_CHECKSIG && is_key(s[1..n - 1]) { return .Key(s[1..n - 1].to_vec()) }
+    multisig(s) ?? .Other
+}
+
+/// A script with these pieces one after another.
+pub fn join(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+pub fn pay_to_key_hash(hash: [u8]) -> Vec<u8> { join([[0x76, 0xa9, 0x14], hash, [0x88, 0xac]]) }
+
+pub fn pay_to_script(s: [u8]) -> Vec<u8> { join([[0xa9, 0x14], bitcoin.hash160(s), [0x87]]) }
+
+pub fn pay_to_witness_script(s: [u8]) -> Vec<u8> { join([[0, 0x20], std.crypto.sha256(s)]) }

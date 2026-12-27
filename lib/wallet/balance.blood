@@ -1,0 +1,244 @@
+/// What the wallet has.
+namespace wallet
+
+/// How many blocks deep a transaction is. Below zero, how deep is the block that has a conflict.
+pub fn Wallet.depth(w: Wallet, at: u64) -> i64 {
+    match w.txs[at].state {
+        .Confirmed { height, hash: _, place: _ } => w.height.to_i64() - height.to_i64() + 1,
+        .Conflicted { height, hash: _ } => 0 - (w.height.to_i64() - height.to_i64() + 1),
+        _ => 0,
+    }
+}
+
+/// How many more blocks until a coinbase can be spent.
+pub fn Wallet.blocks_to_maturity(w: Wallet, at: u64) -> i64 {
+    if !w.txs[at].is_coinbase() { return 0 }
+    std.num.max(0, COINBASE_MATURITY.to_i64() + 1 - w.depth(at))
+}
+
+pub fn Wallet.how_spent(w: Wallet, o: bitcoin.OutPoint) -> Spent {
+    let out = Spent.No
+    for s in w.spenders.get_cloned(o) ?? [] {
+        let t = w.txs[s.to_u64()]
+        if t.is_confirmed() { return .InBlock }
+        if t.in_pool { return .InPool }
+        if t.state is .Waiting && t.pool_conflicts.is_empty() { out = .Elsewhere }
+    }
+    out
+}
+
+pub fn Wallet.is_spent(w: Wallet, o: bitcoin.OutPoint) -> bool { w.how_spent(o) != Spent.No }
+
+/// Whether nobody else can take back a transaction: it's in a block, or it's ours and in the pool.
+pub fn Wallet.is_trusted(w: Wallet, at: u64) -> bool {
+    let known: Map<u32, bool> = Map.new()
+    trusted_in(w, at, mut known)
+}
+
+priv fn trusted_in(w: Wallet, at: u64, mut known: Map<u32, bool>) -> bool {
+    let k = at.to_u32()
+    if known.get_cloned(k) is .Some(answer) { return answer }
+    let answer = trusted_now(w, at, mut known)
+    known.insert(k, answer)
+    answer
+}
+
+priv fn trusted_now(w: Wallet, at: u64, mut known: Map<u32, bool>) -> bool {
+    let t = w.txs[at]
+    if t.is_confirmed() { return true }
+    if t.is_conflicted() || !t.in_pool || !w.options.spend_unconfirmed || !w.is_from_us(t.tx) { return false }
+    for i in t.tx.inputs {
+        if w.our_output(i.prevout) is .None { return false }
+        let .Some(parent) = w.find_tx(i.prevout.txid) else { return false }
+        if !trusted_in(w, parent, mut known) { return false }
+    }
+    true
+}
+
+pub struct Balance {
+    pub trusted: i64
+    /// In the pool and from others.
+    pub pending: i64
+    /// From blocks too recent to spend.
+    pub immature: i64
+    /// At addresses that were spent from.
+    pub reused: i64
+    /// What our transactions that no one has yet took from the others. It's below zero.
+    pub unsent: i64
+}
+
+pub fn Wallet.balance(w: Wallet, min_depth: i64, avoid_reuse: bool, with_unsent: bool) -> Balance {
+    let out = Balance { trusted: 0, pending: 0, immature: 0, reused: 0, unsent: 0 }
+    let known: Map<u32, bool> = Map.new()
+    for coin in w.coins {
+        let at = coin.0.to_u64()
+        let t = w.txs[at]
+        let spent = w.how_spent(bitcoin.OutPoint { txid: t.txid, index: coin.1 })
+        if spent == .InBlock || spent == .InPool || (spent == .Elsewhere && !with_unsent) { continue }
+        let o = t.tx.outputs[coin.1.to_u64()]
+        let is_safe = trusted_in(w, at, mut known)
+        let is_immature = t.is_confirmed() && w.blocks_to_maturity(at) > 0
+        let is_trusted = is_safe && w.depth(at) >= min_depth
+        if !is_immature && !is_trusted && (is_safe || !t.in_pool) { continue }
+        if avoid_reuse && w.avoids_reuse && w.is_reused(o.script_pubkey) {
+            out.reused += o.value
+        } else if is_immature {
+            out.immature += o.value
+        } else if is_trusted {
+            out.trusted += o.value
+        } else {
+            out.pending += o.value
+        }
+        if spent == .Elsewhere { out.unsent -= o.value }
+    }
+    out
+}
+
+/// What the wallet put into a transaction.
+pub fn Wallet.debit(w: Wallet, tx: bitcoin.Tx) -> i64 {
+    let sum: i64 = 0
+    for i in tx.inputs { if w.our_output(i.prevout) is .Some(o) { sum += o.value } }
+    sum
+}
+
+/// What the wallet got from it.
+pub fn Wallet.credit(w: Wallet, tx: bitcoin.Tx) -> i64 {
+    let sum: i64 = 0
+    for o in tx.outputs { if w.is_mine(o.script_pubkey) { sum += o.value } }
+    sum
+}
+
+/// Whether an output of ours came back to us. An address without a name wasn't given to anybody.
+pub fn Wallet.is_change(w: Wallet, s: [u8]) -> bool { w.is_mine(s) && w.label_of(s) is .None }
+
+/// Something that can be spent.
+pub struct Coin {
+    pub outpoint: bitcoin.OutPoint
+    pub output: bitcoin.TxOut
+    pub depth: i64
+    /// What the input weighs once signed, in virtual bytes. `.None` if we don't know how to spend it.
+    pub size: Option<i64>
+    /// Nobody else can take it back.
+    pub is_safe: bool
+    pub is_from_us: bool
+    pub is_reused: bool
+    /// The fee to spend it, now and in the long term.
+    pub fee: i64
+    pub long_fee: i64
+    /// What it must add so that the transactions that it depends on get into a block as soon.
+    pub bump: i64
+}
+
+pub fn Coin.effective(c: Coin) -> i64 { c.output.value - c.fee - c.bump }
+
+/// Which coins to look for.
+pub struct Wanted {
+    pub min_depth: i64 = 0
+    pub max_depth: i64 = 9_999_999
+    pub with_unsafe: bool = false
+    pub with_locked: bool = false
+    pub with_reused: bool = true
+    pub with_immature: bool = false
+    pub min_amount: i64 = 1
+    pub max_amount: i64 = bitcoin.MAX_MONEY
+    /// Only the ones that a transaction of this version can spend while unconfirmed.
+    pub version: Option<u32> = .None
+}
+
+pub fn Wallet.is_coin_locked(w: Wallet, o: bitcoin.OutPoint) -> bool {
+    for l in w.locked { if l.0 == o { return true } }
+    false
+}
+
+pub fn Wallet.coins(w: Wallet, p: mempool.Pool, want: Wanted) -> Vec<Coin> needs { secp.Native } {
+    let out: Vec<Coin> = []
+    let known: Map<u32, bool> = Map.new()
+    let sizes: Map<u32, Option<i64>> = Map.new()
+    for coin in w.coins {
+        let at = coin.0.to_u64()
+        let t = w.txs[at]
+        let depth = w.depth(at)
+        if depth < 0 || (depth == 0 && !t.in_pool) || depth < want.min_depth || depth > want.max_depth { continue }
+        if !want.with_immature && w.blocks_to_maturity(at) > 0 { continue }
+        let o = t.tx.outputs[coin.1.to_u64()]
+        if o.value < want.min_amount || o.value > want.max_amount { continue }
+        let outpoint = bitcoin.OutPoint { txid: t.txid, index: coin.1 }
+        if w.is_spent(outpoint) || (!want.with_locked && w.is_coin_locked(outpoint)) { continue }
+        let is_safe = trusted_in(w, at, mut known)
+        // What replaces another or was replaced can still change.
+        if depth == 0 && (t.replaces is .Some(_) || t.replaced_by is .Some(_)) { is_safe = false }
+        if !is_safe && !want.with_unsafe { continue }
+        let is_reused = w.is_reused(o.script_pubkey)
+        if is_reused && !want.with_reused { continue }
+        if depth == 0 && want.version is .Some(v) {
+            if (v == 3) != (t.tx.version == 3) { continue }
+            // Such a transaction can have only one parent and one child in the pool.
+            if v == 3 && p.find(t.txid) is .Some(id) { if !p.entry(id).parents.is_empty() || !p.entry(id).children.is_empty() { continue } }
+        }
+        out.push(Coin {
+            outpoint
+            output: o.clone()
+            depth
+            size: w.input_size(o.script_pubkey, w.is_watch_only, mut sizes)
+            is_safe
+            is_from_us: w.is_from_us(t.tx)
+            is_reused
+            fee: 0
+            long_fee: 0
+            bump: 0
+        })
+    }
+    if want.version == .Some(3) { only_one_parent(out) } else { out }
+}
+
+/// A version 3 transaction can have only one parent in the pool: leaves the one that gives the most.
+priv fn only_one_parent(coins: [Coin]) -> Vec<Coin> {
+    let given: Map<bitcoin.Hash256, i64> = Map.new()
+    let best: Option<bitcoin.Hash256> = .None
+    let most: i64 = 0
+    for c in coins {
+        if c.depth != 0 { continue }
+        let sum = (given.get_cloned(c.outpoint.txid) ?? 0) + c.output.value
+        given.insert(c.outpoint.txid, sum)
+        if sum > most {
+            most = sum
+            best = .Some(c.outpoint.txid)
+        }
+    }
+    [c.clone() for c in coins if c.depth != 0 || best == .Some(c.outpoint.txid)]
+}
+
+/// What an input that spends a script weighs, in virtual bytes. With `max_sig`, its signatures are as long as
+/// they can be: whoever signs may not look for short ones, as this wallet does.
+pub fn Wallet.input_size(w: Wallet, s: [u8], max_sig: bool, mut sizes: Map<u32, Option<i64>>) -> Option<i64> needs { secp.Native } {
+    let (at, _) = w.find_script(s)?
+    if w.slots[at.to_u64()].desc.is_single() {
+        // Every place of a slot weighs the same.
+        if sizes.get_cloned(at) is .Some(known) { return known }
+    }
+    let size: Option<i64> = .None
+    if w.input_weight(s, true, max_sig) is .Some(weight) { size = .Some((weight + 3) / 4) }
+    if w.slots[at.to_u64()].desc.is_single() { sizes.insert(at, size) }
+    size
+}
+
+/// The same in weight units. `with_witness` is whether some input of the transaction has a witness.
+pub fn Wallet.input_weight(w: Wallet, s: [u8], with_witness: bool, max_sig: bool) -> Option<i64> needs { secp.Native } {
+    input_weight(descriptor.infer(s, w.provider(s)?, w.network), with_witness, max_sig)
+}
+
+priv fn input_weight(d: descriptor.Node, with_witness: bool, max_sig: bool) -> Option<i64> {
+    let weight = d.unlock_weight(max_sig)?
+    let count = d.unlock_count()?
+    let has_witness = is_segwit(d)
+    let sig_len = if has_witness { 1 } else { bitcoin.size_len(weight / 4) }
+    let stack_len: u64 = if has_witness { bitcoin.size_len(count) } else if with_witness { 1 } else { 0 }
+    .Some(((40 + sig_len) * 4 + stack_len + weight).to_i64())
+}
+
+priv fn is_segwit(d: descriptor.Node) -> bool {
+    match d.output_type() {
+        .Some(.Legacy) | .None => false,
+        .Some(_) => true,
+    }
+}

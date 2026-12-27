@@ -715,19 +715,21 @@ pub fn accept_package(
 }
 
 /// Puts back what was in blocks that left the best chain, the oldest first, and takes out what can't be
-/// in the next block of the new one.
+/// in the next block of the new one. The first `forgotten` ones don't come back.
 pub fn reorganize(
     mut p: Pool,
     mut c: chain.Chain,
     txs: [bitcoin.Tx],
+    forgotten: u64,
     now: i64,
 ) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let back: Vec<u32> = []
     // If there are too many, the ones from the last blocks don't come back.
     let memory: u64 = 0
-    for tx in txs {
+    for k in 0..txs.len() {
+        let tx = txs[k]
         memory += memory_of(tx)
-        if !tx.is_coinbase() && memory <= MAX_BACK {
+        if k >= forgotten && !tx.is_coinbase() && memory <= MAX_BACK {
             match try check_one(mut p, mut c, tx, now, Mode { from_block: true }) {
                 .Ok(ready) => {
                     enter(mut p, c, ready, now, true)

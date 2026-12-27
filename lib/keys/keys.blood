@@ -1,0 +1,170 @@
+namespace keys
+
+/// A secret key, and whether its public key is written in 33 bytes.
+@derive(Copy, Eq)
+pub struct Secret {
+    pub bytes: [u8; 32]
+    pub compressed: bool
+}
+
+/// The public key. `secret` must be valid, as everything that makes one checks.
+pub fn Secret.key(s: Secret) -> Vec<u8> needs { secp.Native } { secp.key_of(s.bytes, s.compressed) ?? [] }
+
+priv fn to_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for k in 0..32u64 { out[k] = bytes[k] }
+    out
+}
+
+/// The byte in front of a secret key's text.
+priv fn secret_version(network: bitcoin.Network) -> u8 { if network == bitcoin.Network.Mainnet { 128 } else { 239 } }
+
+/// Reads a secret key in the usual text form (WIF).
+pub fn Secret.parse(text: str, network: bitcoin.Network) -> Option<Secret> needs { secp.Native } {
+    let raw = address.base58check_decode(text)?
+    let compressed = raw.len() == 34 && raw[33] == 1
+    if raw[0..std.num.min(1, raw.len())] != [secret_version(network)] || (raw.len() != 33 && !compressed) { return .None }
+    let bytes = to_32(raw[1..33])
+    let _ = secp.key_of(bytes, true)?
+    .Some(Secret { bytes, compressed })
+}
+
+pub fn Secret.to_text(s: Secret, network: bitcoin.Network) -> str {
+    let raw: Vec<u8> = [secret_version(network)]
+    for b in s.bytes { raw.push(b) }
+    if s.compressed { raw.push(1) }
+    address.base58check_encode(raw)
+}
+
+/// What marks a derivation step that needs the secret key.
+pub const HARDENED: u32 = 0x80000000
+
+/// A key that others derive from (BIP32).
+@derive(Eq)
+pub struct ExtKey {
+    pub depth: u8
+    /// The start of the hash of the key that this one derives from.
+    pub parent: [u8; 4]
+    pub child: u32
+    pub chain_code: [u8; 32]
+    /// The public key, in 33 bytes.
+    pub key: Vec<u8>
+    pub secret: Option<[u8; 32]>
+}
+
+/// The first four bytes of a key's hash, which name it in paths.
+pub fn fingerprint(key: [u8]) -> [u8; 4] {
+    let hash = bitcoin.hash160(key)
+    [hash[0], hash[1], hash[2], hash[3]]
+}
+
+/// The first key of a tree.
+pub fn ExtKey.from_seed(seed: [u8]) -> Option<ExtKey> needs { secp.Native } {
+    let all = std.crypto.hmac_sha512(b"Bitcoin seed", seed)
+    let secret = to_32(all[0..32])
+    .Some(ExtKey { depth: 0, parent: [0; 4], child: 0, chain_code: to_32(all[32..64]), key: secp.key_of(secret, true)?, secret: .Some(secret) })
+}
+
+/// One step down. `.None` if the step is hardened and there's no secret key, or after 255 steps.
+pub fn ExtKey.derive(k: ExtKey, child: u32) -> Option<ExtKey> needs { secp.Native } {
+    if k.depth == 255 { return .None }
+    let data: Vec<u8> = []
+    if child & HARDENED != 0 {
+        data.push(0)
+        for b in k.secret? { data.push(b) }
+    } else {
+        data.append_copy(k.key)
+    }
+    for i in 0..4u32 { data.push((child >> (24 - 8 * i)).to_u8()) }
+    let all = std.crypto.hmac_sha512(k.chain_code, data)
+    let tweak = to_32(all[0..32])
+    let key: Vec<u8> = []
+    let secret: Option<[u8; 32]> = .None
+    if k.secret is .Some(s) {
+        let next = secp.add_to_secret(s, tweak)?
+        key = secp.key_of(next, true)?
+        secret = .Some(next)
+    } else {
+        key = secp.add_to_key(k.key, tweak)?
+    }
+    .Some(ExtKey { depth: k.depth + 1, parent: fingerprint(k.key), child, chain_code: to_32(all[32..64]), key, secret })
+}
+
+pub fn ExtKey.derive_path(k: ExtKey, path: [u32]) -> Option<ExtKey> needs { secp.Native } {
+    let at = k.clone()
+    for step in path { at = at.derive(step)? }
+    .Some(at)
+}
+
+/// The same without the secret key.
+pub fn ExtKey.public(k: ExtKey) -> ExtKey {
+    let out = k.clone()
+    out.secret = .None
+    out
+}
+
+/// The 74 bytes after the version, for the public key.
+pub fn ExtKey.encode(k: ExtKey, with_secret: bool) -> Vec<u8> {
+    let out: Vec<u8> = [k.depth]
+    for b in k.parent { out.push(b) }
+    for i in 0..4u32 { out.push((k.child >> (24 - 8 * i)).to_u8()) }
+    for b in k.chain_code { out.push(b) }
+    if with_secret {
+        out.push(0)
+        for b in k.secret ?? [0; 32] { out.push(b) }
+    } else {
+        out.append_copy(k.key)
+    }
+    out
+}
+
+/// The opposite of [[ExtKey.encode]].
+pub fn ExtKey.decode(raw: [u8], with_secret: bool) -> Option<ExtKey> needs { secp.Native } {
+    if raw.len() != 74 { return .None }
+    let child: u32 = 0
+    for b in raw[5..9] { child = (child << 8) | b.to_u32() }
+    // The first key has no parent, and nothing to say about it.
+    if raw[0] == 0 && (child != 0 || raw[1..5] != [0u8, 0, 0, 0]) { return .None }
+    let secret: Option<[u8; 32]> = .None
+    let key: Vec<u8> = []
+    if with_secret {
+        if raw[41] != 0 { return .None }
+        let bytes = to_32(raw[42..74])
+        key = secp.key_of(bytes, true)?
+        secret = .Some(bytes)
+    } else {
+        key = secp.read_key(raw[41..74], true)?
+    }
+    .Some(ExtKey { depth: raw[0], parent: [raw[1], raw[2], raw[3], raw[4]], child, chain_code: to_32(raw[9..41]), key, secret })
+}
+
+priv fn versions(network: bitcoin.Network) -> ([u8; 4], [u8; 4]) {
+    if network == bitcoin.Network.Mainnet { ([0x04, 0x88, 0xb2, 0x1e], [0x04, 0x88, 0xad, 0xe4]) } else { ([0x04, 0x35, 0x87, 0xcf], [0x04, 0x35, 0x83, 0x94]) }
+}
+
+/// The text of the public key (`xpub…`), or of the secret one (`xprv…`).
+pub fn ExtKey.to_text(k: ExtKey, with_secret: bool, network: bitcoin.Network) -> str {
+    let both = versions(network)
+    let raw = (if with_secret { both.1 } else { both.0 }).to_vec()
+    raw.append_copy(k.encode(with_secret))
+    address.base58check_encode(raw)
+}
+
+pub fn ExtKey.parse(text: str, network: bitcoin.Network) -> Option<ExtKey> needs { secp.Native } {
+    let raw = address.base58check_decode(text)?
+    if raw.len() != 78 { return .None }
+    let both = versions(network)
+    if raw[0..4] == both.0 { return ExtKey.decode(raw[4..78], false) }
+    if raw[0..4] == both.1 { return ExtKey.decode(raw[4..78], true) }
+    .None
+}
+
+/// Writes a path like `/84h/0h/0h`.
+pub fn path_text(path: [u32], apostrophe: bool) -> str {
+    let out = ""
+    for step in path {
+        out.push("/${step & ~HARDENED}")
+        if step & HARDENED != 0 { out.push(if apostrophe { "'" } else { "h" }) }
+    }
+    out
+}

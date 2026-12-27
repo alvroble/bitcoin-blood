@@ -1,0 +1,696 @@
+/// Makes transactions.
+namespace wallet
+
+priv const MAX_TX_WEIGHT: i64 = 400_000
+priv const MIN_TX_WEIGHT: i64 = 260
+/// The default limits on what an unconfirmed coin can depend on.
+priv const MAX_ANCESTORS: u64 = 25
+priv const GROUP_MAX: u64 = 100
+priv const DUST_RATE: i64 = 3000
+
+pub struct Payment {
+    pub script: Vec<u8>
+    pub value: i64
+    /// The fee comes out of this one.
+    pub pays_fee: bool
+}
+
+/// An input that someone chose.
+pub struct Chosen {
+    pub outpoint: bitcoin.OutPoint
+    pub sequence: Option<u32>
+    /// The output that it spends, if it isn't ours.
+    pub output: Option<bitcoin.TxOut>
+    /// What it weighs, if someone knows better.
+    pub weight: Option<i64>
+    pub script_sig: Vec<u8> = []
+    pub witness: Vec<Vec<u8>> = []
+}
+
+/// How to make a transaction.
+pub struct Plan {
+    /// Satoshis per 1000 virtual bytes. Without it, an estimate.
+    pub rate: Option<i64> = .None
+    /// Someone asked for the rate, even if it's below the least that the wallet uses.
+    pub force_rate: bool = false
+    /// An estimate from the pool's history.
+    pub estimate: Option<i64> = .None
+    pub change_script: Vec<u8> = []
+    pub change_type: Option<descriptor.OutputType> = .None
+    pub change_place: Option<u64> = .None
+    pub inputs: Vec<Chosen> = []
+    /// Add coins of the wallet to the chosen ones.
+    pub add_inputs: bool = true
+    pub with_unsafe: bool = false
+    pub avoid_partial: bool = false
+    pub avoid_reuse: bool = true
+    pub min_depth: i64 = 0
+    pub max_depth: i64 = 9_999_999
+    pub replaceable: Option<bool> = .None
+    pub lock_time: Option<u32> = .None
+    pub version: u32 = 2
+    pub max_weight: Option<i64> = .None
+    /// What others know about the inputs that aren't ours.
+    pub others: signer.Provider = signer.Provider.new()
+    pub sign: bool = true
+}
+
+pub struct Made {
+    pub tx: bitcoin.Tx
+    pub fee: i64
+    pub change_place: Option<u64>
+    pub reason: str
+}
+
+/// The pool and what it accepts now, for making a transaction.
+pub struct Market {
+    /// The least that the pool takes, in satoshis per 1000 virtual bytes, and the least that it relays.
+    pub floor: i64
+    pub relay_rate: i64
+    /// An estimate for very long waits, to know what isn't worth keeping.
+    pub long_estimate: Option<i64>
+    /// The time of the last block isn't far from now.
+    pub is_current: bool
+}
+
+priv fn failed(move why: str) -> WalletError { wrong(.Failed, why) }
+
+/// The rate in satoshis per virtual byte, for messages.
+pub fn rate_text(rate: i64) -> str {
+    let rest = "${rate % 1000}"
+    let zeros = ""
+    for _ in rest.len()..3 { zeros.push("0") }
+    "${rate / 1000}.$zeros$rest sat/vB"
+}
+
+pub fn money_text(sats: i64) -> str {
+    let size = if sats < 0 { 0 - sats } else { sats }
+    let rest = "${size % 100_000_000}"
+    let zeros = ""
+    for _ in rest.len()..8 { zeros.push("0") }
+    let all = "$zeros$rest"
+    // At least two decimals.
+    while all.len() > 2 && all.ends_with("0") { all = (all.strip_suffix("0") ?? all).clone() }
+    "${if sats < 0 { "-" } else { "" }}${size / 100_000_000}.$all"
+}
+
+/// The rate to use and where it comes from.
+pub fn Wallet.fee_rate(w: Wallet, plan: Plan, m: Market) -> (i64, str) {
+    let least = std.num.max(w.options.min_rate, m.relay_rate)
+    if plan.rate is .Some(r) {
+        if plan.force_rate { return (r, "User Specified") }
+        if least > r { return (least, "Minimum Required Fee") }
+        return (r, "User Specified")
+    }
+    let rate = plan.estimate ?? 0
+    let reason = "Fee Rate Estimator"
+    if rate == 0 {
+        rate = w.options.fallback_rate
+        reason = "Fallback fee"
+        if rate == 0 { return (0, reason) }
+    }
+    if rate < m.floor {
+        rate = m.floor
+        reason = "Mempool Min Fee"
+    }
+    if least > rate { return (least, "Minimum Required Fee") }
+    (rate, reason)
+}
+
+priv fn Wallet.change_type(w: Wallet, plan: Plan, to: [Payment]) -> descriptor.OutputType {
+    if plan.change_type is .Some(t) { return t }
+    if w.options.change_type is .Some(t) { return t }
+    if w.options.address_type == .Legacy { return .Legacy }
+    let any: [bool; 4] = [false; 4]
+    for p in to {
+        match signer.shape_of(p.script) {
+            .Taproot(_) => { any[3] = true }
+            .WitnessKeyHash(_) => { any[2] = true }
+            .ScriptHash(_) => { any[1] = true }
+            .KeyHash(_) => { any[0] = true }
+            _ => {}
+        }
+    }
+    let types: [descriptor.OutputType; 4] = [.Legacy, .P2shSegwit, .Bech32, .Bech32m]
+    // First what some output already is, so that the change doesn't stand out.
+    for wanted in [true, false] {
+        for k in [3u64, 2, 1, 0] { if (any[k] || (!wanted && k >= 2)) && w.active_slot(types[k], true) is .Some(_) { return types[k] } }
+    }
+    w.options.address_type
+}
+
+/// How long the output is in a transaction.
+priv fn output_size(s: [u8]) -> i64 { (8 + bitcoin.size_len(s.len()) + s.len()).to_i64() }
+
+/// Splits coins into the groups that must go together, and says how old and how deep in the pool each is.
+priv struct Sorted {
+    group: Group
+    depth: i64
+    is_ours: bool
+    ancestors: u64
+    cluster: u64
+    // Not a full group of a script that has more.
+    is_partial: bool
+    kind: u32
+}
+
+priv fn sort_coins(coins: [Coin], avoid_partial: bool, from_outputs: bool, p: mempool.Pool) -> Vec<Sorted> {
+    let lists: Vec<(Vec<Coin>, bool)> = []
+    if avoid_partial {
+        let by_script: Map<Vec<u8>, Vec<Coin>> = Map.new()
+        for c in coins {
+            let list = by_script.get_cloned(c.output.script_pubkey) ?? []
+            list.push(c.clone())
+            by_script.insert(c.output.script_pubkey.clone(), list)
+        }
+        for list in by_script.values() {
+            let at: u64 = 0
+            while at < list.len() {
+                let end = std.num.min(list.len(), at + GROUP_MAX)
+                lists.push((list[at..end].to_vec(), end - at < GROUP_MAX && list.len() > GROUP_MAX))
+                at = end
+            }
+        }
+    } else {
+        for c in coins { lists.push(([c.clone()], false)) }
+    }
+    let out: Vec<Sorted> = []
+    for l in lists {
+        let s = Sorted {
+            group: new_group(l.0, from_outputs)
+            depth: 9_999_999
+            is_ours: true
+            ancestors: 0
+            cluster: 0
+            is_partial: l.1
+            kind: kind_of(l.0[0].output.script_pubkey)
+        }
+        for c in l.0 {
+            s.depth = std.num.min(s.depth, c.depth)
+            if !c.is_from_us { s.is_ours = false }
+            if p.find(c.outpoint.txid) is .Some(id) {
+                s.ancestors += p.ancestors([id]).len()
+                s.cluster = std.num.max(s.cluster, p.cluster_of(id).order.len())
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn kind_of(s: [u8]) -> u32 {
+    match signer.shape_of(s) {
+        .KeyHash(_) => 0,
+        .ScriptHash(_) => 1,
+        .WitnessKeyHash(_) | .WitnessScriptHash(_) => 2,
+        .Taproot(_) => 3,
+        _ => 4,
+    }
+}
+
+/// Which groups may be used in one try.
+priv struct Filter {
+    ours: i64
+    theirs: i64
+    ancestors: u64
+    cluster: u64
+    with_partial: bool
+    mixed: bool
+}
+
+/// Chooses from the wallet's coins, trying first with the ones that are surest.
+priv fn Wallet.pick_coins(w: Wallet, coins: [Coin], t: Task, plan: Plan, avoid_partial: bool, p: mempool.Pool, rate: i64, mut d: Dice) -> Choice fails { NoChoice } {
+    let sorted = sort_coins(coins, avoid_partial, t.from_outputs, p)
+    let filters: Vec<Filter> = [
+        Filter { ours: 1, theirs: 6, ancestors: 0, cluster: 0, with_partial: false, mixed: false },
+        Filter { ours: 1, theirs: 1, ancestors: 0, cluster: 0, with_partial: false, mixed: true },
+    ]
+    if w.options.spend_unconfirmed {
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: 2, cluster: 2, with_partial: false, mixed: true })
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: 4, cluster: 4, with_partial: false, mixed: true })
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: MAX_ANCESTORS / 2, cluster: MAX_ANCESTORS / 2, with_partial: false, mixed: true })
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: MAX_ANCESTORS - 1, cluster: MAX_ANCESTORS - 1, with_partial: true, mixed: true })
+        if plan.with_unsafe { filters.push(Filter { ours: 0, theirs: 0, ancestors: MAX_ANCESTORS - 1, cluster: MAX_ANCESTORS - 1, with_partial: true, mixed: true }) }
+        if !w.options.reject_long_chains { filters.push(Filter { ours: 0, theirs: 1, ancestors: 1 << 40, cluster: 1 << 40, with_partial: true, mixed: true }) }
+    }
+    let why = ""
+    let usable: i64 = 0
+    let in_long_chains: i64 = 0
+    for s in sorted {
+        let fits_any = false
+        for f in filters { if fits(s, f) { fits_any = true } }
+        if fits_any {
+            usable += s.group.amount
+        } else if s.ancestors >= MAX_ANCESTORS || s.cluster >= MAX_ANCESTORS {
+            in_long_chains += s.group.amount
+        }
+    }
+    if usable < t.target {
+        if usable + in_long_chains > t.target {
+            why = "Unconfirmed UTXOs are available, but spending them creates a chain of transactions that will be rejected by the mempool"
+        }
+        fail NoChoice { why }
+    }
+    for f in filters {
+        let limited = t.clone()
+        if plan.version == 3 && (f.ours == 0 || f.theirs == 0) { // What it weighs without the inputs is out of the limit already.
+            limited.max_weight = std.num.min(limited.max_weight, 4000 - ((plan.max_weight ?? MAX_TX_WEIGHT) - t.max_weight))
+ }
+        let all: Vec<Group> = []
+        let by_kind: Vec<Vec<Group>> = [[], [], [], [], []]
+        for s in sorted {
+            if !fits(s, f) { continue }
+            all.push(s.group.clone())
+            by_kind[s.kind.to_u64()].push(s.group.clone())
+        }
+        let best: Option<Choice> = .None
+        let kinds: u64 = 0
+        // Coins of one kind tell less about us than a mix.
+        for list in by_kind {
+            if list.is_empty() { continue }
+            kinds += 1
+            match try choose_from(list, limited, mut d, p, rate) {
+                .Ok(c) => if best is .None || c.waste < (best.clone() ?? c).waste { best = .Some(c.clone()) },
+                .Err(e) => if !e.why.is_empty() { if why.is_empty() { why = e.why.clone() } },
+            }
+        }
+        if best is .Some(c) { return c.clone() }
+        if f.mixed && kinds > 1 {
+            match try choose_from(all, limited, mut d, p, rate) {
+                .Ok(c) => return c.clone(),
+                .Err(e) => if why.is_empty() { why = e.why.clone() },
+            }
+        }
+    }
+    fail NoChoice { why }
+}
+
+priv fn fits(s: Sorted, f: Filter) -> bool {
+    s.depth >= (if s.is_ours { f.ours } else { f.theirs }) && s.ancestors <= f.ancestors && s.cluster <= f.cluster && (f.with_partial || !s.is_partial)
+}
+
+/// Makes a transaction that pays `to`. It isn't sent.
+pub fn Wallet.create(
+    mut w: Wallet,
+    to: [Payment],
+    plan: Plan,
+    m: Market,
+    p: mempool.Pool,
+) -> Made needs { secp.Native, std.sys.Random } fails { WalletError } {
+    if to.is_empty() { fail failed("Transaction must have at least one recipient") }
+    for x in to { if x.value < 0 { fail failed("Transaction amounts must not be negative") } }
+    let first = w.create_once(to, plan, m, p, w.options.avoid_partial || plan.avoid_partial)?
+    if first.fee > 0 && w.options.max_group_extra > -1 && !w.options.avoid_partial && !plan.avoid_partial {
+        // The same, but spending together everything at each address, if it doesn't cost more.
+        let other = plan.clone()
+        if first.change_place is .Some(k) { other.change_script = first.tx.outputs[k].script_pubkey.clone() }
+        if (try w.create_once(to, other, m, p, true)) is .Ok(grouped) { if grouped.fee <= first.fee + w.options.max_group_extra { return grouped } }
+    }
+    first
+}
+
+priv fn Wallet.create_once(
+    mut w: Wallet,
+    to: [Payment],
+    plan: Plan,
+    m: Market,
+    p: mempool.Pool,
+    avoid_partial: bool,
+) -> Made needs { secp.Native, std.sys.Random } fails { WalletError } {
+    let d = Dice.new()?
+    let max_weight = plan.max_weight ?? MAX_TX_WEIGHT
+    if max_weight < MIN_TX_WEIGHT || max_weight > MAX_TX_WEIGHT { fail failed("Maximum transaction weight must be between $MIN_TX_WEIGHT and $MAX_TX_WEIGHT") }
+    let base_size = 10 + bitcoin.size_len(to.len()).to_i64()
+    let total: i64 = 0
+    let payers: i64 = 0
+    for x in to {
+        if mempool.is_dust(bitcoin.TxOut { value: x.value, script_pubkey: x.script.clone() }, DUST_RATE) { fail failed("Transaction amount too small") }
+        base_size += output_size(x.script)
+        total += x.value
+        if x.pays_fee { payers += 1 }
+    }
+    // The change goes to a new address, which counts as given only if it's used.
+    let change = plan.change_script.clone()
+    let change_error = ""
+    let change_slot: Option<u64> = .None
+    if change.is_empty() {
+        let t = w.change_type(plan, to)
+        let slot = w.active_slot(t, true)
+        if slot is .Some(k) {
+            w.top_up(k, .None)
+            let q = signer.Provider.new()
+            if w.slots[k].next < w.slots[k].end { if w.slots[k].desc.expand(w.slots[k].next, mut q) is .Some(scripts) { change = scripts[0].clone() } }
+            change_slot = .Some(k)
+        }
+        if change.is_empty() {
+            let why = if slot is .None { "Error: No ${t.to_text()} addresses available." } else { "Error: Keypool ran out, please call keypoolrefill first" }
+            change_error = "Transaction needs a change address, but we can't generate it. $why"
+        }
+    }
+    let change_size = output_size(change)
+    let sizes: Map<u32, Option<i64>> = Map.new()
+    let change_spend = w.input_size(change, w.is_watch_only, mut sizes) ?? 91
+    let discard = std.num.max(DUST_RATE, std.num.min(m.long_estimate ?? w.options.discard_rate, w.options.discard_rate))
+    let (rate, reason) = w.fee_rate(plan, m)
+    if plan.rate is .Some(asked) {
+        if rate > asked {
+            let why = "Fee rate (${rate_text(asked)}) is lower than the minimum fee rate setting (${rate_text(rate)})."
+            fail failed("$why\nConsider modifying -mintxfee (${rate_text(w.options.min_rate)}) or -minrelaytxfee (${rate_text(m.relay_rate)}).")
+        }
+    }
+    if reason == "Fallback fee" && w.options.fallback_rate == 0 { fail failed("Fee estimation failed. Fallbackfee is disabled. Wait a few blocks or enable -fallbackfee.") }
+
+    let change_fee = mempool.fee_at(rate, change_size)
+    let spend_fee = mempool.fee_at(discard, change_spend)
+    let average = total / to.len().to_i64()
+    let min_change = change_fee + CHANGE_LOWER
+    if average > CHANGE_LOWER / 2 {
+        let upper = std.num.min(average * 2, CHANGE_UPPER)
+        min_change += d.below((upper - CHANGE_LOWER).to_u64()).to_i64()
+    }
+    let dust = mempool.fee_at(discard, change_size + if script.witness_version(change) is .Some(_) { 67 } else { 148 })
+    let base_fee = if payers > 0 { 0 } else { mempool.fee_at(rate, base_size) }
+    let t = Task {
+        target: total + base_fee
+        from_outputs: payers > 0
+        max_weight: max_weight - base_size * 4
+        change_weight: change_size * 4
+        min_change
+        change_fee
+        cost_of_change: spend_fee + change_fee
+        viable_change: std.num.max(spend_fee + 1, dust)
+        is_dear: rate > 3 * w.options.consolidate_rate
+    }
+    if t.target == 0 && plan.inputs.is_empty() {
+        fail failed("Transaction requires one destination of non-zero value, a non-zero feerate, or a pre-selected input")
+    }
+
+    let preset = w.preset_coins(plan, rate, p)?
+    let preset_choice = new_choice(preset, t)
+    let available: Vec<Coin> = []
+    if plan.add_inputs {
+        let want = Wanted {
+            min_depth: plan.min_depth
+            max_depth: plan.max_depth
+            with_unsafe: plan.with_unsafe
+            with_reused: !w.avoids_reuse || !plan.avoid_reuse
+            version: .Some(plan.version)
+        }
+        for c in w.coins(p, want) {
+            let taken = false
+            for i in plan.inputs { if i.outpoint == c.outpoint { taken = true } }
+            if taken { continue }
+            available.push(w.priced(c, rate, p))
+        }
+    }
+    let left = t.target - preset_choice.amount
+    let choice = preset_choice.clone()
+    if left > 0 {
+        if !plan.add_inputs {
+            fail failed("The preselected coins total amount does not cover the transaction target. Please allow other inputs to be automatically selected or include more coins manually")
+        }
+        let more = t.clone()
+        more.target = left
+        let have: i64 = 0
+        let have_whole = preset_choice.value()
+        for c in available {
+            have += if t.from_outputs { c.output.value } else { std.num.max(0, c.effective()) }
+            have_whole += c.output.value
+        }
+        let found = if have < left { Result<Choice, NoChoice>.Err(NoChoice { why: "" }) } else { try w.pick_coins(available, more, plan, avoid_partial, p, rate, mut d) }
+        match found {
+            .Ok(c) => {
+                choice.add(c.coins, t)
+                choice.set_discount(shared_bump(p, choice.coins, rate), t)
+            }
+            .Err(e) => {
+                if !e.why.is_empty() { fail failed(e.why.clone()) }
+                if have_whole >= total && have + preset_choice.amount < t.target {
+                    fail failed("The total exceeds your balance when the ${money_text(t.target - total)} transaction fee is included.")
+                }
+                fail wrong(.NotEnough, "Insufficient funds")
+            }
+        }
+        if !preset.is_empty() && choice.weight() > t.max_weight {
+            fail failed("The combination of the pre-selected inputs and the wallet automatic inputs selection exceeds the transaction maximum weight. Please try sending a smaller amount or manually consolidating your wallet's UTXOs")
+        }
+    }
+
+    let outputs: Vec<bitcoin.TxOut> = []
+    for x in to { outputs.push(bitcoin.TxOut { value: x.value, script_pubkey: x.script.clone() }) }
+    let change_place: Option<u64> = .None
+    let change_value = choice.change(t)
+    if change_value > 0 {
+        let k = plan.change_place ?? d.below(outputs.len() + 1)
+        if k > outputs.len() { fail failed("Transaction change output index out of range") }
+        let _ = try outputs.insert(k, bitcoin.TxOut { value: change_value, script_pubkey: change.clone() })
+        change_place = .Some(k)
+    }
+
+    // The chosen inputs go first, in their order.
+    let inputs: Vec<bitcoin.TxIn> = []
+    let own_sequences = false
+    let default_sequence: u32 = if plan.replaceable ?? w.options.replaceable { 0xfffffffd } else { 0xfffffffe }
+    for i in plan.inputs {
+        if i.sequence is .Some(_) { own_sequences = true }
+        inputs.push(bitcoin.TxIn { prevout: i.outpoint, sequence: i.sequence ?? default_sequence, script_sig: i.script_sig.clone(), witness: i.witness.clone() })
+    }
+    for k in d.order(choice.coins.len()) {
+        let o = choice.coins[k].outpoint
+        let is_there = false
+        for i in plan.inputs { if i.outpoint == o { is_there = true } }
+        if !is_there { inputs.push(bitcoin.TxIn { prevout: o, sequence: default_sequence }) }
+    }
+    let lock_time: u32 = 0
+    if plan.lock_time is .Some(n) {
+        lock_time = n
+    } else if !own_sequences && m.is_current {
+        lock_time = near_height(w, mut d)
+    }
+    let tx = bitcoin.Tx { version: plan.version, inputs, outputs, lock_time }
+    let weight = w.signed_weight(tx, choice.coins, plan) ?? fail failed("Missing solving data for estimating transaction size")
+    let needed = mempool.fee_at(rate, (weight + 3) / 4) + choice.bumps()
+    let sum: i64 = 0
+    for o in tx.outputs { sum += o.value }
+    let fee = choice.value() - sum
+    if change_place is .Some(k) {
+        if needed < fee {
+            tx.outputs[k].value += fee - needed
+            fee = needed
+        }
+    }
+    if payers > 0 {
+        let less = needed - fee
+        let is_first = true
+        for k in 0..to.len() {
+            if !to[k].pays_fee { continue }
+            let at = if change_place is .Some(c) { if k >= c { k + 1 } else { k } } else { k }
+            tx.outputs[at].value -= less / payers
+            if is_first { tx.outputs[at].value -= less % payers }
+            is_first = false
+            if mempool.is_dust(tx.outputs[at], DUST_RATE) {
+                fail failed(if tx.outputs[at].value < 0 { "The transaction amount is too small to pay the fee" } else { "The transaction amount is too small to send after the fee has been deducted" })
+            }
+        }
+        fee = needed
+    }
+    if fee < needed { fail failed("Internal bug detected: Fee needed > fee paid") }
+    if change.is_empty() && change_place is .Some(_) { fail failed(change_error) }
+    if plan.sign {
+        let errors: Vec<InputError> = []
+        tx = w.sign(tx, [], script.SIGHASH_DEFAULT, mut errors)
+        if !errors.is_empty() { fail failed("Signing transaction failed") }
+    }
+    if (if plan.sign { tx.weight().to_i64() } else { weight }) > MAX_TX_WEIGHT { fail failed("Transaction too large") }
+    if fee > w.options.max_fee { fail failed("Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)") }
+    if w.options.reject_long_chains && !fits_cluster(p, tx, (weight + 3) / 4) { fail failed("too many unconfirmed transactions in cluster") }
+    if change_place is .Some(_) && change_slot is .Some(k) {
+        w.slots[k].next += 1
+        w.is_dirty = true
+    }
+    Made { tx, fee, change_place, reason }
+}
+
+/// The height of the last block, or sometimes of one a bit before. As a lock time, nobody gains by mining the
+/// last block again to get the fee.
+priv fn near_height(w: Wallet, mut d: Dice) -> u32 {
+    if d.below(10) > 0 { return w.height }
+    w.height - std.num.min(w.height, d.below(100).to_u32())
+}
+
+/// The lock time for a transaction that didn't come from [[Wallet.create]].
+pub fn Wallet.recent_height(w: Wallet) -> u32 needs { std.sys.Random } fails { WalletError } {
+    let d = Dice.new()?
+    near_height(w, mut d)
+}
+
+/// Whether the pool would take it next to what it depends on.
+priv fn fits_cluster(p: mempool.Pool, tx: bitcoin.Tx, vsize: i64) -> bool {
+    let seen: Vec<u32> = []
+    let count: u64 = 1
+    let weight = vsize * 4
+    for id in p.parents_of(tx) {
+        let c = p.entry(id).cluster
+        let is_new = true
+        for other in seen { if other == c { is_new = false } }
+        if !is_new { continue }
+        seen.push(c)
+        for member in p.cluster_of(id).order {
+            count += 1
+            weight += p.entry(member).weight
+        }
+    }
+    count <= mempool.MAX_CLUSTER && weight <= mempool.MAX_CLUSTER_WEIGHT
+}
+
+/// A coin with what it costs at a rate.
+pub fn Wallet.priced(w: Wallet, c: Coin, rate: i64, p: mempool.Pool) -> Coin {
+    let out = c.clone()
+    if c.size is .Some(size) {
+        out.fee = mempool.fee_at(rate, size)
+        out.long_fee = mempool.fee_at(w.options.consolidate_rate, size)
+    }
+    if c.depth == 0 { out.bump = bump_of(p, c.outpoint, rate) }
+    out
+}
+
+/// The bytes of a hash in the order that people see.
+priv fn turned(bytes: [u8; 32]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    out.reverse()
+    out
+}
+
+pub fn Wallet.preset_coins(w: Wallet, plan: Plan, rate: i64, p: mempool.Pool) -> Vec<Coin> needs { secp.Native } fails { WalletError } {
+    let out: Vec<Coin> = []
+    let sizes: Map<u32, Option<i64>> = Map.new()
+    for i in plan.inputs {
+        let name = "COutPoint(${std.enc.hex_str(turned(i.outpoint.txid.bytes)[0..5])}, ${i.outpoint.index})"
+        let size: Option<i64> = .None
+        if i.weight is .Some(weight) { size = .Some((weight + 3) / 4) }
+        let output = bitcoin.TxOut { value: 0, script_pubkey: [] }
+        let depth: i64 = 1
+        if w.our_output(i.outpoint) is .Some(o) {
+            output = o
+            if size is .None { size = w.input_size(output.script_pubkey, w.is_watch_only, mut sizes) }
+            if w.find_tx(i.outpoint.txid) is .Some(at) {
+                depth = w.depth(at)
+                let version = w.txs[at].tx.version
+                if depth == 0 && version == 3 && plan.version != 3 { fail failed("Can't spend unconfirmed version 3 pre-selected input with a version ${plan.version} tx") }
+                if depth == 0 && version != 3 && plan.version == 3 { fail failed("Can't spend unconfirmed version $version pre-selected input with a version 3 tx") }
+            }
+        } else {
+            output = i.output.clone() ?? fail failed("Not found pre-selected input $name")
+            if p.find(i.outpoint.txid) is .Some(_) { depth = 0 }
+        }
+        if size is .None {
+            if input_weight(descriptor.infer(output.script_pubkey, plan.others, w.network), true, true) is .Some(weight) { size = .Some((weight + 3) / 4) }
+        }
+        if size is .None { fail wrong(.Unsolvable, "Not solvable pre-selected input $name") }
+        out.push(w.priced(Coin { outpoint: i.outpoint, output, depth, size, is_safe: true, is_from_us: false, is_reused: false, fee: 0, long_fee: 0, bump: 0 }, rate, p))
+    }
+    out
+}
+
+/// What a transaction will weigh when it has all its signatures.
+pub fn Wallet.signed_weight(w: Wallet, tx: bitcoin.Tx, coins: [Coin], plan: Plan) -> Option<i64> needs { secp.Native } {
+    let weight = (8 + bitcoin.size_len(tx.inputs.len()) + bitcoin.size_len(tx.outputs.len())).to_i64() * 4
+    for o in tx.outputs { weight += output_size(o.script_pubkey) * 4 }
+    let nodes: Vec<Option<descriptor.Node>> = []
+    let any_witness = false
+    for i in tx.inputs {
+        let node: Option<descriptor.Node> = .None
+        for c in coins {
+            if c.outpoint != i.prevout { continue }
+            let s = c.output.script_pubkey
+            let d = if w.provider(s) is .Some(q) { descriptor.infer(s, q, w.network) } else { descriptor.infer(s, plan.others, w.network) }
+            if is_segwit(d) { any_witness = true }
+            node = .Some(d)
+        }
+        nodes.push(node)
+    }
+    if any_witness { weight += 2 }
+    for k in 0..tx.inputs.len() {
+        let given: Option<i64> = .None
+        for i in plan.inputs { if i.outpoint == tx.inputs[k].prevout { given = i.weight } }
+        if given is .Some(n) {
+            weight += n
+            continue
+        }
+        weight += input_weight(nodes[k].clone()?, any_witness, w.is_watch_only || w.our_output(tx.inputs[k].prevout) is .None)?
+    }
+    .Some(weight)
+}
+
+// Signing.
+
+/// Why an input has no signature.
+pub struct InputError {
+    pub input: u64
+    pub why: str
+}
+
+/// Everything that the wallet knows that could help to sign an input.
+pub fn Wallet.help_for(w: Wallet, s: [u8]) -> signer.Provider needs { secp.Native } { w.provider(s) ?? signer.Provider.new() }
+
+/// Signs what it can of a transaction. `extra` has outputs that it spends and aren't in the wallet.
+pub fn Wallet.sign(
+    w: Wallet,
+    tx: bitcoin.Tx,
+    extra: [(bitcoin.OutPoint, bitcoin.TxOut)],
+    sighash: u8,
+    mut errors: Vec<InputError>,
+) -> bitcoin.Tx needs { secp.Native, std.sys.Random } {
+    let spent: Vec<Option<bitcoin.TxOut>> = []
+    for i in tx.inputs {
+        let o: Option<bitcoin.TxOut> = .None
+        if w.find_tx(i.prevout.txid) is .Some(at) {
+            let k = i.prevout.index.to_u64()
+            if k < w.txs[at].tx.outputs.len() { o = .Some(w.txs[at].tx.outputs[k].clone()) }
+        }
+        for x in extra { if x.0 == i.prevout { o = .Some(x.1.clone()) } }
+        spent.push(o)
+    }
+    let providers: Vec<signer.Provider> = []
+    for o in spent { providers.push(if o is .Some(x) { w.help_for(x.script_pubkey) } else { signer.Provider.new() }) }
+    sign_with(tx, spent, providers, sighash, mut errors)
+}
+
+/// Signs a transaction with a provider for each input.
+pub fn sign_with(
+    tx: bitcoin.Tx,
+    spent: [Option<bitcoin.TxOut>],
+    providers: [signer.Provider],
+    sighash: u8,
+    mut errors: Vec<InputError>,
+) -> bitcoin.Tx needs { secp.Native, std.sys.Random } {
+    let job = signer.Job.new(tx.clone(), spent, sighash)
+    let out = tx.clone()
+    for k in 0..tx.inputs.len() {
+        let .Some(o) = spent[k].clone() else {
+            errors.push(InputError { input: k, why: "Input not found or already spent" })
+            continue
+        }
+        // SIGHASH_SINGLE signs the output in the same place, so there must be one.
+        let can_sign = sighash & 0x1f != script.SIGHASH_SINGLE || k < tx.outputs.len()
+        let s = job.taken(k)
+        if can_sign { let _ = job.solve(k, o.script_pubkey, providers[k], mut s) }
+        out.inputs[k].script_sig = s.script_sig.clone()
+        out.inputs[k].witness = s.witness.clone()
+        // Signatures of a witness are for an amount, so without it they're useless.
+        if o.value == bitcoin.MAX_MONEY && !s.witness.is_empty() {
+            errors.push(InputError { input: k, why: "Missing amount" })
+            continue
+        }
+        if s.is_complete { continue }
+        if job.problem(k, s.script_sig, s.witness) is .Some(e) {
+            let why = match e {
+                .InvalidStackOperation => "Unable to sign input, invalid stack size (possibly missing key)",
+                .SigNullFail => "CHECK(MULTI)SIG failing with non-zero signature (possibly need more signatures)",
+                _ => e.reason(),
+            }
+            errors.push(InputError { input: k, why })
+        }
+    }
+    out
+}

@@ -332,6 +332,7 @@ priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fa
     n.downloads.refused.clear()
     n.downloads.too_cheap.clear()
     let back: Vec<bitcoin.Block> = []
+    let forgotten: u64 = 0
     for step in steps {
         match step {
             .Connected(at) => {
@@ -353,17 +354,21 @@ priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fa
                     n.last_block_txs.insert(tx.wtxid(), tx.clone())
                 }
             }
-            .Disconnected(at) => {
+            .Disconnected(at) | .Forgotten(at) => {
                 n.downloads.mined.clear()
                 n.last_block_txs.clear()
-                if !n.is_syncing { back.push(n.chain.read_block(at)?) }
+                if !n.is_syncing {
+                    let block = n.chain.read_block(at)?
+                    if step is .Forgotten(_) { forgotten += block.txs.len() }
+                    back.push(move block)
+                }
             }
         }
     }
     if !back.is_empty() {
         let txs: Vec<bitcoin.Tx> = []
         for k in 0..back.len() { for tx in back[back.len() - 1 - k].txs { txs.push(tx.clone()) } }
-        mempool.reorganize(mut n.pool, mut n.chain, txs, now.wall)?
+        mempool.reorganize(mut n.pool, mut n.chain, txs, forgotten, now.wall)?
         note_removed(mut n)
     }
     retry_orphans(mut n, now)?

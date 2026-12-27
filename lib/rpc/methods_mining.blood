@@ -176,7 +176,10 @@ priv fn generateblock(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) ->
     let script: Vec<u8> = if address.script_of(to, n.chain.params.network) is .Some(s) {
         s
     } else {
-        read_descriptor(to, n.chain.params.network) catch { _ => fail problem(BAD_ADDRESS_OR_KEY, "Error: Invalid address or descriptor") }
+        read_one_script(to, n.chain.params.network) catch {
+            Problem.Rpc { code: BAD_PARAMETER, message } => fail problem(BAD_PARAMETER, message.clone()),
+            _ => fail problem(BAD_ADDRESS_OR_KEY, "Error: Invalid address or descriptor"),
+        }
     }
     let txs: Vec<bitcoin.Tx> = []
     for item in as_list(a.at(1))? {

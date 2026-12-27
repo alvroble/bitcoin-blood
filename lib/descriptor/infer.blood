@@ -1,0 +1,92 @@
+namespace descriptor
+
+priv fn infer_key(key: [u8], p: signer.Provider, xonly: bool) -> KeyExpr {
+    let out = plain(0, key.to_vec(), .None, xonly)
+    let known = if xonly { p.by_x(key[1..33]) } else { p.by_hash(bitcoin.hash160(key)) }
+    if known is .Some(k) { out.origin = k.origin.clone() }
+    out
+}
+
+priv fn may_use(key: [u8], place: Place) -> bool { (key.len() == 33 || place == .Top || place == .Sh) && key[0] != 6 && key[0] != 7 }
+
+priv fn with_key(kind: Kind, move k: KeyExpr) -> Node {
+    let n = Node.new(kind)
+    n.keys.push(k)
+    n
+}
+
+priv fn infer_leaf(s: [u8], p: signer.Provider) -> Option<Node> {
+    let (needed, list) = signer.leaf_keys(s)?
+    let n = Node.new(if s.len() == 34 { .Pk } else { .MultiA })
+    n.xonly = true
+    n.needed = needed
+    for x in list { n.keys.push(infer_key(signer.join([[2], x]), p, true)) }
+    .Some(n)
+}
+
+priv fn infer_at(s: [u8], place: Place, p: signer.Provider, network: bitcoin.Network) -> Option<Node> needs { secp.Native } {
+    match signer.shape_of(s) {
+        .Key(key) => if may_use(key, place) { return .Some(with_key(.Pk, infer_key(key, p, false))) },
+        .KeyHash(hash) => if p.by_hash(hash) is .Some(k) { if may_use(k.key, place) { return .Some(with_key(.Pkh, infer_key(k.key, p, false))) } },
+        .WitnessKeyHash(hash) => if place != .Wsh {
+            if p.by_hash(hash) is .Some(k) { if k.key.len() == 33 { return .Some(with_key(.Wpkh, infer_key(k.key, p, false))) } }
+        },
+        .Multisig { needed, keys: list } => {
+            let n = Node.new(.Multi)
+            n.needed = needed
+            let fine = true
+            for key in list {
+                if !may_use(key, place) { fine = false }
+                n.keys.push(infer_key(key, p, false))
+            }
+            if fine { return .Some(n) }
+        }
+        .ScriptHash(hash) => if place == .Top {
+            for inner in p.scripts {
+                if bitcoin.hash160(inner) != hash { continue }
+                if infer_at(inner, .Sh, p, network) is .Some(c) {
+                    let n = Node.new(.Sh)
+                    n.children.push(c)
+                    return .Some(n)
+                }
+            }
+        },
+        .WitnessScriptHash(hash) => if place != .Wsh {
+            for inner in p.scripts {
+                if std.crypto.sha256(inner) != hash { continue }
+                if infer_at(inner, .Wsh, p, network) is .Some(c) {
+                    let n = Node.new(.Wsh)
+                    n.children.push(c)
+                    return .Some(n)
+                }
+            }
+        },
+        .Taproot(x) => if place == .Top {
+            if p.tree_of(x) is .Some(t) {
+                let n = with_key(.Tr, infer_key(signer.join([[2], t.internal]), p, true))
+                let fine = true
+                for l in t.leaves {
+                    if l.version != 0xc0 { fine = false }
+                    if infer_leaf(l.script, p) is .Some(c) { n.children.push(c) } else { fine = false }
+                    n.depths.push(l.depth)
+                }
+                if fine { return .Some(n) }
+            }
+            let full = signer.join([[2], x])
+            if secp.read_key(full, true) is .Some(_) { return .Some(with_key(.RawTr, infer_key(full, p, true))) }
+        },
+        _ => {}
+    }
+    if place != .Top { return .None }
+    let n = Node.new(if address.address_of(s, network) is .Some(_) { .Addr } else { .Raw })
+    n.script = s.to_vec()
+    .Some(n)
+}
+
+/// Describes a script with what `p` knows of it.
+pub fn infer(s: [u8], p: signer.Provider, network: bitcoin.Network) -> Node needs { secp.Native } {
+    if infer_at(s, .Top, p, network) is .Some(n) { return n }
+    let n = Node.new(.Raw)
+    n.script = s.to_vec()
+    n
+}

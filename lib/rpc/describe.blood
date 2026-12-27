@@ -63,7 +63,7 @@ priv fn assembly(s: [u8], signatures: bool) -> str {
     std.text.join(out, " ")
 }
 
-priv fn describe_script(s: [u8], network: bitcoin.Network, with_hex: bool) -> Json {
+priv fn describe_script(s: [u8], network: bitcoin.Network, with_hex: bool) -> Json needs { secp.Native } {
     let out = Json.object()
     out.set("asm", text(assembly(s, false)))
     out.set("desc", text(describe_descriptor(s, network)))
@@ -83,7 +83,7 @@ priv struct TxView {
     priv with_spent: bool = false
 }
 
-priv fn describe_tx(tx: bitcoin.Tx, how: TxView, mut out: Json) {
+priv fn describe_tx(tx: bitcoin.Tx, how: TxView, mut out: Json) needs { secp.Native } {
     out.set("txid", hash_text(tx.txid()))
     out.set("hash", hash_text(tx.wtxid()))
     out.set("version", uint_of(tx.version.to_u64()))
@@ -185,7 +185,7 @@ priv fn describe_header(c: chain.Chain, at: u32) -> Json {
     out
 }
 
-priv fn describe_block(c: chain.Chain, at: u32, block: bitcoin.Block, verbosity: i64) -> Json needs { std.sys.Fs } fails { Problem } {
+priv fn describe_block(c: chain.Chain, at: u32, block: bitcoin.Block, verbosity: i64) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
     let out = describe_header(c, at)
     out.set("strippedsize", uint_of(block.size(.Strip)))
     out.set("size", uint_of(block.size(.Include)))

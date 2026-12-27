@@ -16,7 +16,7 @@ cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitco
 | 4 | Red P2P y sincronización inicial | Código hecho. Falta sincronizar signet y testnet4 |
 | 5 | Mempool y retransmisión | Hecha |
 | 6 | RPC y minería | Hecha |
-| 7 | Cartera | Pendiente |
+| 7 | Cartera: claves, descriptores, PSBT, elección de monedas y firma | Hecha, sin miniscript ni MuSig2 |
 | 8 | Mainnet: rendimiento, poda y fuzzing contra Bitcoin Core | Pendiente |
 
 Las firmas se comprueban con `libsecp256k1`, la misma biblioteca en C que usa Bitcoin Core. Su código
@@ -59,8 +59,27 @@ mientras no se le diga otra cosa con `-rpcbind`. Con ellas se consultan bloques,
 red, se envían transacciones y se minan bloques (`getblocktemplate`, `submitblock` y, en regtest,
 `generatetoaddress`).
 
-No están la cartera ni las firmas (fase 7), la poda y la reindexación (fase 8), los filtros de bloque, la
-lista de pares vetados, la interfaz REST ni ZMQ.
+No están la poda y la reindexación (fase 8), los filtros de bloque, la lista de pares vetados, la interfaz
+REST ni ZMQ.
+
+### La cartera
+
+```sh
+./bitcoin-cli -chain=signet createwallet mia
+./bitcoin-cli -chain=signet getnewaddress
+./bitcoin-cli -chain=signet sendtoaddress DIRECCION 0.01
+```
+
+Funciona con descriptores, como las de Bitcoin Core: direcciones de los cuatro tipos, multifirma, PSBT,
+aumento de comisión, carteras cifradas y copias de seguridad. Se guarda en `wallets/` con un formato propio.
+
+Lo que no hace o hace de otra forma:
+
+- No entiende miniscript ni MuSig2.
+- No abre los archivos de cartera de Bitcoin Core, ni Bitcoin Core los suyos. Para pasar de una a otra sirven
+  `listdescriptors` e `importdescriptors`.
+- Volver a recorrer la cadena para buscar pagos antiguos detiene el nodo hasta que acaba.
+- El cifrado usa scrypt y AES-GCM de la biblioteca estándar de Blood, que no están auditados.
 
 ### Sincronizar una red de prueba
 
@@ -87,7 +106,8 @@ tools/interop-regtest.py ./bitcoind /ruta/a/bitcoin-32.2/bin
 ```
 
 Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que los bloques y las
-transacciones pasan de uno a otro.
+transacciones pasan de uno a otro. Después paga con la cartera desde cada tipo de dirección y comprueba que
+Bitcoin Core acepta lo que firma.
 
 ```sh
 tools/functional.py /ruta/al/codigo/de/bitcoin ./bitcoind ./bitcoin-cli
@@ -102,12 +122,16 @@ se comprueba, y la herramienta dice cuántas veces ocurre en cada una.
 | Ruta | Contenido |
 |---|---|
 | `lib/bitcoin` | Tipos y reglas de consenso. Código puro, sin acceso a archivos ni a la red |
-| `lib/secp` | Comprobación de firmas con `libsecp256k1` |
+| `lib/secp` | Firmas con `libsecp256k1` |
 | `lib/script` | Intérprete de scripts, hashes de firma, SegWit, Taproot y firma de bloque de signet |
 | `lib/chain` | Árbol de bloques, mejor cadena y salidas sin gastar, guardados en disco |
 | `lib/mempool` | Transacciones sin confirmar: política, reemplazo, paquetes, orden y estimación de comisiones |
 | `lib/p2p` | Protocolo de red, cifrado BIP324, libreta de direcciones, bloques, transacciones y conexiones |
 | `lib/address` | Direcciones: base58 y bech32 |
+| `lib/keys` | Derivación de claves (BIP32) y claves WIF |
+| `lib/descriptor` | Descriptores de salida |
+| `lib/signer` | Firma de transacciones y PSBT |
+| `lib/wallet` | Cartera: monedas, historial, elección de monedas, cifrado y archivo |
 | `lib/mining` | Plantillas de bloque |
 | `lib/config` | Opciones de la línea de órdenes y del archivo de configuración |
 | `lib/rpc` | Servidor HTTP y JSON-RPC, y sus métodos |

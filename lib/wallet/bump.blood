@@ -1,0 +1,134 @@
+/// Replaces transactions with others that pay more, and keeps the ones that are sent.
+namespace wallet
+
+// What the wallet adds to the rate, in case the others ask for more than we do.
+priv const EXTRA_RATE: i64 = 5000
+
+/// Why a transaction can't be replaced, if it can't.
+priv fn Wallet.check_bump(w: Wallet, at: u64, p: mempool.Pool, only_ours: bool) fails { WalletError } {
+    let t = w.txs[at]
+    for n in 0..t.tx.outputs.len() {
+        let o = bitcoin.OutPoint { txid: t.txid, index: n.to_u32() }
+        if w.is_spent(o) { fail wrong(.BadParameter, "Transaction has descendants in the wallet") }
+        if p.spender(o) is .Some(_) { fail wrong(.BadParameter, "Transaction has descendants in the mempool") }
+    }
+    if w.depth(at) != 0 { fail failed("Transaction has been mined, or is conflicted with a mined transaction") }
+    if t.replaced_by is .Some(other) { fail failed("Cannot bump transaction ${t.txid} which was already bumped by transaction $other") }
+    if !only_ours { return }
+    for i in t.tx.inputs { if w.our_output(i.prevout) is .None { fail failed("Transaction contains inputs that don't belong to this wallet") } }
+}
+
+/// A transaction that replaces another.
+pub struct Bumped {
+    pub made: Made
+    pub old_fee: i64
+}
+
+/// Makes a transaction that spends the same as another and pays more. `spent` has the outputs that it spends.
+/// `outputs` replaces the ones it has, or `change_at` says which of them is the change.
+pub fn Wallet.bump(
+    mut w: Wallet,
+    at: u64,
+    given: Plan,
+    spent: [bitcoin.TxOut],
+    outputs: [bitcoin.TxOut],
+    change_at: Option<u64>,
+    only_ours: bool,
+    m: Market,
+    p: mempool.Pool,
+) -> Bumped needs { secp.Native, std.sys.Random } fails { WalletError } {
+    let plan = given.clone()
+    let old = w.txs[at].tx.clone()
+    if !outputs.is_empty() && change_at is .Some(_) {
+        fail wrong(.BadParameter, "The options 'outputs' and 'original_change_index' are incompatible. You can only either specify a new set of outputs, or designate a change output to be recycled.")
+    }
+    if change_at is .Some(k) { if k >= old.outputs.len() { fail wrong(.BadParameter, "Change position is out of range") } }
+    let old_fee: i64 = 0
+    plan.inputs = []
+    for k in 0..old.inputs.len() {
+        let i = old.inputs[k]
+        old_fee += spent[k].value
+        let c = Chosen { outpoint: i.prevout, sequence: .None, output: .None, weight: .None }
+        if w.our_output(i.prevout) is .None {
+            c.output = .Some(spent[k].clone())
+            c.weight = .Some(longest_weight(i))
+        }
+        plan.inputs.push(c)
+    }
+    for o in old.outputs { old_fee -= o.value }
+    w.check_bump(at, p, only_ours)?
+
+    let to: Vec<Payment> = []
+    let total: i64 = 0
+    let new = if outputs.is_empty() { old.outputs.clone() } else { outputs.to_vec() }
+    for k in 0..new.len() {
+        let o = new[k]
+        total += o.value
+        let is_change = if change_at is .Some(c) { c == k } else { w.is_change(o.script_pubkey) }
+        if is_change { plan.change_script = o.script_pubkey.clone() } else { to.push(Payment { script: o.script_pubkey.clone(), value: o.value, pays_fee: false }) }
+    }
+    if to.is_empty() {
+        if plan.change_script.is_empty() { fail wrong(.BadParameter, "Unable to create transaction. Transaction must have at least one recipient") }
+        // It only sends to ourselves, so the fee comes out of that.
+        to.push(Payment { script: plan.change_script.clone(), value: total, pays_fee: true })
+        plan.change_script = []
+    }
+    if plan.rate is .Some(rate) {
+        let tx = old.clone()
+        tx.outputs = new.clone()
+        let weight = w.signed_weight(tx, w.preset_coins(plan, rate, p)?, plan) ?? fail failed("Missing solving data for estimating transaction size")
+        w.check_bump_rate(rate, (weight + 3) / 4, old_fee, plan, m, p)?
+    } else {
+        let paid = mempool.Rate { fee: old_fee, size: old_vsize(old) }.per_thousand()
+        let rate = paid + 1 + std.num.max(p.policy.incremental_rate, EXTRA_RATE)
+        plan.rate = .Some(std.num.max(rate, w.fee_rate(plan, m).0))
+    }
+    plan.add_inputs = true
+    // Nobody relays a replacement that needs more unconfirmed coins.
+    plan.min_depth = 1
+    plan.sign = false
+    let made = w.create(to, plan, m, p) catch { e => fail failed("Unable to create transaction. ${e.why}") }
+    Bumped { made, old_fee }
+}
+
+priv fn old_vsize(tx: bitcoin.Tx) -> i64 { ((tx.weight() + 3) / 4).to_i64() }
+
+priv fn Wallet.check_bump_rate(w: Wallet, rate: i64, size: i64, old_fee: i64, plan: Plan, m: Market, p: mempool.Pool) fails { WalletError } {
+    if rate < m.floor {
+        fail failed("New fee rate (${money_text(rate)}) is lower than the minimum fee rate (${money_text(m.floor)}) to get into the mempool -- ")
+    }
+    let ids: Vec<u32> = []
+    for i in plan.inputs { if p.find(i.outpoint.txid) is .Some(id) { ids.push(id) } }
+    let fee = mempool.fee_at(rate, size) + missing_fee(p, ids, rate)
+    let extra = mempool.fee_at(p.policy.incremental_rate, size)
+    if fee < old_fee + extra {
+        fail wrong(.BadParameter, "Insufficient total fee ${money_text(fee)}, must be at least ${money_text(old_fee + extra)} (oldFee ${money_text(old_fee)} + incrementalFee ${money_text(extra)})")
+    }
+    let least = mempool.fee_at(std.num.max(w.options.min_rate, m.relay_rate), size)
+    if fee < least { fail wrong(.BadParameter, "Insufficient total fee (cannot be less than required fee ${money_text(least)})") }
+    if fee > w.options.max_fee {
+        fail failed("Specified or calculated fee ${money_text(fee)} is too high (cannot be higher than -maxtxfee ${money_text(w.options.max_fee)})")
+    }
+}
+
+/// What an input weighs if its ECDSA signatures were as long as they can be.
+priv fn longest_weight(i: bitcoin.TxIn) -> i64 {
+    let weight = (40 + bitcoin.size_len(i.script_sig.len()) + i.script_sig.len()) * 4 + bitcoin.size_len(i.witness.len())
+    for item in i.witness {
+        weight += bitcoin.size_len(item.len()) + item.len()
+        if item.len() > 8 && item.len() < 72 && item[0] == 0x30 { weight += 72 - item.len() }
+    }
+    weight.to_i64()
+}
+
+/// Keeps a transaction that is going to be sent. `replaces` is the place of the one that it takes the place of.
+pub fn Wallet.commit(mut w: Wallet, tx: bitcoin.Tx, now: i64, replaces: Option<u64>, comment: str, comment_to: str) needs { secp.Native } {
+    let at = w.add_tx(tx, .Waiting, now, .None, false) ?? return
+    w.txs[at].comment = comment.clone()
+    w.txs[at].comment_to = comment_to.clone()
+    if replaces is .Some(old) {
+        w.txs[at].replaces = .Some(w.txs[old].txid)
+        for k in w.variants(old) { w.txs[k].replaced_by = .Some(w.txs[at].txid) }
+    }
+    w.is_dirty = true
+}

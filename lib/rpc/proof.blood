@@ -80,7 +80,8 @@ priv struct Reader {
     priv at_hash: u64 = 0
     priv at_bit: u64 = 0
     priv bad: bool = false
-    priv found: Vec<bitcoin.Hash256> = []
+    // With their places in the block.
+    priv found: Vec<(bitcoin.Hash256, u32)> = []
 }
 
 priv fn extract(mut r: Reader, level: u64, k: u64) -> bitcoin.Hash256 {
@@ -97,7 +98,7 @@ priv fn extract(mut r: Reader, level: u64, k: u64) -> bitcoin.Hash256 {
         }
         let hash = r.hashes[r.at_hash]
         r.at_hash += 1
-        if level == 0 && has_one { r.found.push(hash) }
+        if level == 0 && has_one { r.found.push((hash, k.to_u32())) }
         return hash
     }
     let left = extract(mut r, level - 1, 2 * k)
@@ -120,19 +121,31 @@ priv fn read_proof(bytes: [u8]) -> (bitcoin.BlockHeader, Reader) fails { bitcoin
     (header, Reader { hashes, bits, count })
 }
 
+/// Goes through the tree and notes what it proves. Returns whether it fits the header.
+priv fn is_whole(mut r: Reader, header: bitcoin.BlockHeader) -> bool {
+    if r.count == 0 || r.count > bitcoin.MAX_BLOCK_WEIGHT / 240 || r.hashes.len() > r.count { return false }
+    let level: u64 = 0
+    while width(r.count, level) > 1 { level += 1 }
+    let root = extract(mut r, level, 0)
+    !r.bad && (r.at_bit + 7) / 8 == r.bits.len() && r.at_hash == r.hashes.len() && root == header.merkle_root
+}
+
+/// The transactions that a proof shows, with their places in the block, if it fits its header.
+priv fn proven(bytes: [u8]) -> Option<(bitcoin.BlockHeader, Vec<(bitcoin.Hash256, u32)>)> fails { bitcoin.DecodeError } {
+    let pair = read_proof(bytes)?
+    let r = pair.1.clone()
+    if is_whole(mut r, pair.0) { .Some((pair.0, r.found.clone())) } else { .None }
+}
+
 priv fn verifytxoutproof(n: p2p.Node, a: Args) -> Json fails { Problem } {
     let read = try read_proof(as_bytes(a.at(0), "proof")?)
     let .Ok(pair) = read else { fail problem(BAD_ENCODING, "Proof decode failed") }
     let r = pair.1.clone()
-    let level: u64 = 0
-    if r.count == 0 || r.count > bitcoin.MAX_BLOCK_WEIGHT / 240 || r.hashes.len() > r.count { return .List([]) }
-    while width(r.count, level) > 1 { level += 1 }
-    let root = extract(mut r, level, 0)
-    if r.bad || (r.at_bit + 7) / 8 != r.bits.len() || r.at_hash != r.hashes.len() || root != pair.0.merkle_root { return .List([]) }
+    if !is_whole(mut r, pair.0) { return .List([]) }
     let at = n.chain.index.find(pair.0.hash())
     let known = false
     if at is .Some(k) { known = n.chain.is_active(k) && n.chain.index.entries[k.to_u64()].tx_count > 0 }
     if !known { fail problem(BAD_ADDRESS_OR_KEY, "Block not found in chain") }
     if n.chain.index.entries[(at ?? 0).to_u64()].tx_count.to_u64() != r.count { return .List([]) }
-    .List([hash_text(h) for h in r.found])
+    .List([hash_text(f.0) for f in r.found])
 }

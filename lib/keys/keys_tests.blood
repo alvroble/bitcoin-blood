@@ -1,0 +1,75 @@
+namespace keys
+
+// The files in `testdata/` come from Bitcoin Core: bip32.tsv has the vectors of BIP32 that bip32_tests.cpp uses, and
+// key_io.tsv the ones in key_io_valid.json and key_io_invalid.json.
+priv fn read_rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/keys/testdata/$name")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() { if !line.is_empty() { rows.push(line.split("\t")) } }
+    rows
+}
+
+test "keys derive as BIP32 says, and its wrong ones are refused" {
+    provide { std.sys.Host, secp.Native } {
+        let seed = ""
+        let private: Option<ExtKey> = .None
+        let public: Option<ExtKey> = .None
+        for row in read_rows("bip32.tsv")? {
+            if row[0] == "bad" {
+                assert ExtKey.parse(row[1], .Mainnet) == .None
+                continue
+            }
+            if row[0] != seed {
+                seed = row[0].clone()
+                private = ExtKey.from_seed(std.enc.hex_decode_vec(seed)?)
+                if private is .Some(k) { public = .Some(k.public()) }
+            }
+            let .Some(k) = private.clone() else { assert false; continue }
+            assert k.to_text(false, .Mainnet) == row[1]
+            assert k.to_text(true, .Mainnet) == row[2]
+            assert ExtKey.parse(row[2], .Mainnet) == .Some(k.clone())
+            assert ExtKey.parse(row[1], .Testnet4) == .None
+            if public is .Some(p) { assert p.to_text(false, .Mainnet) == row[1] }
+            let step: u32 = 0
+            for c in std.bytes.of_str(row[3]) { step = step * 10 + (c - '0').to_u32() }
+            // Hardened steps need the secret key.
+            public = if step & HARDENED != 0 { .None } else { k.public().derive(step) }
+            assert (k.public().derive(step) is .None) == (step & HARDENED != 0)
+            private = k.derive(step)
+            if public is .None { if private is .Some(next) { public = .Some(next.public()) } }
+        }
+    }
+}
+
+test "secret keys in text form read and write like in Bitcoin Core's key_io vectors" {
+    provide { std.sys.Host, secp.Native } {
+        for row in read_rows("key_io.tsv")? {
+            for n in [bitcoin.Network.Mainnet, .Testnet3, .Regtest] {
+                let read = Secret.parse(row[1], n)
+                if row[0] == "bad" {
+                    assert read is .None
+                    continue
+                }
+                let is_main = row[3] == "main"
+                assert (read is .Some(_)) == (is_main == (n == .Mainnet))
+                if read is .Some(s) {
+                    assert std.enc.hex_str(s.bytes) == row[2]
+                    assert s.compressed == (row[4] == "true")
+                    assert s.to_text(n) == row[1]
+                }
+            }
+        }
+    }
+}
+
+test "a signed message gives back the key that signed it" {
+    provide { secp.Native } {
+        // The key and signature are the ones in Bitcoin Core's rpc_signmessagewithprivkey.py.
+        let .Some(s) = Secret.parse("cUeKHd5orzT3mz8P9pxyREHfsWtVfgsfDjiZZBcjUBAaGk1BTj7N", .Regtest) else { assert false; return }
+        let text = sign_message(s, "This is just a test message") ?? ""
+        assert text == "INbVnW4e6PeRmsv2Qgu8NuopvrVjkcxob+sX8OcZG0SALhWybUjzMLPdAsXI46YZGb0KQTRii+wWIQzRpG/U+S0="
+        let sig = std.enc.base64_decode_vec(text, std.enc.Base64.Standard)?
+        assert signer_of(sig, "This is just a test message") == .Some(s.key())
+        assert signer_of(sig, "This is another message") != .Some(s.key())
+    }
+}

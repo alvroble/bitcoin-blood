@@ -1,0 +1,419 @@
+namespace wallet
+
+pub const COINBASE_MATURITY: u32 = 100
+
+/// One descriptor and how far the wallet uses its range.
+pub struct Slot {
+    pub desc: descriptor.Node
+    /// The start of its history, in seconds.
+    pub created: i64
+    /// The places that the wallet watches.
+    pub start: u32
+    pub end: u32
+    /// The next one to give out.
+    pub next: u32
+    /// New addresses of this type come from here. `true` for the ones that get the change.
+    pub active: Option<(descriptor.OutputType, bool)>
+    /// The secrets, when the wallet is encrypted.
+    priv sealed: Vec<u8>
+}
+
+/// A name for an address. The ones to send to are there only to remember them.
+@derive(Eq)
+pub struct Label {
+    pub script: Vec<u8>
+    pub name: str
+    pub is_ours: bool
+}
+
+/// How the wallet behaves. They aren't saved.
+pub struct Options {
+    pub keypool: u32 = 1000
+    pub address_type: descriptor.OutputType = .Bech32
+    pub change_type: Option<descriptor.OutputType> = .None
+    /// The rates are in satoshis per 1000 virtual bytes. Without `fallback_rate`, there must be an estimate.
+    pub fallback_rate: i64 = 0
+    pub min_rate: i64 = 1000
+    pub discard_rate: i64 = 10_000
+    pub consolidate_rate: i64 = 10_000
+    pub max_fee: i64 = 10_000_000
+    pub target: u64 = 6
+    pub spend_unconfirmed: bool = true
+    pub replaceable: bool = true
+    pub avoid_partial: bool = false
+    /// How much more an address-grouped choice can cost and still be used.
+    pub max_group_extra: i64 = 0
+    pub reject_long_chains: bool = true
+    pub broadcast: bool = true
+}
+
+pub struct Wallet {
+    pub name: str
+    pub path: str
+    pub options: Options
+    pub network: bitcoin.Network
+    /// It never has secret keys.
+    pub is_watch_only: bool
+    /// It was made without keys, and still has none.
+    pub is_blank: bool
+    /// Coins at addresses that were spent from are kept apart.
+    pub avoids_reuse: bool
+    pub slots: Vec<Slot>
+    pub txs: Vec<WalletTx>
+    pub labels: Vec<Label>
+    /// Coins that aren't to be spent, and whether to remember that after closing.
+    pub locked: Vec<(bitcoin.OutPoint, bool)>
+    /// The last block that it knows.
+    pub tip: bitcoin.Hash256
+    pub height: u32
+    pub unlocked_until: i64
+    priv order: i64
+    priv crypt: Option<Crypt>
+    priv main_key: Option<[u8; 32]>
+    // Scripts that were spent from, if `avoids_reuse`.
+    priv spent_from: Set<Vec<u8>>
+    // Which slot and place each script and each key belong to. Keys are named by their X coordinate.
+    priv owned: Map<Vec<u8>, (u32, u32)>
+    priv known_keys: Map<Vec<u8>, (u32, u32)>
+    priv by_txid: Map<bitcoin.Hash256, u32>
+    priv spenders: Map<bitcoin.OutPoint, Vec<u32>>
+    // Our outputs, in the order they came.
+    priv coins: Vec<(u32, u32)>
+    // The last change of the pool that it saw, and the last transaction.
+    priv pool_changes: Option<u64>
+    priv pool_sequence: u64
+    /// It differs from what's in the file.
+    pub is_dirty: bool
+}
+
+priv fn empty_wallet(name: str, path: str, network: bitcoin.Network, options: Options) -> Wallet {
+    Wallet {
+        name: name.clone()
+        path: path.clone()
+        options: options.clone()
+        network
+        is_watch_only: false
+        is_blank: false
+        avoids_reuse: false
+        slots: []
+        txs: []
+        labels: []
+        locked: []
+        tip: bitcoin.Hash256.ZERO
+        height: 0
+        unlocked_until: 0
+        order: 0
+        crypt: .None
+        main_key: .None
+        spent_from: Set.new()
+        owned: Map.new()
+        known_keys: Map.new()
+        by_txid: Map.new()
+        spenders: Map.new()
+        coins: []
+        pool_changes: .None
+        pool_sequence: 0
+        is_dirty: true
+    }
+}
+
+/// Makes a wallet without keys. It starts at the end of the chain.
+pub fn Wallet.new(name: str, path: str, c: chain.Chain, options: Options) -> Wallet {
+    let w = empty_wallet(name, path, c.params.network, options)
+    w.tip = c.tip_hash()
+    w.height = c.height()
+    w.is_blank = true
+    w
+}
+
+/// Makes a new key that others can derive from.
+pub fn new_root() -> keys.ExtKey needs { secp.Native, std.sys.Random } fails { WalletError } {
+    loop { if keys.ExtKey.from_seed(random_32()?) is .Some(root) { return root } }
+}
+
+/// Makes new keys and the eight usual descriptors.
+pub fn Wallet.make_keys(mut w: Wallet, now: i64) needs { secp.Native, std.sys.Random } fails { WalletError } {
+    w.add_usual(new_root()?, [.Legacy, .P2shSegwit, .Bech32, .Bech32m], [false, true], now)?
+}
+
+/// Adds the usual descriptors of a key.
+pub fn Wallet.add_usual(
+    mut w: Wallet,
+    root: keys.ExtKey,
+    types: [descriptor.OutputType],
+    sides: [bool],
+    now: i64,
+) needs { secp.Native, std.sys.Random } fails { WalletError } {
+    for is_change in sides {
+        for t in types {
+            let text = usual_text(root, t, is_change, w.network)
+            let list = descriptor.parse(text, w.network, false) catch { e => fail wrong(.Failed, e.why.clone()) }
+            let at = w.add_descriptor(list[0], now, 0, 0, 0)?
+            w.slots[at].active = .Some((t, is_change))
+        }
+    }
+    w.is_blank = false
+}
+
+/// The text of a usual descriptor, without its checksum.
+pub fn usual_text(root: keys.ExtKey, t: descriptor.OutputType, is_change: bool, network: bitcoin.Network) -> str {
+    let coin: u32 = if network == bitcoin.Network.Mainnet { 0 } else { 1 }
+    let (front, purpose, back): (str, u32, str) = match t {
+        .Legacy => ("pkh(", 44, ")"),
+        .P2shSegwit => ("sh(wpkh(", 49, "))"),
+        .Bech32 => ("wpkh(", 84, ")"),
+        .Bech32m => ("tr(", 86, ")"),
+    }
+    let side: u32 = if is_change { 1 } else { 0 }
+    "$front${root.to_text(root.secret is .Some(_), network)}/${purpose}h/${coin}h/0h/$side/*$back"
+}
+
+pub fn Wallet.is_encrypted(w: Wallet) -> bool { w.crypt is .Some(_) }
+
+pub fn Wallet.is_locked(w: Wallet) -> bool { w.crypt is .Some(_) && w.main_key is .None }
+
+/// The text that tells a descriptor from others.
+priv fn id_of(desc: descriptor.Node, network: bitcoin.Network) -> str { desc.text(.Public, network) ?? "" }
+
+pub fn Wallet.find_descriptor(w: Wallet, desc: descriptor.Node) -> Option<u64> {
+    let id = id_of(desc, w.network).replace("'", "h").split("#")[0].clone()
+    for k in 0..w.slots.len() { if id_of(w.slots[k].desc, w.network).replace("'", "h").split("#")[0] == id { return .Some(k) } }
+    .None
+}
+
+/// Adds a descriptor, or changes the one that is there. Returns where it is.
+pub fn Wallet.add_descriptor(
+    mut w: Wallet,
+    desc: descriptor.Node,
+    created: i64,
+    start: u32,
+    end: u32,
+    next: u32,
+) -> u64 needs { secp.Native, std.sys.Random } fails { WalletError } {
+    let at = w.slots.len()
+    if w.find_descriptor(desc) is .Some(old) {
+        at = old
+        if desc.has_secrets() { w.slots[old].desc.unlock(desc.secrets()) }
+        w.slots[old].created = std.num.min(w.slots[old].created, created)
+        w.slots[old].start = std.num.min(w.slots[old].start, start)
+        w.slots[old].next = next
+        // Everything before `end` is expanded again below.
+        w.slots[old].end = w.slots[old].start
+        w.expand_to(old, std.num.max(end, w.slots[old].end))
+    } else {
+        w.slots.push(Slot { desc: desc.clone(), created, start, end: start, next, active: .None, sealed: [] })
+        w.expand_to(at, end)
+    }
+    if !w.slots[at].desc.is_range() { w.expand_to(at, start + 1) }
+    w.top_up(at, .None)
+    w.seal_slot(at)?
+    w.find_coins()
+    w.is_dirty = true
+    at
+}
+
+/// Watches the places of a slot before `end`.
+pub fn Wallet.expand_to(mut w: Wallet, at: u64, end: u32) needs { secp.Native } {
+    while w.slots[at].end < end {
+        let place = w.slots[at].end
+        let p = signer.Provider.new()
+        let .Some(scripts) = w.slots[at].desc.expand(place, mut p) else { return }
+        for s in scripts { if !w.owned.contains(s) { w.owned.insert(s.clone(), (at.to_u32(), place)) } }
+        for k in p.keys {
+            let x = k.key[1..33].to_vec()
+            if !w.known_keys.contains(x) { w.known_keys.insert(x, (at.to_u32(), place)) }
+        }
+        w.slots[at].end = place + 1
+        w.is_dirty = true
+    }
+}
+
+/// Keeps enough new addresses ahead. Returns whether there were more to add.
+pub fn Wallet.top_up(mut w: Wallet, at: u64, size: Option<u32>) -> bool needs { secp.Native } {
+    if !w.slots[at].desc.is_range() { return false }
+    let before = w.slots[at].end
+    w.expand_to(at, w.slots[at].next + (size ?? std.num.max(w.options.keypool, 1)))
+    w.slots[at].end > before
+}
+
+/// Where a script comes from.
+pub fn Wallet.find_script(w: Wallet, s: [u8]) -> Option<(u32, u32)> { w.owned.get_cloned(s.to_vec()) }
+
+pub fn Wallet.is_mine(w: Wallet, s: [u8]) -> bool { w.owned.contains(s.to_vec()) }
+
+/// The keys and scripts behind a script of ours, with the secret keys if they're there.
+pub fn Wallet.provider(w: Wallet, s: [u8]) -> Option<signer.Provider> needs { secp.Native } {
+    let (at, place) = w.find_script(s)?
+    let p = signer.Provider.new()
+    let _ = w.slots[at.to_u64()].desc.expand(place, mut p)?
+    .Some(p)
+}
+
+/// The same for a key of ours, in 33 bytes or only its X coordinate.
+pub fn Wallet.provider_of_key(w: Wallet, key: [u8]) -> Option<signer.Provider> needs { secp.Native } {
+    if key.len() < 32 { return .None }
+    let x = if key.len() == 32 { key[0..32].to_vec() } else { key[1..33].to_vec() }
+    let (at, place) = w.known_keys.get_cloned(x)?
+    let p = signer.Provider.new()
+    let _ = w.slots[at.to_u64()].desc.expand(place, mut p)?
+    .Some(p)
+}
+
+/// The slot that gives new addresses of a type.
+pub fn Wallet.active_slot(w: Wallet, t: descriptor.OutputType, is_change: bool) -> Option<u64> {
+    for k in 0..w.slots.len() { if w.slots[k].active == .Some((t, is_change)) { return .Some(k) } }
+    .None
+}
+
+/// Makes a slot the one for new addresses of its type.
+pub fn Wallet.activate(mut w: Wallet, at: u64, t: descriptor.OutputType, is_change: bool) {
+    if w.active_slot(t, is_change) is .Some(old) { w.slots[old].active = .None }
+    w.slots[at].active = .Some((t, is_change))
+    w.is_dirty = true
+}
+
+/// The script of a new address.
+pub fn Wallet.new_script(mut w: Wallet, t: descriptor.OutputType, is_change: bool) -> Vec<u8> needs { secp.Native } fails { WalletError } {
+    let name = t.to_text()
+    let at = w.active_slot(t, is_change) ?? fail wrong(.Failed, "Error: No $name addresses available.")
+    w.top_up(at, .None)
+    let place = w.slots[at].next
+    if place >= w.slots[at].end { fail wrong(.NoKeys, "Error: Keypool ran out, please call keypoolrefill first") }
+    let p = signer.Provider.new()
+    let scripts = w.slots[at].desc.expand(place, mut p) ?? fail wrong(.NoKeys, "Error: Keypool ran out, please call keypoolrefill first")
+    w.slots[at].next = place + 1
+    w.is_dirty = true
+    scripts[0].clone()
+}
+
+/// Notes that a script was used, so that no one gets it as new.
+pub fn Wallet.mark_used(mut w: Wallet, s: [u8]) needs { secp.Native } {
+    let .Some((at, place)) = w.find_script(s) else { return }
+    let k = at.to_u64()
+    if w.slots[k].desc.is_range() && place >= w.slots[k].next {
+        w.slots[k].next = place + 1
+        w.top_up(k, .None)
+        w.is_dirty = true
+    }
+    // Someone gave this address out, even if it wasn't here.
+    if w.slots[k].active is .Some((_, false)) && w.label_of(s) is .None { w.set_label(s, "", true) }
+}
+
+/// The name of an address, if it has one. It can be empty.
+pub fn Wallet.label_of(w: Wallet, s: [u8]) -> Option<Label> {
+    for l in w.labels { if l.script == s { return .Some(l.clone()) } }
+    .None
+}
+
+pub fn Wallet.set_label(mut w: Wallet, s: [u8], name: str, is_ours: bool) {
+    w.is_dirty = true
+    for k in 0..w.labels.len() {
+        if w.labels[k].script == s {
+            w.labels[k].name = name.clone()
+            w.labels[k].is_ours = is_ours
+            return
+        }
+    }
+    w.labels.push(Label { script: s.to_vec(), name: name.clone(), is_ours })
+}
+
+/// How many new addresses are ready, of the ones for others or the ones for change.
+pub fn Wallet.ready_count(w: Wallet, is_change: bool) -> u64 {
+    let count: u64 = 0
+    for s in w.slots { if s.active is .Some((_, side)) { if side == is_change && s.end > s.next { count += (s.end - s.next).to_u64() } } }
+    count
+}
+
+/// The time from which there can be something of ours.
+pub fn Wallet.birth(w: Wallet) -> Option<i64> {
+    let out: Option<i64> = .None
+    for s in w.slots { out = .Some(std.num.min(out ?? s.created, s.created)) }
+    out
+}
+
+// Encryption.
+
+/// Saves the secrets of a slot encrypted, if the wallet is.
+priv fn Wallet.seal_slot(mut w: Wallet, at: u64) needs { std.sys.Random } fails { WalletError } {
+    if w.main_key is .Some(key) { w.slots[at].sealed = seal(key, write_secrets(w.slots[at].desc.secrets()))? }
+}
+
+/// Encrypts a wallet that isn't, and leaves it locked.
+pub fn Wallet.encrypt(mut w: Wallet, passphrase: str) needs { secp.Native, std.sys.Random } fails { WalletError } {
+    if w.crypt is .Some(_) { fail wrong(.WrongState, "Error: running with an encrypted wallet, but encryptwallet was called.") }
+    let main = random_32()?
+    w.crypt = .Some(Crypt.new(passphrase, main)?)
+    w.main_key = .Some(main)
+    for k in 0..w.slots.len() { w.seal_slot(k)? }
+    w.lock()
+    w.is_dirty = true
+}
+
+/// Forgets the secret keys until the passphrase comes again.
+pub fn Wallet.lock(mut w: Wallet) needs { secp.Native } {
+    if w.crypt is .None || w.main_key is .None { return }
+    for k in 0..w.slots.len() { w.slots[k].desc.lock(w.slots[k].start, w.slots[k].end) }
+    w.main_key = .None
+    w.unlocked_until = 0
+}
+
+/// Opens the secret keys.
+pub fn Wallet.unlock(mut w: Wallet, passphrase: str) needs { secp.Native } fails { WalletError } {
+    let c = w.crypt.clone() ?? fail wrong(.WrongState, "Error: running with an unencrypted wallet, but walletpassphrase was called.")
+    let main = c.main_key(passphrase)? ?? fail wrong(.WrongPassphrase, "Error: The wallet passphrase entered was incorrect.")
+    for k in 0..w.slots.len() {
+        let plain = unseal(main, w.slots[k].sealed) ?? fail wrong(.Failed, "The secret keys are damaged")
+        let secrets = read_secrets(plain) ?? fail wrong(.Failed, "The secret keys are damaged")
+        w.slots[k].desc.unlock(secrets)
+    }
+    w.main_key = .Some(main)
+    for k in 0..w.slots.len() { w.top_up(k, .None) }
+}
+
+/// Changes the passphrase. The wallet stays locked or unlocked, as it was.
+pub fn Wallet.change_passphrase(mut w: Wallet, old: str, new: str) needs { std.sys.Random } fails { WalletError } {
+    let c = w.crypt.clone() ?? fail wrong(.WrongState, "Error: running with an unencrypted wallet, but walletpassphrasechange was called.")
+    let main = c.main_key(old)? ?? fail wrong(.WrongPassphrase, "Error: The wallet passphrase entered was incorrect.")
+    w.crypt = .Some(Crypt.new(new, main)?)
+    w.is_dirty = true
+}
+
+/// Fails if the secret keys are locked.
+pub fn Wallet.need_keys(w: Wallet) fails { WalletError } { if w.is_locked() { fail wrong(.Locked, LOCKED.clone()) } }
+
+// Files.
+
+priv fn write_secrets(list: [(Vec<u8>, [u8; 32])]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in list {
+        out.push(s.0.len().to_u8())
+        out.append_copy(s.0)
+        for b in s.1 { out.push(b) }
+    }
+    out
+}
+
+priv fn read_secrets(bytes: [u8]) -> Option<Vec<(Vec<u8>, [u8; 32])>> {
+    let out: Vec<(Vec<u8>, [u8; 32])> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let len = bytes[at].to_u64()
+        if at + 1 + len + 32 > bytes.len() { return .None }
+        out.push((bytes[at + 1..at + 1 + len].to_vec(), to_32(bytes[at + 1 + len..at + 33 + len])))
+        at += 33 + len
+    }
+    .Some(out)
+}
+
+/// The same wallet without any secret key.
+pub fn Wallet.public(w: Wallet) -> Wallet needs { secp.Native } {
+    let out = w.clone()
+    for k in 0..out.slots.len() {
+        out.slots[k].desc.lock(out.slots[k].start, out.slots[k].end)
+        out.slots[k].sealed = []
+    }
+    out.crypt = .None
+    out.main_key = .None
+    out.is_watch_only = true
+    out
+}

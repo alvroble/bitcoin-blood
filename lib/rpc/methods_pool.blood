@@ -208,18 +208,21 @@ priv fn getrawmempool(v: Service, n: p2p.Node, a: Args) -> Json fails { Problem 
 }
 
 /// Fails if an object has a field that isn't in `known`, or one with another type.
+priv fn check_field(o: Json, name: str, kind: str, needed: bool) fails { Problem } {
+    let value = o.get(name)
+    if value.is_null() {
+        if needed { fail problem(TYPE_ERROR, "Missing $name") }
+        return
+    }
+    // Some fields take anything, and whoever reads them checks it.
+    if !kind.is_empty() && value.type_name() != kind {
+        fail problem(TYPE_ERROR, "JSON value of type ${value.type_name()} for field $name is not of expected type $kind")
+    }
+}
+
 priv fn check_fields(o: Json, known: [(str, str)], needed: bool) fails { Problem } {
     let .Object(fields) = o else { fail wrong_type(o, "object") }
-    for pair in known {
-        let value = o.get(pair.0)
-        if value.is_null() {
-            if needed { fail problem(TYPE_ERROR, "Missing ${pair.0}") }
-            continue
-        }
-        if value.type_name() != pair.1 {
-            fail problem(TYPE_ERROR, "JSON value of type ${value.type_name()} for field ${pair.0} is not of expected type ${pair.1}")
-        }
-    }
+    for pair in known { check_field(o, pair.0, pair.1, needed)? }
     for f in fields {
         let found = false
         for pair in known { if pair.0 == f.name { found = true } }
@@ -518,11 +521,21 @@ priv fn conf_target(j: Json) -> u64 fails { Problem } {
     target.to_u64()
 }
 
+priv const BAD_MODE: str = "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\""
+
+/// The rate that should do for a target: what past blocks say, or the pool if it asks for less.
+priv fn best_rate(v: Service, mut n: p2p.Node, target: u64, conservative: bool, now: p2p.Now) -> Option<i64> {
+    let e = n.fees.estimate(target, conservative)?
+    if pool_health(v, n) is .Some(_) { return .Some(e.rate) }
+    let both = pool_rates(v, mut n, now)
+    .Some(std.num.min(e.rate, if conservative { both.0 } else { both.1 }))
+}
+
 priv fn estimatesmartfee(v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
     let target = conf_target(a.at(0))?
     let mode = if a.has(1) { std.text.ascii_lower_str(a.text(1)?) } else { "economical" }
     if mode != "unset" && mode != "economical" && mode != "conservative" {
-        fail problem(BAD_PARAMETER, "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\"")
+        fail problem(BAD_PARAMETER, BAD_MODE.clone())
     }
     let options = if a.has(2) { a.at(2) } else { Json.object() }
     check_fields(options, [("fee_rate_estimator", "string"), ("verbosity", "number")], false)?

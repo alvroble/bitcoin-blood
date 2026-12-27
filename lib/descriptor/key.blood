@@ -1,0 +1,155 @@
+namespace descriptor
+
+/// What comes after a key's path: nothing, or every number.
+@derive(Copy, Eq)
+pub enum Range {
+    None
+    Normal
+    Hardened
+}
+
+/// The way to write a descriptor.
+@derive(Copy, Eq)
+pub enum Form {
+    /// As it was given, without secret keys.
+    Public
+    /// With the secret keys that it has.
+    Private
+    /// With the derivation that needs secret keys already done.
+    Normalized
+}
+
+/// A key in a descriptor, or the keys that derive from one.
+@derive(Eq)
+pub struct KeyExpr {
+    /// The order of this key in the text, that tells apart what a wallet saves of each.
+    pub index: u32
+    pub origin: Option<signer.Origin>
+    /// Hardened steps were written with `'` instead of `h`.
+    pub apostrophe: bool
+    /// The key, if it's a plain one, and its secret.
+    pub key: Vec<u8>
+    pub secret: Option<[u8; 32]>
+    /// The key was given without the byte that tells its parity.
+    pub xonly: bool
+    /// The key that others derive from, if it isn't a plain one.
+    pub root: Option<keys.ExtKey>
+    pub path: Vec<u32>
+    pub range: Range
+    /// The key at the end of the path. It isn't there if that needs a secret key that we don't have.
+    pub parent: Option<keys.ExtKey>
+    /// The key after the last hardened step of the path.
+    pub hardened: Option<keys.ExtKey>
+    /// Keys at hardened places, for when the secret isn't there.
+    pub derived: Vec<(u32, Vec<u8>)>
+}
+
+priv fn last_hardened(path: [u32]) -> u64 {
+    let out: u64 = 0
+    for k in 0..path.len() { if path[k] & keys.HARDENED != 0 { out = k + 1 } }
+    out
+}
+
+/// Follows the path as far as the keys allow.
+pub fn KeyExpr.prepare(mut k: KeyExpr) needs { secp.Native } {
+    let .Some(root) = k.root.clone() else { return }
+    let hard = last_hardened(k.path)
+    if root.derive_path(k.path[0..hard]) is .Some(h) {
+        if hard > 0 { k.hardened = .Some(h.public()) }
+        k.parent = h.derive_path(k.path[hard..k.path.len()])
+        return
+    }
+    if k.parent is .None && k.hardened is .Some(h) { k.parent = h.derive_path(k.path[hard..k.path.len()]) }
+}
+
+pub fn KeyExpr.is_range(k: KeyExpr) -> bool { k.range != .None }
+
+pub fn KeyExpr.has_secret(k: KeyExpr) -> bool {
+    if k.root is .Some(r) { return r.secret is .Some(_) }
+    k.secret is .Some(_)
+}
+
+/// How many bytes the key takes in a script.
+pub fn KeyExpr.size(k: KeyExpr) -> u64 { if k.root is .Some(_) { 33 } else { k.key.len() } }
+
+/// The key at a place of the range, with its secret if we have it.
+pub fn KeyExpr.at(k: KeyExpr, place: u32) -> Option<signer.KnownKey> needs { secp.Native } {
+    let key = k.key.clone()
+    let secret = k.secret
+    let path: Vec<u32> = []
+    let first = key.clone()
+    if k.root is .Some(root) {
+        first = root.key.clone()
+        path = k.path.clone()
+        if k.range == .Normal { path.push(place) }
+        if k.range == .Hardened { path.push(place | keys.HARDENED) }
+        let saved: Option<Vec<u8>> = .None
+        for d in k.derived { if d.0 == place { saved = .Some(d.1.clone()) } }
+        let end: Option<keys.ExtKey> = .None
+        if k.parent is .Some(p) {
+            end = match k.range {
+                .None => .Some(p.clone()),
+                .Normal => p.derive(place),
+                .Hardened => p.derive(place | keys.HARDENED),
+            }
+        }
+        if end is .Some(e) {
+            key = e.key.clone()
+            secret = e.secret
+        } else {
+            key = saved?
+        }
+    }
+    let origin = signer.Origin { fingerprint: keys.fingerprint(first), path: path.clone() }
+    if k.origin is .Some(o) {
+        let whole = o.path.clone()
+        whole.append_copy(path)
+        origin = signer.Origin { fingerprint: o.fingerprint, path: whole }
+    }
+    .Some(signer.KnownKey.new(key, secret, .Some(origin)))
+}
+
+priv fn range_text(range: Range, apostrophe: bool) -> str {
+    match range {
+        .None => "",
+        .Normal => "/*",
+        .Hardened => if apostrophe { "/*'" } else { "/*h" },
+    }
+}
+
+/// `.None` only if the normalized form needs a key that isn't there.
+pub fn KeyExpr.to_text(k: KeyExpr, form: Form, network: bitcoin.Network) -> Option<str> {
+    let apostrophe = k.apostrophe && form != .Normalized
+    let front = ""
+    if k.origin is .Some(o) { front = "[${std.enc.hex_str(o.fingerprint)}${keys.path_text(o.path, apostrophe)}]" }
+    let .Some(root) = k.root.clone() else {
+        if form == .Private { if k.secret is .Some(s) { return .Some("$front${keys.Secret { bytes: s, compressed: k.key.len() == 33 }.to_text(network)}") } }
+        return .Some("$front${std.enc.hex_str(if k.xonly { k.key[1..33] } else { k.key[0..k.key.len()] })}")
+    }
+    let hard = last_hardened(k.path)
+    if form == .Normalized && k.range != .Hardened && hard > 0 {
+        let h = k.hardened.clone()?
+        let origin = signer.Origin { fingerprint: keys.fingerprint(root.key), path: [] }
+        if k.origin is .Some(o) { origin = o.clone() }
+        origin.path.append_copy(k.path[0..hard].to_vec())
+        let rest = keys.path_text(k.path[hard..k.path.len()], false)
+        return .Some("[${std.enc.hex_str(origin.fingerprint)}${keys.path_text(origin.path, false)}]${h.to_text(false, network)}$rest${range_text(k.range, false)}")
+    }
+    let with_secret = form == .Private && root.secret is .Some(_)
+    .Some("$front${root.to_text(with_secret, network)}${keys.path_text(k.path, apostrophe)}${range_text(k.range, apostrophe)}")
+}
+
+/// Forgets the secrets, but keeps the public keys that need them for `places`.
+pub fn KeyExpr.lock(mut k: KeyExpr, from: u32, to: u32) needs { secp.Native } {
+    if k.range == .Hardened {
+        let have = k.derived.len()
+        for place in from..to {
+            let is_there = false
+            for d in k.derived[0..have] { if d.0 == place { is_there = true } }
+            if !is_there { if k.at(place) is .Some(known) { k.derived.push((place, known.key)) } }
+        }
+    }
+    k.secret = .None
+    if k.root is .Some(r) { k.root = .Some(r.public()) }
+    if k.parent is .Some(p) { k.parent = if k.range == .Hardened { .None } else { .Some(p.public()) } }
+}

@@ -1,0 +1,636 @@
+/// The wallets that are open, and the methods that open, close and copy them.
+namespace rpc
+
+priv const WALLET_SAVE_INTERVAL: i64 = 60_000
+// In seconds.
+priv const RESEND_INTERVAL: i64 = 24 * 3600
+priv const ALL_BLOCKS: u32 = 0x7fffffff
+// How deep to look for wallets inside others' folders.
+priv const MAX_FOLDERS: u64 = 4
+
+priv fn wallet_problem(e: wallet.WalletError) -> Problem {
+    let code: i64 = match e.cause {
+        .Failed | .Unsolvable => WALLET_ERROR,
+        .BadParameter => BAD_PARAMETER,
+        .BadAddress => BAD_ADDRESS_OR_KEY,
+        .NotEnough => -6,
+        .NoKeys => -12,
+        .Locked => -13,
+        .WrongPassphrase => -14,
+        .WrongState => -15,
+    }
+    problem(code, e.why.clone())
+}
+
+priv fn need_keys(w: wallet.Wallet) fails { Problem } { w.need_keys() catch { e => fail wallet_problem(e) } }
+
+/// Brings a wallet up to date with the chain and the pool.
+priv fn sync_wallet(mut w: wallet.Wallet, n: p2p.Node, now: p2p.Now) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let _ = w.follow(n.chain, now.wall, ALL_BLOCKS)?
+    w.follow_pool(n.pool, now.wall)
+}
+
+/// Offers to the pool what the wallet has and no block has yet.
+priv fn resend(w: wallet.Wallet, mut n: p2p.Node, now: p2p.Now, tell_others: bool) needs { std.sys.Fs, secp.Native } {
+    if !w.options.broadcast { return }
+    // A new one may only have to wait its turn.
+    let newest = n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64() - 300
+    let waiting: Vec<(i64, u64)> = []
+    for k in 0..w.txs.len() {
+        let t = w.txs[k]
+        if tell_others && t.received > newest { continue }
+        if t.state is .Waiting && !t.is_coinbase() && t.pool_conflicts.is_empty() { waiting.push((t.order, k)) }
+    }
+    waiting.sort_by { a, b => a.0.cmp(b.0) }
+    for one in waiting {
+        let t = w.txs[one.1]
+        // The pool may not want it now. It can later.
+        if n.pool.find(t.txid) is .None { let _ = try n.submit_tx(t.tx, now) }
+        if tell_others { n.broadcast(t.txid, false) }
+    }
+}
+
+// Names and files.
+
+priv fn Service.folder(v: Service) -> str { v.options.wallet_dir.clone() ?? "" }
+
+/// Whether a path has no steps that it could do without.
+priv fn is_normal(path: str) -> bool {
+    if path == "." || path == "/" { return true }
+    let went_down = path.starts_with("/")
+    let parts: Vec<str> = [part.clone() for part in path.split("/")]
+    for k in 0..parts.len() {
+        let is_end = k == 0 || k + 1 == parts.len()
+        if parts[k] == "." || (parts[k].is_empty() && !is_end) || (parts[k] == ".." && went_down) { return false }
+        if parts[k].is_empty() && k > 0 && parts[k - 1] == ".." { return false }
+        if parts[k] != ".." { went_down = true }
+    }
+    true
+}
+
+/// Keeps other nodes from opening the same wallet.
+priv fn Service.lock_file(mut v: Service, name: str, path: str) needs { std.sys.Fs } fails { Problem } {
+    let folder = folder_of(path)
+    let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow) catch { e => fail problem(WALLET_ERROR, "Wallet file verification failed. Can't lock $folder: $e") }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        fail problem(WALLET_ERROR, "Wallet file verification failed. Unable to obtain an exclusive lock on the database, is it being used by another instance of Bitcoin Blood?")
+    }
+    v.locks.push((name.clone(), std.os.into_raw(move fd)))
+}
+
+/// Lets others open it. Closing the file takes its lock off.
+priv fn Service.unlock_file(mut v: Service, name: str) needs { std.sys.Fs } {
+    // First the file goes, while nobody else can have its lock.
+    if (try v.wallet_path(name)) is .Ok(path) { let _ = try std.sys.Fs.remove("$path.lock") }
+    for l in v.locks { if l.0 == name { std.sys.Fs.close_quiet(std.os.from_raw(l.1)) } }
+    v.locks.retain { l => l.0 != name }
+}
+
+/// Where a wallet's file is. The name is a folder, inside of the one for wallets unless it says otherwise.
+priv fn Service.wallet_path(v: Service, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if name.is_empty() { return "${v.folder()}/wallet.dat" }
+    let failed = "Wallet file verification failed. "
+    if !is_normal(name) { fail problem(WALLET_ERROR, "${failed}Wallet name given as a path must be normalized") }
+    if name == "." || name == ".." || name.starts_with("../") {
+        fail problem(WALLET_ERROR, "${failed}Wallet name given as a relative path cannot begin with ./ or ../, for wallets not in the walletdir, please use an absolute path.")
+    }
+    if name == "/" { fail problem(WALLET_ERROR, "${failed}Wallet name cannot be the root path") }
+    let folder = if name.starts_with("/") { name.clone() } else { "${v.folder()}/$name" }
+    if exists(folder) && (try std.sys.Fs.list(folder)) is .Err(_) {
+        fail problem(WALLET_ERROR, "${failed}Invalid -wallet path '$name'. -wallet path should point to a directory where wallet.dat can be stored or a location where such a directory could be created")
+    }
+    "$folder/wallet.dat"
+}
+
+/// The folder that messages name.
+priv fn folder_of(path: str) -> str { (path.strip_suffix("/wallet.dat") ?? path).clone() }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+priv fn Service.place_of(v: Service, name: str) -> Option<u64> {
+    for k in 0..v.wallets.len() { if v.wallets[k].name == name { return .Some(k) } }
+    .None
+}
+
+/// The wallet that a call is for.
+priv fn Service.find_wallet(v: Service, given: Option<str>) -> u64 fails { Problem } {
+    if given is .Some(name) { return v.place_of(name) ?? fail problem(WALLET_NOT_FOUND, "Requested wallet does not exist or is not loaded") }
+    if v.wallets.len() == 1 { return 0 }
+    if v.wallets.is_empty() {
+        fail problem(WALLET_NOT_FOUND, "No wallet is loaded. Load a wallet using loadwallet or create a new one with createwallet. (Note: A default wallet is no longer automatically created)")
+    }
+    fail problem(WALLET_NOT_SPECIFIED, "Multiple wallets are loaded. Please select which wallet to use by requesting the RPC through the /wallet/<walletname> URI path.")
+}
+
+/// The name in a parameter, which has to agree with the one that the call is for.
+priv fn same_name(a: Args, k: u64, given: Option<str>) -> str fails { Problem } {
+    if given is .Some(name) {
+        if a.has(k) && a.text(k)? != name { fail problem(BAD_PARAMETER, "The RPC endpoint wallet and the wallet name parameter specify different wallets") }
+        return name.clone()
+    }
+    if !a.has(k) { fail problem(BAD_PARAMETER, "Either the RPC endpoint wallet or the wallet name parameter must be provided") }
+    a.text(k)?
+}
+
+/// The names of the wallets to open when the node starts. If nothing says it, it's the one without a
+/// name.
+pub fn Service.startup_wallets(v: Service) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let is_said = false
+    if v.options.startup_file is .Some(path) {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            if (try Json.parse(bytes)) is .Ok(all) {
+                is_said = all.has("wallet")
+                if all.get("wallet") is .List(items) { for one in items { if one is .Text(name) { out.push(name.clone()) } } }
+            }
+        }
+    }
+    if !is_said && exists("${v.folder()}/wallet.dat") { out.push("") }
+    out
+}
+
+/// Notes whether to open a wallet when the node starts. Returns whether it could.
+priv fn Service.set_startup(v: Service, name: str, on: bool) -> bool needs { std.sys.Fs } {
+    let path = v.options.startup_file.clone() ?? return false
+    let names = v.startup_wallets()
+    if names.contains(name) == on { return true }
+    names.retain { other => other != name }
+    if on { names.push(name.clone()) }
+    let all = Json.object()
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) { if (try Json.parse(bytes)) is .Ok(old) { all = old.clone() } }
+    all.put("wallet", .List([text(one) for one in names]))
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str("${all.pretty(4)}\n"))) is .Ok(_)
+}
+
+/// Does what `load_on_startup` asks, if it's there.
+priv fn Service.note_startup(v: Service, a: Args, k: u64, name: str, mut warnings: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    if !a.has(k) { return }
+    let on = a.flag_or(k, false)?
+    if v.set_startup(name, on) { return }
+    warnings.push(
+        if on {
+            "Wallet load on startup setting could not be updated, so wallet may not be loaded next node startup."
+        } else {
+            "Wallet load on startup setting could not be updated, so wallet may still be loaded next node startup."
+        },
+    )
+}
+
+priv fn opened(name: str, warnings: [str]) -> Json {
+    let out = Json.object()
+    out.set("name", text(name))
+    add_warnings(mut out, warnings)
+    out
+}
+
+priv fn add_warnings(mut out: Json, warnings: [str]) { if warnings.len() > 0 { out.set("warnings", .List([text(one) for one in warnings])) } }
+
+// Opening and closing.
+
+/// Opens a wallet and brings it up to date.
+priv fn Service.open_wallet(mut v: Service, mut n: p2p.Node, name: str, now: p2p.Now) needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let path = v.wallet_path(name)?
+    if !exists(folder_of(path)) { fail problem(WALLET_NOT_FOUND, "Wallet file verification failed. Failed to load database path '${folder_of(path)}'. Path does not exist.") }
+    if !exists(path) || !wallet.is_wallet_file(path) {
+        fail problem(WALLET_NOT_FOUND, "Wallet file verification failed. Failed to load database path '${folder_of(path)}'. Data is not in recognized format.")
+    }
+    v.lock_file(name, path)?
+    match try read_wallet(mut n, name, path, v.options.wallet, now) {
+        .Ok(w) => v.wallets.push(move w),
+        .Err(why) => {
+            v.unlock_file(name)
+            fail why
+        }
+    }
+}
+
+priv fn read_wallet(mut n: p2p.Node, name: str, path: str, options: wallet.Options, now: p2p.Now) -> wallet.Wallet needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let w = wallet.Wallet.load(name, path, n.chain.params.network, options) catch { e => fail problem(WALLET_ERROR, "Wallet loading failed. ${e.why}") }
+    sync_wallet(mut w, n, now) catch { e => fail .Chain(e) }
+    resend(w, mut n, now, false)
+    w.follow_pool(n.pool, now.wall)
+    w
+}
+
+/// What happened to the wallets that the node starts with.
+pub struct Opened {
+    pub notes: Vec<str>
+    pub warnings: Vec<str>
+    /// Why the node can't go on.
+    pub error: Option<str>
+}
+
+/// Opens the wallets that the node starts with. It goes on without the ones that aren't there.
+pub fn Service.open_wallets(mut v: Service, mut n: p2p.Node, names: [str], now: p2p.Now) -> Opened needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let out = Opened { notes: [], warnings: [], error: .None }
+    for name in names {
+        if v.place_of(name) is .Some(_) {
+            out.warnings.push("Ignoring duplicate -wallet $name.")
+            continue
+        }
+        match try v.open_wallet(mut n, name, now) {
+            .Ok(_) => out.notes.push("opened wallet \"$name\""),
+            .Err(.Chain(e)) => fail e,
+            .Err(.Rpc { code, message }) => {
+                let why = (message.strip_prefix("Wallet file verification failed. ") ?? message).clone()
+                if code != WALLET_NOT_FOUND {
+                    out.error = .Some(why)
+                    return out
+                }
+                out.warnings.push("Skipping -wallet path that doesn't exist. $why")
+            }
+            .Err(.Wait) => {}
+        }
+    }
+    out
+}
+
+/// Saves the wallets that changed. Returns what to tell if it can't.
+priv fn Service.save_wallets(mut v: Service) -> Vec<str> needs { std.sys.Fs, secp.Native } {
+    let notes: Vec<str> = []
+    for k in 0..v.wallets.len() {
+        if v.wallets[k].is_dirty { if (try v.wallets[k].save()) is .Err(e) { notes.push("can't save wallet \"${v.wallets[k].name}\": ${e.why}") } }
+    }
+    notes
+}
+
+/// When to send again: some time between 12 and 36 hours from now, so that it doesn't say whose they are.
+priv fn resend_time(now: p2p.Now) -> i64 needs { std.sys.Random } {
+    let dice = wallet.Dice.new() catch { _ => return now.wall + RESEND_INTERVAL }
+    now.wall + RESEND_INTERVAL / 2 + dice.below(RESEND_INTERVAL.to_u64()).to_i64()
+}
+
+/// Saves the wallets and lets other nodes open them. Returns what to tell if it can't save one.
+pub fn Service.close_wallets(mut v: Service) -> Vec<str> needs { std.sys.Fs, secp.Native } {
+    let notes = v.save_wallets()
+    for name in [w.name.clone() for w in v.wallets] { v.unlock_file(name) }
+    notes
+}
+
+/// Keeps the wallets up to date, and locks the ones whose time is over. Call it after each step of the node.
+pub fn Service.tend_wallets(mut v: Service, mut n: p2p.Node, now: p2p.Now) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+    let late: Vec<str> = [r.0.clone() for r in v.relocks if r.1 <= now.ms]
+    for name in late { if v.place_of(name) is .Some(k) { v.wallets[k].lock() } }
+    v.relocks.retain { r => r.1 > now.ms }
+    if v.wallets.is_empty() { return }
+    for k in 0..v.wallets.len() { sync_wallet(mut v.wallets[k], n, now)? }
+    if v.next_resend == 0 { v.next_resend = resend_time(now) }
+    if now.wall >= v.next_resend && !n.is_syncing {
+        v.next_resend = resend_time(now)
+        for k in 0..v.wallets.len() { resend(v.wallets[k], mut n, now, true) }
+    }
+    if now.ms >= v.next_save {
+        v.next_save = now.ms + WALLET_SAVE_INTERVAL
+        for note in v.save_wallets() { n.events.push(note.clone()) }
+    }
+}
+
+/// Encrypts a wallet. Old copies of it have the old keys in the open, so it gets new ones if `new_keys`.
+priv fn encrypt_wallet(mut w: wallet.Wallet, passphrase: str, new_keys: bool, now: i64) needs { secp.Native, std.sys.Random } fails { wallet.WalletError } {
+    w.encrypt(passphrase)?
+    if !new_keys { return }
+    w.unlock(passphrase)?
+    for k in 0..w.slots.len() { w.slots[k].active = .None }
+    w.make_keys(now)?
+    w.lock()
+}
+
+priv fn createwallet(mut v: Service, n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let name = a.text(0)?
+    let is_watch_only = a.flag_or(1, false)?
+    let is_blank = a.flag_or(2, false)?
+    let warnings: Vec<str> = []
+    let passphrase = if a.has(3) { a.text(3)? } else { "" }
+    if a.has(3) && passphrase.is_empty() { warnings.push("Empty string given as passphrase, wallet will not be encrypted.") }
+    if !a.flag_or(5, true)? {
+        fail problem(WALLET_ERROR, "descriptors argument must be set to \"true\"; it is no longer possible to create a legacy wallet.")
+    }
+    if a.flag_or(7, false)? { fail problem(WALLET_ERROR, "Compiled without external signing support (required for external signing)") }
+    if name.is_empty() { fail problem(BAD_PARAMETER, "Wallet name cannot be empty") }
+    if !passphrase.is_empty() && is_watch_only {
+        fail problem(WALLET_ERROR, "Passphrase provided but private keys are disabled. A passphrase is only used to encrypt private keys, so cannot be used for wallets with private keys disabled.")
+    }
+    let path = v.wallet_path(name)?
+    if v.place_of(name) is .Some(_) || exists(path) {
+        fail problem(WALLET_ERROR, "Wallet file verification failed. Failed to create database path '${folder_of(path)}'. Database already exists.")
+    }
+    let w = wallet.Wallet.new(name, path, n.chain, v.options.wallet)
+    w.is_watch_only = is_watch_only
+    if a.flag_or(4, false)? { w.set_avoid_reuse(true) }
+    let with_keys = !is_blank && !is_watch_only
+    if passphrase.is_empty() {
+        if with_keys { w.make_keys(now.wall) catch { e => fail wallet_problem(e) } }
+    } else {
+        encrypt_wallet(mut w, passphrase, with_keys, now.wall) catch { e => fail wallet_problem(e) }
+    }
+    w.is_blank = is_blank
+    std.sys.Fs.make_dir_all(folder_of(path)) catch { e => fail problem(WALLET_ERROR, "Wallet file verification failed. Can't create ${folder_of(path)}: $e") }
+    v.lock_file(name, path)?
+    if (try w.save()) is .Err(e) {
+        v.unlock_file(name)
+        fail wallet_problem(e)
+    }
+    v.wallets.push(move w)
+    v.note_startup(a, 6, name, mut warnings)?
+    opened(name, warnings)
+}
+
+priv fn loadwallet(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let name = a.text(0)?
+    if v.place_of(name) is .Some(_) { fail problem(WALLET_ALREADY_LOADED, "Wallet \"$name\" is already loaded.") }
+    v.open_wallet(mut n, name, now)?
+    let warnings: Vec<str> = []
+    v.note_startup(a, 1, name, mut warnings)?
+    opened(name, warnings)
+}
+
+priv fn unloadwallet(mut v: Service, a: Args, given: Option<str>) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let name = same_name(a, 0, given)?
+    let k = v.place_of(name) ?? fail problem(WALLET_NOT_FOUND, "Requested wallet does not exist or is not loaded")
+    // Closing it before saving would lose what changed.
+    if v.wallets[k].is_dirty { v.wallets[k].save() catch { e => fail wallet_problem(e) } }
+    let _ = try v.wallets.remove(k)
+    v.unlock_file(name)
+    v.relocks.retain { r => r.0 != name }
+    let warnings: Vec<str> = []
+    v.note_startup(a, 1, name, mut warnings)?
+    let out = Json.object()
+    add_warnings(mut out, warnings)
+    out
+}
+
+priv fn restorewallet(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let name = a.text(0)?
+    if name.is_empty() { fail problem(BAD_PARAMETER, "Wallet name cannot be empty") }
+    let bytes = std.sys.Fs.read(a.text(1)?) catch { _ => fail problem(BAD_PARAMETER, "Backup file does not exist") }
+    let path = v.wallet_path(name)?
+    if exists(path) { fail problem(WALLET_ALREADY_EXISTS, "Failed to restore wallet. Database file exists in '$path'.") }
+    let folder = folder_of(path)
+    let is_new = !exists(folder)
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail problem(WALLET_ALREADY_EXISTS, "Failed to restore database path '$folder'.") }
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail problem(WALLET_ERROR, "Unexpected exception: $e") }
+    if (try v.open_wallet(mut n, name, now)) is .Err(why) {
+        // Leaves things as they were. The copy is still in the backup.
+        let _ = try std.sys.Fs.remove(path)
+        if is_new { let _ = try std.sys.Fs.remove(folder) }
+        fail why
+    }
+    let warnings: Vec<str> = []
+    v.note_startup(a, 2, name, mut warnings)?
+    opened(name, warnings)
+}
+
+/// Finds the wallets in a folder and in the ones inside. `prefix` is how their names start.
+priv fn find_files(folder: str, prefix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if wallet.is_wallet_file("$folder/wallet.dat") { out.push((prefix.strip_suffix("/") ?? prefix).clone()) }
+    if depth == 0 { return }
+    let .Ok(list) = try std.sys.Fs.list(folder) else { return }
+    for one in list {
+        // A link can lead to a folder, but what's deeper may be here already.
+        if one.kind == std.sys.FileKind.Symlink { find_files("$folder/${one.name}", "$prefix${one.name}/", 0, mut out) }
+        if one.kind == std.sys.FileKind.Dir { find_files("$folder/${one.name}", "$prefix${one.name}/", depth - 1, mut out) }
+    }
+}
+
+priv fn listwalletdir(v: Service) -> Json needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    find_files(v.folder(), "", MAX_FOLDERS, mut names)
+    let list: Vec<Json> = []
+    for name in names {
+        let one = Json.object()
+        one.set("name", text(name))
+        one.set("warnings", .List([]))
+        list.push(one)
+    }
+    let out = Json.object()
+    out.set("wallets", .List(list))
+    out
+}
+
+/// The wallets here never had the old format.
+priv fn migratewallet(v: Service, a: Args, given: Option<str>) -> Json needs { std.sys.Fs } fails { Problem } {
+    let name = same_name(a, 0, given)?
+    if v.place_of(name) is .Some(_) || wallet.is_wallet_file(v.wallet_path(name)?) { fail problem(WALLET_ERROR, "Error: This wallet is already a descriptor wallet") }
+    fail problem(WALLET_ERROR, "Error: Bitcoin Blood can't read Bitcoin Core's wallet files. Use listdescriptors there and importdescriptors here.")
+}
+
+/// Runs a method of the wallets.
+pub fn Service.call_wallet(
+    mut v: Service,
+    mut n: p2p.Node,
+    name: str,
+    a: Args,
+    given: Option<str>,
+    now: p2p.Now,
+) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    match name {
+        "createwallet" => return createwallet(mut v, n, a, now)?,
+        "loadwallet" => return loadwallet(mut v, mut n, a, now)?,
+        "unloadwallet" => return unloadwallet(mut v, a, given)?,
+        "restorewallet" => return restorewallet(mut v, mut n, a, now)?,
+        "migratewallet" => return migratewallet(v, a, given)?,
+        "listwallets" => return .List([text(w.name) for w in v.wallets]),
+        "listwalletdir" => return listwalletdir(v),
+        _ => {}
+    }
+    let k = v.find_wallet(given)?
+    sync_wallet(mut v.wallets[k], n, now) catch { e => fail .Chain(e) }
+    // The method needs the service too, so the wallet comes out of it for a while.
+    let w = v.wallets.remove(k) catch { _ => fail problem(INTERNAL_ERROR, "Wallet not found") }
+    let was_dirty = w.is_dirty
+    w.is_dirty = false
+    let result = try call_with_wallet(mut v, mut n, mut w, name, a, now)
+    // What someone asked for is saved now. What came from the chain can wait, as it can be read again.
+    let saved = Result<(), wallet.WalletError>.Ok(())
+    if w.is_dirty { saved = try w.save() } else { w.is_dirty = was_dirty }
+    let _ = try v.wallets.insert(k, move w)
+    let out = result?
+    if saved is .Err(e) { fail wallet_problem(e) }
+    out
+}
+
+priv fn call_with_wallet(
+    mut v: Service,
+    mut n: p2p.Node,
+    mut w: wallet.Wallet,
+    name: str,
+    a: Args,
+    now: p2p.Now,
+) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    match name {
+        "getwalletinfo" => getwalletinfo(w),
+        "setwalletflag" => setwalletflag(mut w, a)?,
+        "backupwallet" => backupwallet(w, a)?,
+        "encryptwallet" => encryptwallet(mut w, a, now)?,
+        "walletpassphrase" => walletpassphrase(mut v, mut w, a, now)?,
+        "walletpassphrasechange" => walletpassphrasechange(mut w, a)?,
+        "walletlock" => {
+            if !w.is_encrypted() { fail problem(-15, "Error: running with an unencrypted wallet, but walletlock was called.") }
+            w.lock()
+            .Null
+        }
+        "getnewaddress" => getnewaddress(mut w, a, false)?,
+        "getrawchangeaddress" => getnewaddress(mut w, a, true)?,
+        "setlabel" => setlabel(mut w, a)?,
+        "listaddressgroupings" => listaddressgroupings(w),
+        "keypoolrefill" => keypoolrefill(mut w, a)?,
+        "getaddressinfo" => getaddressinfo(w, a)?,
+        "getaddressesbylabel" => getaddressesbylabel(w, a)?,
+        "listlabels" => listlabels(w, a)?,
+        "signmessage" => signmessage(w, a)?,
+        "getbalance" => getbalance(w, a)?,
+        "getbalances" => getbalances(w),
+        "getreceivedbyaddress" => getreceived(w, a, false)?,
+        "getreceivedbylabel" => getreceived(w, a, true)?,
+        "lockunspent" => lockunspent(mut w, a)?,
+        "listlockunspent" => listlockunspent(w),
+        "listunspent" => listunspent(w, n, a)?,
+        "listreceivedbyaddress" => listreceived(w, a, false)?,
+        "listreceivedbylabel" => listreceived(w, a, true)?,
+        "listtransactions" => listtransactions(v, w, n, a)?,
+        "listsinceblock" => listsinceblock(v, w, n, a)?,
+        "gettransaction" => gettransaction(v, w, n, a)?,
+        "abandontransaction" => {
+            let at = find_wallet_tx(w, a)?
+            w.abandon(at) catch { e => fail wallet_problem(e) }
+            w.check_pool(n.pool)
+            .Null
+        }
+        "rescanblockchain" => rescanblockchain(mut w, n, a, now)?,
+        // A rescan doesn't let any other call in.
+        "abortrescan" => flag(false),
+        "simulaterawtransaction" => simulaterawtransaction(mut n, w, a)?,
+        "importprunedfunds" => importprunedfunds(mut w, n, a, now)?,
+        "removeprunedfunds" => removeprunedfunds(v, mut w, a)?,
+        "importdescriptors" => importdescriptors(mut n, mut w, a, now)?,
+        "listdescriptors" => listdescriptors(w, a)?,
+        "gethdkeys" => gethdkeys(w, a)?,
+        "createwalletdescriptor" => createwalletdescriptor(mut w, a, now)?,
+        "addhdkey" => addhdkey(mut w, a, now)?,
+        "derivehdkey" => derivehdkey(w, a)?,
+        "exportwatchonlywallet" => exportwatchonlywallet(mut w, a)?,
+        "sendtoaddress" => sendtoaddress(v, mut n, mut w, a, now)?,
+        "sendmany" => sendmany(v, mut n, mut w, a, now)?,
+        "fundrawtransaction" => fundrawtransaction(v, mut n, mut w, a, now)?,
+        "signrawtransactionwithwallet" => signrawtransactionwithwallet(mut n, w, a)?,
+        "bumpfee" => bumpfee(v, mut n, mut w, a, now, false)?,
+        "psbtbumpfee" => bumpfee(v, mut n, mut w, a, now, true)?,
+        "send" => send(v, mut n, mut w, a, now)?,
+        "sendall" => sendall(v, mut n, mut w, a, now)?,
+        "walletprocesspsbt" => walletprocesspsbt(w, a)?,
+        "walletcreatefundedpsbt" => walletcreatefundedpsbt(v, mut n, mut w, a, now)?,
+        _ => fail problem(METHOD_NOT_FOUND, "Method not found"),
+    }
+}
+
+// About the wallet itself.
+
+/// The last block that a wallet knows.
+priv fn add_last_block(mut out: Json, w: wallet.Wallet) {
+    let last = Json.object()
+    last.set("hash", hash_text(w.tip))
+    last.set("height", uint_of(w.height.to_u64()))
+    out.set("lastprocessedblock", last)
+}
+
+priv fn getwalletinfo(w: wallet.Wallet) -> Json {
+    let out = Json.object()
+    out.set("walletname", text(w.name))
+    out.set("walletversion", uint_of(169900))
+    out.set("format", text("blood"))
+    out.set("txcount", uint_of(w.txs.len()))
+    out.set("keypoolsize", uint_of(w.ready_count(false)))
+    out.set("keypoolsize_hd_internal", uint_of(w.ready_count(true)))
+    if w.is_encrypted() { out.set("unlocked_until", int(w.unlocked_until)) }
+    out.set("private_keys_enabled", flag(!w.is_watch_only))
+    out.set("avoid_reuse", flag(w.avoids_reuse))
+    out.set("scanning", flag(false))
+    out.set("descriptors", flag(true))
+    out.set("external_signer", flag(false))
+    out.set("blank", flag(w.is_blank))
+    if w.birth() is .Some(time) { out.set("birthtime", int(time)) }
+    let flags: Vec<Json> = []
+    if w.avoids_reuse { flags.push(text("avoid_reuse")) }
+    flags.push(text("last_hardened_xpub_cached"))
+    if w.is_watch_only { flags.push(text("disable_private_keys")) }
+    if w.is_blank { flags.push(text("blank")) }
+    flags.push(text("descriptor_wallet"))
+    out.set("flags", .List(flags))
+    add_last_block(mut out, w)
+    out
+}
+
+priv fn setwalletflag(mut w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let name = a.text(0)?
+    let on = a.flag_or(1, true)?
+    match name {
+        "avoid_reuse" => {}
+        "blank" | "key_origin_metadata" | "last_hardened_xpub_cached" | "disable_private_keys" | "descriptor_wallet" | "external_signer" =>
+            fail problem(BAD_PARAMETER, "Wallet flag is immutable: $name"),
+        _ => fail problem(BAD_PARAMETER, "Unknown wallet flag: $name"),
+    }
+    if w.avoids_reuse == on { fail problem(BAD_PARAMETER, "Wallet flag is already set to $on: $name") }
+    w.set_avoid_reuse(on)
+    let out = Json.object()
+    out.set("flag_name", text(name))
+    out.set("flag_state", flag(on))
+    if on {
+        out.set("warnings", text("You need to rescan the blockchain in order to correctly mark used destinations in the past. Until this is done, some destinations may be considered unused, even if the opposite is the case."))
+    }
+    out
+}
+
+priv fn backupwallet(w: wallet.Wallet, a: Args) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let to = a.text(0)?
+    // Whoever wants a copy doesn't want the original.
+    let is_same = (try std.sys.Fs.stat(to)) is .Ok(x) && (try std.sys.Fs.stat(w.path)) is .Ok(y) && x.dev == y.dev && x.inode == y.inode
+    if is_same || (try w.write_to(to)) is .Err(_) { fail problem(WALLET_ERROR, "Error: Wallet backup failed!") }
+    .Null
+}
+
+// Encryption.
+
+priv fn read_passphrase(a: Args, k: u64) -> str fails { Problem } {
+    let out = a.text(k)?
+    if out.is_empty() { fail problem(BAD_PARAMETER, "passphrase cannot be empty") }
+    out
+}
+
+priv fn encryptwallet(mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    if w.is_watch_only { fail problem(-16, "Error: wallet does not contain private keys, nothing to encrypt.") }
+    if w.is_encrypted() { fail problem(-15, "Error: running with an encrypted wallet, but encryptwallet was called.") }
+    let passphrase = read_passphrase(a, 0)?
+    encrypt_wallet(mut w, passphrase, !w.is_blank, now.wall) catch { e => fail wallet_problem(e) }
+    text("wallet encrypted; The keypool has been flushed and a new HD seed was generated. You need to make a new backup with the backupwallet RPC.")
+}
+
+priv const MAX_UNLOCKED: i64 = 100_000_000
+
+priv fn walletpassphrase(mut v: Service, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs { secp.Native } fails { Problem } {
+    if !w.is_encrypted() { fail problem(-15, "Error: running with an unencrypted wallet, but walletpassphrase was called.") }
+    let seconds = as_int(a.at(1))?
+    if seconds < 0 { fail problem(BAD_PARAMETER, "Timeout cannot be negative.") }
+    seconds = std.num.min(seconds, MAX_UNLOCKED)
+    let passphrase = read_passphrase(a, 0)?
+    w.unlock(passphrase) catch { e => fail passphrase_problem(e, passphrase, "wallet passphrase entered") }
+    w.unlocked_until = now.wall + seconds
+    let name = w.name.clone()
+    v.relocks.retain { r => r.0 != name }
+    v.relocks.push((name, now.ms + seconds * 1000))
+    .Null
+}
+
+/// Some old programs cut the passphrase at the first zero byte, so tell whoever has one in it.
+priv fn passphrase_problem(e: wallet.WalletError, given: str, what: str) -> Problem {
+    if e.cause != .WrongPassphrase || !given.contains("\0") { return wallet_problem(e) }
+    problem(-14, "Error: The $what is incorrect. It contains a null character (ie - a zero byte). If the passphrase was set with a version of this software prior to 25.0, please try again with only the characters up to — but not including — the first null character. If this is successful, please set a new passphrase to avoid this issue in the future.")
+}
+
+priv fn walletpassphrasechange(mut w: wallet.Wallet, a: Args) -> Json needs { std.sys.Random } fails { Problem } {
+    if !w.is_encrypted() { fail problem(-15, "Error: running with an unencrypted wallet, but walletpassphrasechange was called.") }
+    let old = read_passphrase(a, 0)?
+    let new = read_passphrase(a, 1)?
+    w.change_passphrase(old, new) catch { e => fail passphrase_problem(e, old, "old wallet passphrase entered") }
+    .Null
+}

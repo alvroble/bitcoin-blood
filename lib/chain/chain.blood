@@ -14,6 +14,8 @@ pub struct Options {
 pub enum Step {
     Connected(u32)
     Disconnected(u32)
+    /// The same, but so far from the tip that its transactions don't have to go back to the pool.
+    Forgotten(u32)
 }
 
 /// A stored block that turned out to be invalid when its turn came to join the best chain.
@@ -510,7 +512,7 @@ priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, 
             path.push(next)
             next = c.index.entries[next.to_u64()].parent
         }
-        while c.tip() != next { c.disconnect_tip()? }
+        while c.tip() != next { c.disconnect_tip(true)? }
         while !path.is_empty() {
             if left == 0 { return true }
             left -= 1
@@ -552,7 +554,7 @@ priv fn Chain.connect(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } f
     c.save_if_full()?
 }
 
-priv fn Chain.disconnect_tip(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
+priv fn Chain.disconnect_tip(mut c: Chain, goes_back: bool) needs { std.sys.Fs } fails { ChainError } {
     let at = c.tip()
     let block = c.read_block(at)?
     let undo = read_undo(c, at)?
@@ -561,7 +563,7 @@ priv fn Chain.disconnect_tip(mut c: Chain) needs { std.sys.Fs } fails { ChainErr
     let clean = undo_txs(mut c.coins, mut c.db, block, undo, block.txs.len(), height)?
     if !clean && !is_repeated(c.index, at) { fail .Corrupt }
     c.active.truncate(c.active.len() - 1)
-    c.steps.push(.Disconnected(at))
+    c.steps.push(if goes_back { .Disconnected(at) } else { .Forgotten(at) })
     c.save_if_full()?
 }
 
@@ -569,13 +571,20 @@ priv fn Chain.save_if_full(mut c: Chain) needs { std.sys.Fs } fails { ChainError
     if c.coins.size > c.options.cache_limit { c.save()? }
 }
 
+// How many blocks give their transactions back to the pool when someone asks to undo them, as in Bitcoin Core.
+priv const MAX_GOING_BACK: u64 = 10
+
 /// Treats a block as invalid from now on, and moves to the best chain without it.
 pub fn Chain.invalidate(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
     // Nothing can replace the genesis block.
     assert at != 0
     c.mark_failed(at)
     if c.is_active(at) {
-        while c.is_active(at) { c.disconnect_tip()? }
+        let count: u64 = 0
+        while c.is_active(at) {
+            c.disconnect_tip(count < MAX_GOING_BACK)?
+            count += 1
+        }
         c.find_candidates()
     }
     c.activate()?

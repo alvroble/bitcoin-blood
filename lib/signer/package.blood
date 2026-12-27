@@ -1,0 +1,15 @@
+/// `signer`: signs transactions with the keys and scripts that someone gives it, and reads and writes the
+/// format to pass around transactions that need more signatures (PSBT, BIP174 and BIP370).
+Package {
+    name: "signer"
+    version: "0.1.0"
+    src: "."
+    caps: [.Random]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "keys", allow_ffi: true }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+    ]
+}

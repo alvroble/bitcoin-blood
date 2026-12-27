@@ -489,7 +489,7 @@ priv fn Server.handle_event(
     mut n: Node,
     event: std.sys.PollEvent,
     now: Now,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native, Sockets } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native, Sockets } {
     if event.token.raw >= WATCHED && event.token.raw < LISTENER { return }
     if event.token.raw >= LISTENER {
         s.accept_all(mut n, s.listeners[event.token.raw - LISTENER], now)

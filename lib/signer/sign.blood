@@ -1,0 +1,436 @@
+namespace signer
+
+/// A key in a Taproot output, with the scripts that use it.
+@derive(Eq)
+pub struct TapKey {
+    pub x: Vec<u8>
+    pub leaves: Vec<Vec<u8>>
+    pub origin: Origin
+}
+
+@derive(Eq)
+pub struct TapSig {
+    pub x: Vec<u8>
+    pub leaf: Vec<u8>
+    pub sig: Vec<u8>
+}
+
+/// What's known about how to spend an output.
+pub struct Solution {
+    pub is_complete: bool
+    pub script_sig: Vec<u8>
+    pub witness: Vec<Vec<u8>>
+    /// Whether it's spent with a witness.
+    pub is_witness: bool
+    pub redeem_script: Vec<u8>
+    pub witness_script: Vec<u8>
+    /// Signatures with their public keys, in the order of the keys' hashes.
+    pub sigs: Vec<(Vec<u8>, Vec<u8>)>
+    pub origins: Vec<(Vec<u8>, Origin)>
+    pub tap_sig: Vec<u8>
+    pub tap_sigs: Vec<TapSig>
+    pub tap_keys: Vec<TapKey>
+    pub tap_internal: Vec<u8>
+    pub tap_root: Vec<u8>
+    pub tap_leaves: Vec<Leaf>
+    pub missing_keys: Vec<Vec<u8>>
+    pub missing_sigs: Vec<Vec<u8>>
+    pub missing_redeem_script: Vec<u8>
+    pub missing_witness_script: Vec<u8>
+}
+
+pub fn Solution.new() -> Solution {
+    Solution {
+        is_complete: false
+        script_sig: []
+        witness: []
+        is_witness: false
+        redeem_script: []
+        witness_script: []
+        sigs: []
+        origins: []
+        tap_sig: []
+        tap_sigs: []
+        tap_keys: []
+        tap_internal: []
+        tap_root: []
+        tap_leaves: []
+        missing_keys: []
+        missing_sigs: []
+        missing_redeem_script: []
+        missing_witness_script: []
+    }
+}
+
+/// What to put where signatures go.
+@derive(Copy, Eq)
+pub enum Making {
+    Signatures
+    /// Something as long as a signature, to know the size. `true` for the longest one there can be.
+    Fake(bool)
+    /// Only gather what's known.
+    Nothing
+}
+
+/// A transaction to sign.
+pub struct Job {
+    pub tx: bitcoin.Tx
+    pub data: script.TxData
+    /// Which of the outputs that it spends are in `data`. Taproot needs them all.
+    pub known: Vec<bool>
+    pub making: Making
+    pub sighash: u8
+}
+
+/// `spent` has the outputs that the inputs spend, where they're known.
+pub fn Job.new(move tx: bitcoin.Tx, spent: [Option<bitcoin.TxOut>], sighash: u8) -> Job {
+    let all: Vec<bitcoin.TxOut> = []
+    let known: Vec<bool> = []
+    for one in spent {
+        known.push(one is .Some(_))
+        all.push(one.clone() ?? bitcoin.TxOut { value: 0, script_pubkey: [] })
+    }
+    let data = script.TxData.new(tx, move all)
+    Job { tx, data, known, making: .Signatures, sighash }
+}
+
+priv fn Job.knows_all(j: Job) -> bool {
+    for one in j.known { if !one { return false } }
+    true
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    // Signatures are safe without it too.
+    if (try std.sys.Random.bytes(32)) is .Ok(bytes) { for k in 0..32u64 { out[k] = bytes[k] } }
+    out
+}
+
+/// Which rules a script follows.
+@derive(Copy, Eq)
+priv enum Rules {
+    Old
+    SegWit
+}
+
+/// The signature of a key in a script from before Taproot, with its hash type at the end.
+priv fn Job.ecdsa(j: Job, input: u64, p: Provider, key: [u8], code: [u8], rules: Rules, mut out: Solution) -> Option<Vec<u8>> needs { secp.Native } {
+    for pair in out.sigs { if pair.0 == key { return .Some(pair.1.clone()) } }
+    let id = bitcoin.hash160(key)
+    let known = p.by_hash(id)
+    if known is .Some(k) { if k.origin is .Some(o) { place_origin(mut out.origins, key, o) } }
+    if j.making is .Fake(longest) {
+        let len: u64 = if longest { 72 } else { 71 }
+        return .Some(Vec.filled(len, 0u8))
+    }
+    let made: Option<Vec<u8>> = .None
+    if known is .Some(k) {
+        if k.secret is .Some(secret) {
+            let usable = rules == Rules.Old || (key.len() == 33 && j.known[input])
+            if usable && j.making == Making.Signatures {
+                let kind: u8 = if j.sighash == script.SIGHASH_DEFAULT { script.SIGHASH_ALL } else { j.sighash }
+                let hash = if rules == Rules.Old {
+                    script.legacy_sighash(j.tx, input, code, kind.to_u32())
+                } else {
+                    script.segwit_sighash(j.tx, j.data, input, code, kind.to_u32())
+                }
+                if secp.ecdsa_sign(secret, hash) is .Some(sig) {
+                    sig.push(kind)
+                    made = .Some(sig)
+                }
+            }
+        }
+    }
+    if made is .Some(sig) {
+        place_sig(mut out.sigs, key, sig)
+    } else {
+        out.missing_sigs.push(id.to_vec())
+    }
+    made
+}
+
+/// Adds a signature in its place, in the order of the keys' hashes.
+priv fn place_sig(mut list: Vec<(Vec<u8>, Vec<u8>)>, key: [u8], sig: [u8]) {
+    let id = bitcoin.hash160(key)
+    let at = list.len()
+    for k in 0..list.len() {
+        if list[k].0 == key { return }
+        if at == list.len() && std.bytes.cmp(id, bitcoin.hash160(list[k].0)) == .Less { at = k }
+    }
+    let _ = try list.insert(at, (key.to_vec(), sig.to_vec()))
+}
+
+priv fn place_origin(mut list: Vec<(Vec<u8>, Origin)>, key: [u8], origin: Origin) {
+    let at = list.len()
+    for k in 0..list.len() {
+        if list[k].0 == key { return }
+        if at == list.len() && std.bytes.cmp(key, list[k].0) == .Less { at = k }
+    }
+    let _ = try list.insert(at, (key.to_vec(), origin.clone()))
+}
+
+priv fn note_tap_key(mut out: Solution, x: [u8], leaf: Option<[u8; 32]>, origin: Origin) {
+    let at = out.tap_keys.len()
+    for k in 0..out.tap_keys.len() {
+        if out.tap_keys[k].x == x {
+            if leaf is .Some(hash) {
+                for other in out.tap_keys[k].leaves { if other == hash { return } }
+                out.tap_keys[k].leaves.push(hash.to_vec())
+                out.tap_keys[k].leaves.sort_by { a, b => std.bytes.cmp(a, b) }
+            }
+            return
+        }
+        if at == out.tap_keys.len() && std.bytes.cmp(x, out.tap_keys[k].x) == .Less { at = k }
+    }
+    let leaves: Vec<Vec<u8>> = []
+    if leaf is .Some(hash) { leaves.push(hash.to_vec()) }
+    let _ = try out.tap_keys.insert(at, TapKey { x: x.to_vec(), leaves, origin: origin.clone() })
+}
+
+/// A Schnorr signature. With `root`, the key is tweaked with it (BIP341). With `leaf`, it's for that script.
+priv fn Job.schnorr(
+    j: Job,
+    input: u64,
+    p: Provider,
+    x: [u8],
+    root: Option<Vec<u8>>,
+    leaf: Option<[u8; 32]>,
+) -> Option<Vec<u8>> needs { secp.Native, std.sys.Random } {
+    if j.making is .Fake(_) { return .Some(Vec.filled(64, 0u8)) }
+    let secret = p.by_x(x)?.secret?
+    if j.making != Making.Signatures || !j.knows_all() { return .None }
+    let place: Option<script.TapLeaf> = .None
+    if leaf is .Some(hash) { place = .Some(script.TapLeaf { hash, code_separator: 0xffffffff }) }
+    let hash = script.taproot_sighash(j.tx, j.data, input, j.sighash, .None, place)?
+    let tweak: Option<[u8; 32]> = .None
+    if root is .Some(r) { tweak = .Some(script.taptweak_hash(x, r)) }
+    let sig = secp.schnorr_sign(secret, hash, random_32(), tweak)?.to_vec()
+    if j.sighash != script.SIGHASH_DEFAULT { sig.push(j.sighash) }
+    .Some(sig)
+}
+
+/// The signature of a key for one of the scripts of a Taproot output.
+priv fn Job.leaf_sig(j: Job, input: u64, p: Provider, x: [u8], leaf: [u8; 32], mut out: Solution) -> Option<Vec<u8>> needs { secp.Native, std.sys.Random } {
+    if p.by_x(x) is .Some(k) { if k.origin is .Some(o) { note_tap_key(mut out, x, .Some(leaf), o) } }
+    for known in out.tap_sigs { if known.x == x && known.leaf == leaf { return .Some(known.sig.clone()) } }
+    let sig = j.schnorr(input, p, x, .None, .Some(leaf))?
+    if j.making == Making.Signatures { out.tap_sigs.push(TapSig { x: x.to_vec(), leaf: leaf.to_vec(), sig: sig.clone() }) }
+    .Some(sig)
+}
+
+/// The keys of `<key> CHECKSIG <key> CHECKSIGADD … <needed> NUMEQUAL`, or of a single `<key> CHECKSIG`.
+pub fn leaf_keys(s: [u8]) -> Option<(u64, Vec<Vec<u8>>)> {
+    let keys: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 34 <= s.len() && s[at] == 32 {
+        if s[at + 33] != (if keys.is_empty() { script.OP_CHECKSIG } else { script.OP_CHECKSIGADD }) { return .None }
+        keys.push(s[at + 1..at + 33].to_vec())
+        at += 34
+    }
+    if keys.is_empty() { return .None }
+    if at == s.len() && keys.len() == 1 { return .Some((1, keys)) }
+    let ins = script.next_instruction(s, mut at)?
+    if at + 1 != s.len() || s[at] != script.OP_NUMEQUAL { return .None }
+    let needed: u64 = 0
+    if ins.op >= script.OP_1 && ins.op <= script.OP_16 {
+        needed = (ins.op - 0x50).to_u64()
+    } else if ins.op <= 0x4b {
+        needed = (try script.decode_number(s[ins.start..ins.end], true, 4)).ok()?.to_u64()
+    }
+    if needed < 1 || needed > keys.len() { return .None }
+    .Some((needed, keys))
+}
+
+priv fn stack_size(stack: [Vec<u8>]) -> u64 {
+    let size = bitcoin.size_len(stack.len())
+    for item in stack { size += bitcoin.size_len(item.len()) + item.len() }
+    size
+}
+
+priv fn Job.taproot(j: Job, input: u64, p: Provider, output: [u8], mut out: Solution) -> Option<Vec<Vec<u8>>> needs { secp.Native, std.sys.Random } {
+    if p.tree_of(output) is .Some(t) {
+        if out.tap_internal.is_empty() { out.tap_internal = t.internal.clone() }
+        if out.tap_root.is_empty() { out.tap_root = t.root.clone() }
+        for leaf in t.leaves {
+            let is_new = true
+            for other in out.tap_leaves { if other.script == leaf.script && other.control == leaf.control { is_new = false } }
+            if is_new { out.tap_leaves.push(leaf.clone()) }
+        }
+    }
+    let internal = out.tap_internal.clone()
+    if p.by_x(internal) is .Some(k) { if k.origin is .Some(o) { note_tap_key(mut out, internal, .None, o) } }
+    if p.by_x(output) is .Some(k) { if k.origin is .Some(o) { note_tap_key(mut out, output, .None, o) } }
+    if out.tap_sig.is_empty() && !internal.is_empty() { out.tap_sig = j.schnorr(input, p, internal, .Some(out.tap_root.clone()), .None) ?? [] }
+    if out.tap_sig.is_empty() { out.tap_sig = j.schnorr(input, p, output, .None, .None) ?? [] }
+    if !out.tap_sig.is_empty() { return .Some([out.tap_sig.clone()]) }
+
+    let best: Option<Vec<Vec<u8>>> = .None
+    for leaf in out.tap_leaves.clone() {
+        if leaf.version != 0xc0 { continue }
+        let .Some(stack) = j.leaf(input, p, leaf, mut out) else { continue }
+        stack.push(leaf.script.clone())
+        stack.push(leaf.control.clone())
+        if best is .Some(other) { if stack_size(other) <= stack_size(stack) { continue } }
+        best = .Some(stack)
+    }
+    best
+}
+
+priv fn Job.leaf(j: Job, input: u64, p: Provider, leaf: Leaf, mut out: Solution) -> Option<Vec<Vec<u8>>> needs { secp.Native, std.sys.Random } {
+    let hash = script.tapleaf_hash(leaf.version, leaf.script)
+    let (needed, keys) = leaf_keys(leaf.script)?
+    let stack: Vec<Vec<u8>> = []
+    let count: u64 = 0
+    for x in keys {
+        // Always try them all, for whoever adds the rest.
+        let sig = j.leaf_sig(input, p, x, hash, mut out) ?? []
+        if count == needed { sig = [] }
+        if !sig.is_empty() { count += 1 }
+        stack.push(sig)
+    }
+    if count < needed { return .None }
+    // The first key checks the top of the stack.
+    let turned: Vec<Vec<u8>> = []
+    for k in 0..stack.len() { turned.push(stack[stack.len() - 1 - k].clone()) }
+    .Some(turned)
+}
+
+/// Solves one script. The second value says whether it's all there.
+priv fn Job.step(j: Job, input: u64, p: Provider, s: [u8], rules: Rules, mut out: Solution) -> (Vec<Vec<u8>>, bool) needs { secp.Native } {
+    let none: Vec<Vec<u8>> = []
+    match shape_of(s) {
+        .Key(key) => {
+            let .Some(sig) = j.ecdsa(input, p, key, s, rules, mut out) else { return (none, false) }
+            ([sig], true)
+        }
+        .KeyHash(hash) => {
+            let key: Option<Vec<u8>> = .None
+            if p.by_hash(hash) is .Some(k) { key = .Some(k.key.clone()) }
+            for pair in out.sigs { if bitcoin.hash160(pair.0) == hash { key = .Some(pair.0.clone()) } }
+            for pair in out.origins { if bitcoin.hash160(pair.0) == hash { key = .Some(pair.0.clone()) } }
+            let .Some(k) = key else {
+                out.missing_keys.push(hash.clone())
+                return (none, false)
+            }
+            let .Some(sig) = j.ecdsa(input, p, k, s, rules, mut out) else { return (none, false) }
+            ([sig, k.clone()], true)
+        }
+        .Multisig { needed, keys } => {
+            // The empty one makes up for an old bug.
+            let stack: Vec<Vec<u8>> = [[]]
+            for key in keys { if j.ecdsa(input, p, key, s, rules, mut out) is .Some(sig) { if stack.len() <= needed { stack.push(sig.clone()) } } }
+            let done = stack.len() == needed + 1
+            while stack.len() < needed + 1 { stack.push([]) }
+            (stack, done)
+        }
+        .Anchor => (none, true),
+        _ => (none, false),
+    }
+}
+
+/// The script that starts with this hash, from what's known.
+priv fn find_script(p: Provider, out: Solution, hash: [u8], is_witness: bool) -> Option<Vec<u8>> {
+    let list = p.scripts.clone()
+    list.push(if is_witness { out.witness_script.clone() } else { out.redeem_script.clone() })
+    for s in list {
+        if s.is_empty() { continue }
+        let same = if is_witness { std.crypto.sha256(s) == hash } else { bitcoin.hash160(s) == hash }
+        if same { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// A script that pushes these.
+priv fn push_all(items: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        if item.is_empty() {
+            out.push_byte(0)
+        } else if item.len() == 1 && item[0] >= 1 && item[0] <= 16 {
+            out.push_byte(0x50 + item[0])
+        } else {
+            script.push_data(mut out, item)
+        }
+    }
+    out.into_vec()
+}
+
+/// Solves an input as far as it can with what `p` and `out` have, and checks the result.
+pub fn Job.solve(j: Job, input: u64, pubkey: [u8], p: Provider, mut out: Solution) -> bool needs { secp.Native, std.sys.Random } {
+    if out.is_complete { return true }
+    let code = pubkey.to_vec()
+    let is_nested = false
+    let done = true
+    let stack: Vec<Vec<u8>> = []
+    out.is_witness = false
+    out.witness = []
+    if shape_of(code) is .ScriptHash(hash) {
+        let .Some(inner) = find_script(p, out, hash, false) else {
+            out.missing_redeem_script = hash.clone()
+            return false
+        }
+        code = inner
+        out.redeem_script = code.clone()
+        is_nested = true
+    }
+    match shape_of(code) {
+        .WitnessKeyHash(hash) => {
+            let solved = j.step(input, p, pay_to_key_hash(hash), .SegWit, mut out)
+            out.is_witness = true
+            out.witness = solved.0
+            done = solved.1
+        }
+        .WitnessScriptHash(hash) => {
+            if find_script(p, out, hash, true) is .Some(inner) {
+                out.witness_script = inner.clone()
+                let solved = j.step(input, p, inner, .SegWit, mut out)
+                out.is_witness = true
+                out.witness = solved.0
+                out.witness.push(inner.clone())
+                done = solved.1
+            } else {
+                out.missing_witness_script = hash.clone()
+                done = false
+            }
+        }
+        .Taproot(output) if !is_nested => {
+            out.is_witness = true
+            if j.taproot(input, p, output, mut out) is .Some(witness) { out.witness = witness } else { done = false }
+        }
+        .ScriptHash(_) => done = false,
+        _ => {
+            let solved = j.step(input, p, code, .Old, mut out)
+            stack = solved.0
+            done = solved.1
+        }
+    }
+    if is_nested { stack.push(code) }
+    out.script_sig = push_all(stack)
+    if !done { return false }
+    if j.making != Making.Signatures {
+        out.is_complete = true
+        return true
+    }
+    out.is_complete = j.is_solved(input, pubkey, out.script_sig, out.witness)
+    out.is_complete
+}
+
+/// Whether this script and witness can spend the output, with the rules for what nodes pass on.
+pub fn Job.is_solved(j: Job, input: u64, pubkey: [u8], script_sig: [u8], witness: [Vec<u8>]) -> bool needs { secp.Native } {
+    if !j.known[input] || j.data.spent[input].script_pubkey != pubkey { return false }
+    let tx = j.tx.clone()
+    tx.inputs[input].script_sig = script_sig.to_vec()
+    tx.inputs[input].witness = witness.to_vec()
+    (try script.verify_input(tx, j.data, input, script.Flags.ALL)).is_ok()
+}
+
+/// Why this script and witness can't spend the output. `.None` if they can.
+pub fn Job.problem(j: Job, input: u64, script_sig: [u8], witness: [Vec<u8>]) -> Option<script.ScriptError> needs { secp.Native } {
+    let tx = j.tx.clone()
+    tx.inputs[input].script_sig = script_sig.to_vec()
+    tx.inputs[input].witness = witness.to_vec()
+    match try script.verify_input(tx, j.data, input, script.Flags.ALL) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}

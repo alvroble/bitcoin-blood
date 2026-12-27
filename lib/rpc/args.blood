@@ -3,10 +3,14 @@ namespace rpc
 // Bitcoin Core's error codes.
 priv const MISC_ERROR: i64 = -1
 priv const TYPE_ERROR: i64 = -3
+priv const WALLET_ERROR: i64 = -4
 priv const BAD_ADDRESS_OR_KEY: i64 = -5
 priv const BAD_PARAMETER: i64 = -8
 priv const NOT_CONNECTED: i64 = -9
 priv const STILL_SYNCING: i64 = -10
+priv const BAD_LABEL: i64 = -11
+priv const WALLET_NOT_FOUND: i64 = -18
+priv const WALLET_NOT_SPECIFIED: i64 = -19
 priv const DATABASE_ERROR: i64 = -20
 priv const BAD_ENCODING: i64 = -22
 priv const NODE_ALREADY_ADDED: i64 = -23
@@ -15,6 +19,9 @@ priv const VERIFY_ERROR: i64 = -25
 priv const REJECTED: i64 = -26
 priv const ALREADY_IN_CHAIN: i64 = -27
 priv const NODE_NOT_CONNECTED: i64 = -29
+priv const METHOD_DEPRECATED: i64 = -32
+priv const WALLET_ALREADY_LOADED: i64 = -35
+priv const WALLET_ALREADY_EXISTS: i64 = -36
 priv const INVALID_REQUEST: i64 = -32600
 priv const METHOD_NOT_FOUND: i64 = -32601
 priv const INVALID_PARAMS: i64 = -32602
@@ -187,6 +194,18 @@ pub fn Args.fee_rate(a: Args, k: u64) -> i64 fails { Problem } {
     if rate >= bitcoin.COIN { fail problem(BAD_PARAMETER, "Fee rates larger than or equal to 1BTC/kvB are not accepted") }
     rate
 }
+
+/// Reads a transaction that may not have inputs yet. Then it looks like the start of one with witness data,
+/// so `has_witness` can say what it is.
+priv fn read_new_tx(digits: str, has_witness: Option<bool>) -> Option<bitcoin.Tx> {
+    let bytes = from_hex(digits)?
+    if has_witness ?? true { if (try bitcoin.Tx.decode(bytes)) is .Ok(tx) { return .Some(tx) } }
+    if has_witness == .Some(true) { return .None }
+    (try bitcoin.Tx.decode_plain(bytes)).ok()
+}
+
+/// A flag that can be missing.
+pub fn Args.maybe_flag(a: Args, k: u64) -> Option<bool> fails { Problem } { if a.has(k) { .Some(a.flag_or(k, true)?) } else { .None } }
 
 priv fn read_tx(digits: str) -> Option<bitcoin.Tx> {
     let bytes = from_hex(digits)?

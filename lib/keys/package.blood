@@ -1,0 +1,13 @@
+/// `keys`: private keys and their text forms, keys that derive others (BIP32), and signed messages.
+Package {
+    name: "keys"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "address" }
+        Dep { name: "bitcoin" }
+        Dep { name: "secp", allow_ffi: true }
+    ]
+}

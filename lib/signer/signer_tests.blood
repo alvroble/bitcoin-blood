@@ -1,0 +1,120 @@
+namespace signer
+
+// The files in `testdata/` come from Bitcoin Core: psbt.tsv has the cases of rpc_psbt.json, and bip341.tsv the vectors
+// of BIP341 in bip341_wallet_vectors.json.
+priv fn read_rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("lib/signer/testdata/$name")?
+    let rows: Vec<Vec<str>> = []
+    for line in text.lines() { if !line.is_empty() { rows.push(line.split("\t")) } }
+    rows
+}
+
+test "PSBTs read, write, sign, combine, finish and extract like in Bitcoin Core's rpc_psbt.json" {
+    provide { std.sys.Host, secp.Native } {
+        let count: u64 = 0
+        let bad_ones: Vec<str> = []
+        for row in read_rows("psbt.tsv")? {
+            count += 1
+            if row[0] == "invalid" {
+                let why = "it was read"
+                if (try Psbt.parse(row[1])) is .Err(e) { why = e.why.clone() }
+                if why == "it was read" || (!row[2].is_empty() && !why.contains(row[2])) { bad_ones.push("$why ${row[2]} ${row[1]}") }
+                continue
+            }
+            if row[0] == "combine" {
+                let p = Psbt.parse(row[2])?
+                assert p.merge(Psbt.parse(row[3])?)
+                assert p.to_text() == row[1]
+                continue
+            }
+            if (try Psbt.parse(row[1])) is .Err(e) { assert "${e.why} ${row[1]}" == "" }
+            let p = Psbt.parse(row[1])?
+            if row[0] == "valid" {
+                // Writing puts the records in order, so only what we wrote must stay the same.
+                assert Psbt.parse(p.to_text())?.to_text() == p.to_text()
+            }
+            if row[0] == "finalize" {
+                assert p.finalize()
+                assert p.to_text() == row[2]
+            }
+            if row[0] == "extract" {
+                assert p.finalize()
+                let hex = ""
+                if p.extract() is .Some(tx) { hex = std.enc.hex_str(tx.encode(.Include)) }
+                assert hex == row[2]
+            }
+            if row[0] == "sign" {
+                let provider = Provider.new()
+                for text in row[3].split(",") {
+                    if keys.Secret.parse(text, .Regtest) is .Some(s) { provider.add_key(KnownKey.new(s.key(), .Some(s.bytes), .None)) }
+                }
+                let .Some(job) = p.job() else { assert false; continue }
+                for k in 0..p.inputs.len() {
+                    let missing = Missing.new()
+                    let _ = try p.sign_input(mut job, k, provider, .Some(1), true, mut missing)
+                }
+                assert p.to_text() == row[2]
+            }
+        }
+        assert count == 143
+        if !bad_ones.is_empty() { assert bad_ones[0] == "" }
+    }
+}
+
+test "Taproot outputs and signatures match BIP341's vectors" {
+    provide { std.sys.Host, secp.Native } {
+        let job: Option<Job> = .None
+        for row in read_rows("bip341.tsv")? {
+            if row[0] == "output" {
+                let leaves: Vec<(u8, u8, Vec<u8>)> = []
+                for item in row[2].split(",") {
+                    if item.is_empty() { continue }
+                    let parts = item.split(":")
+                    let version: u8 = if parts[1] == "192" { 192 } else { 250 }
+                    leaves.push((parts[0].byte(0) - '0', version, std.enc.hex_decode_vec(parts[2])?))
+                }
+                let .Some(tree) = Tree.new(std.enc.hex_decode_vec(row[1])?, leaves) else { assert false; continue }
+                assert "5120${std.enc.hex_str(tree.output)}" == row[3]
+                let controls = ""
+                for k in 0..tree.leaves.len() {
+                    if k > 0 { controls.push(",") }
+                    controls.push(std.enc.hex_str(tree.leaves[k].control))
+                }
+                assert controls == row[5]
+            }
+            if row[0] == "tx" {
+                let tx = bitcoin.Tx.decode_plain(std.enc.hex_decode_vec(row[1])?)?
+                let spent: Vec<Option<bitcoin.TxOut>> = []
+                for item in row[2].split(",") {
+                    let parts = item.split(":")
+                    let value: i64 = 0
+                    for c in std.bytes.of_str(parts[0]) { value = value * 10 + (c - '0').to_i64() }
+                    spent.push(.Some(bitcoin.TxOut { value, script_pubkey: std.enc.hex_decode_vec(parts[1])? }))
+                }
+                job = .Some(Job.new(tx, spent, 0))
+            }
+            if row[0] == "spend" {
+                let .Some(j) = job.clone() else { assert false; continue }
+                let input = (row[1].byte(0) - '0').to_u64()
+                let secret: [u8; 32] = [0; 32]
+                let bytes = std.enc.hex_decode_vec(row[2])?
+                for k in 0..32u64 { secret[k] = bytes[k] }
+                let kind: u8 = 0
+                for c in std.bytes.of_str(row[4]) { kind = kind * 10 + (c - '0') }
+                j.sighash = kind
+                let key = secp.key_of(secret, true) ?? []
+                let p = Provider.new()
+                p.add_key(KnownKey.new(key.clone(), .Some(secret), .None))
+                let tweaked = secp.tweak_xonly(key[1..33], script.taptweak_hash(key[1..33], std.enc.hex_decode_vec(row[3])?))
+                let .Some((output, _)) = tweaked else { assert false; continue }
+                let s = Solution.new()
+                s.tap_internal = key[1..33].to_vec()
+                s.tap_root = std.enc.hex_decode_vec(row[3])?
+                let pubkey = join([[0x51, 32], output])
+                assert j.solve(input, pubkey, p, mut s)
+                assert j.is_solved(input, pubkey, s.script_sig, s.witness)
+                assert s.witness[0].len() * 2 == row[5].len()
+            }
+        }
+    }
+}

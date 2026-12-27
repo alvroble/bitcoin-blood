@@ -1,0 +1,348 @@
+/// The descriptors of a wallet and the keys that they come from.
+namespace rpc
+
+// How far from the real time the time of a block can be.
+priv const TIME_WINDOW: i64 = 7200
+
+priv fn import_time(item: Json, now: i64) -> i64 fails { Problem } {
+    match item.get("timestamp") {
+        .Number(_) => as_int(item.get("timestamp"))?,
+        .Text("now") => now,
+        .Null => fail problem(TYPE_ERROR, "Missing required timestamp field for key"),
+        _ => fail problem(TYPE_ERROR, "Expected number or \"now\" timestamp value for key. got type ${item.get("timestamp").type_name()}"),
+    }
+}
+
+priv fn field_flag(o: Json, name: str, other: bool) -> bool fails { Problem } { if o.get(name).is_null() { other } else { as_flag(o.get(name))? } }
+
+/// Adds one descriptor, which is more than one if it has something like `<0;1>`.
+priv fn import_one(mut w: wallet.Wallet, item: Json, time: i64, mut warnings: Vec<str>) needs { std.sys.Random, secp.Native } fails { Problem } {
+    if item.get("desc").is_null() { fail problem(BAD_PARAMETER, "Descriptor not found.") }
+    let given = as_text(item.get("desc"))?
+    let is_active = field_flag(item, "active", false)?
+    let label = read_label(item.get("label"))?
+    let has_label = !item.get("label").is_null()
+    let nodes = read_nodes(given, w.network, true)?
+    if !item.get("internal").is_null() && nodes.len() > 1 { fail problem(BAD_ADDRESS_OR_KEY, "Cannot have multipath descriptor while also specifying 'internal'") }
+    let is_internal = field_flag(item, "internal", false)?
+    let is_range = nodes[0].is_range()
+    let has_range = !item.get("range").is_null()
+    if !is_range && has_range { fail problem(BAD_PARAMETER, "Range should not be specified for an un-ranged descriptor") }
+    let start: u32 = 0
+    let end: u32 = 1
+    let next: u32 = 0
+    if is_range {
+        end = w.options.keypool
+        if has_range {
+            let range = read_range(item.get("range"))?
+            start = range.0
+            end = range.1 + 1
+        } else {
+            warnings.push("Range not given, using default keypool range")
+        }
+        next = start
+        if !item.get("next_index").is_null() {
+            let n = as_int(item.get("next_index"))?
+            if n < start.to_i64() || n >= end.to_i64() { fail problem(BAD_PARAMETER, "next_index is out of range") }
+            next = n.to_u32()
+        }
+    }
+    if is_active && !is_range { fail problem(BAD_PARAMETER, "Active descriptors must be ranged") }
+    if nodes.len() > 1 && has_label { fail problem(BAD_PARAMETER, "Multipath descriptors should not have a label") }
+    if is_range && has_label { fail problem(BAD_PARAMETER, "Ranged descriptors should not have a label") }
+    if is_internal && has_label { fail problem(BAD_PARAMETER, "Internal addresses should not have a label") }
+    if is_active && !nodes[0].is_single() { fail problem(WALLET_ERROR, "Combo descriptors cannot be set to active") }
+    if w.is_watch_only && nodes[0].has_secrets() { fail problem(WALLET_ERROR, "Cannot import private keys to a wallet with private keys disabled") }
+    for k in 0..nodes.len() {
+        let d = nodes[k]
+        let is_change = if nodes.len() == 2 { k == 1 } else { is_internal }
+        let p = signer.Provider.new()
+        let scripts = d.expand(0, mut p) ?? fail problem(WALLET_ERROR, "Cannot expand descriptor. Probably because of hardened derivations without private keys provided")
+        if !w.is_watch_only {
+            if !d.has_secrets() { fail problem(WALLET_ERROR, "Cannot import descriptor without private keys to a wallet with private keys enabled") }
+            if !d.has_all_secrets() { warnings.push("Not all private keys provided. Some wallet functionality may return unexpected errors") }
+        }
+        if d.kind == .Unused {
+            if w.is_watch_only { fail problem(WALLET_ERROR, "Cannot import unused() to wallet without private keys enabled") }
+            for s in d.secrets() {
+                if has_key(w, s.0) { fail problem(WALLET_ERROR, "Cannot import an unused() descriptor when its private key is already in the wallet") }
+            }
+        }
+        if w.find_descriptor(d) is .Some(old) {
+            if is_range && (start > w.slots[old].start || end < w.slots[old].end) {
+                fail problem(WALLET_ERROR, "Could not add descriptor '$given': new range must include current range = [${w.slots[old].start},${w.slots[old].end - 1}]")
+            }
+        }
+        let at = w.add_descriptor(d, time, start, end, next) catch { e => fail problem(WALLET_ERROR, "Could not add descriptor '$given': ${e.why}") }
+        if !is_range && !is_change { for s in scripts { if address.address_of(s, w.network) is .Some(_) { w.set_label(s, label, true) } } }
+        if is_active {
+            if d.output_type() is .Some(t) { w.activate(at, t, is_change) } else { warnings.push("Unknown output type, cannot set descriptor to active.") }
+        } else if d.output_type() is .Some(t) {
+            if w.slots[at].active == .Some((t, is_change)) { w.slots[at].active = .None }
+        }
+    }
+}
+
+/// The first block that can have something from after a time.
+priv fn first_since(c: chain.Chain, time: i64) -> u32 {
+    let h: u32 = 0
+    while h < c.height() && c.index.entries[c.at_height(h).to_u64()].header.time.to_i64() < time - TIME_WINDOW { h += 1 }
+    h
+}
+
+priv fn importdescriptors(mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    need_keys(w)?
+    let tip = n.chain.tip()
+    let since = n.chain.index.entries[tip.to_u64()].header.time.to_i64()
+    let is_new = false
+    let list: Vec<Json> = []
+    for item in as_list(a.at(0))? {
+        let time = std.num.max(import_time(item, n.chain.index.median_time(tip))?, 1)
+        let warnings: Vec<str> = []
+        let one = Json.object()
+        match try import_one(mut w, item, time, mut warnings) {
+            .Ok(_) => {
+                one.set("success", flag(true))
+                is_new = true
+            }
+            .Err(.Rpc { code, message }) => {
+                one.set("success", flag(false))
+                one.set("error", error_json(code, message))
+            }
+            .Err(e) => fail e,
+        }
+        since = std.num.min(since, time)
+        add_warnings(mut one, warnings)
+        list.push(one)
+    }
+    if is_new {
+        rescan(mut w, n, first_since(n.chain, since), n.chain.height(), now)?
+        resend(w, mut n, now, false)
+    }
+    .List(list)
+}
+
+priv fn listdescriptors(w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let with_secrets = a.flag_or(0, false)?
+    if with_secrets {
+        if w.is_watch_only { fail problem(WALLET_ERROR, "Can't get private descriptor string for watch-only wallets") }
+        need_keys(w)?
+    }
+    let list: Vec<(str, Json)> = []
+    for k in 0..w.slots.len() {
+        let s = w.slots[k]
+        let given = if with_secrets { s.desc.text(.Private, w.network) ?? slot_text(w, k) } else { slot_text(w, k) }
+        let one = Json.object()
+        one.set("desc", text(given))
+        one.set("timestamp", int(s.created))
+        one.set("active", flag(s.active is .Some(_)))
+        if s.active is .Some((_, is_change)) { one.set("internal", flag(is_change)) }
+        if s.desc.is_range() {
+            one.set("range", .List([uint_of(s.start.to_u64()), uint_of(s.end.to_u64() - 1)]))
+            for name in ["next", "next_index"] { one.set(name, uint_of(s.next.to_u64())) }
+        }
+        list.push((given, one))
+    }
+    list.sort_by { x, y => x.0.cmp(y.0) }
+    let out = Json.object()
+    out.set("wallet_name", text(w.name))
+    out.set("descriptors", .List([pair.1.clone() for pair in list]))
+    out
+}
+
+// The keys that others derive from.
+
+/// Which descriptors to look for keys in.
+@derive(Copy, Eq)
+priv enum KeysOf {
+    All
+    Active
+    /// The ones that only keep a key.
+    Unused
+}
+
+/// The keys that the descriptors derive from, without secrets, and the slots that use each one.
+priv fn root_keys(w: wallet.Wallet, which: KeysOf) -> Vec<(keys.ExtKey, Vec<u64>)> {
+    let out: Vec<(keys.ExtKey, Vec<u64>)> = []
+    for k in 0..w.slots.len() {
+        let s = w.slots[k]
+        let is_wanted = match which {
+            .All => true,
+            .Active => s.active is .Some(_),
+            .Unused => s.desc.kind == descriptor.Kind.Unused,
+        }
+        if !is_wanted { continue }
+        for one in s.desc.key_list() {
+            let .Some(root) = one.root else { continue }
+            let bare = root.public()
+            let at = out.len()
+            for i in 0..out.len() { if out[i].0 == bare { at = i } }
+            if at == out.len() { out.push((bare, [])) }
+            if !out[at].1.contains(k) { out[at].1.push(k) }
+        }
+    }
+    out
+}
+
+/// The same key with its secret, if the wallet has it.
+priv fn with_secret(w: wallet.Wallet, bare: keys.ExtKey) -> Option<keys.ExtKey> {
+    for s in w.slots {
+        for one in s.desc.key_list() { if one.root is .Some(root) { if root.secret is .Some(_) && root.public() == bare { return .Some(root.clone()) } } }
+    }
+    .None
+}
+
+/// Whether some descriptor has the secret of a public key.
+priv fn has_key(w: wallet.Wallet, key: [u8]) -> bool {
+    for s in w.slots { for pair in s.desc.secrets() { if pair.0 == key { return true } } }
+    false
+}
+
+priv fn read_xpub(j: Json, w: wallet.Wallet) -> keys.ExtKey needs { secp.Native } fails { Problem } {
+    let found = keys.ExtKey.parse(as_text(j)?, w.network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Unable to parse HD key. Please provide a valid xpub")
+    if found.secret is .Some(_) { fail problem(BAD_ADDRESS_OR_KEY, "Unable to parse HD key. Please provide a valid xpub") }
+    found
+}
+
+priv fn secret_of(w: wallet.Wallet, bare: keys.ExtKey) -> keys.ExtKey fails { Problem } {
+    with_secret(w, bare) ?? fail problem(BAD_ADDRESS_OR_KEY, "Private key for ${bare.to_text(false, w.network)} is not known")
+}
+
+priv fn gethdkeys(w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let options = if a.has(0) { a.at(0) } else { Json.object() }
+    let with_secrets = field_flag(options, "private", false)?
+    if with_secrets { need_keys(w)? }
+    let list: Vec<Json> = []
+    for pair in root_keys(w, if field_flag(options, "active_only", false)? { .Active } else { .All }) {
+        let secret = with_secret(w, pair.0)
+        let one = Json.object()
+        one.set("xpub", text(pair.0.to_text(false, w.network)))
+        // While it's locked, the secrets are there but nobody can see them.
+        one.set("has_private", flag(secret is .Some(_) || (w.is_locked() && !w.is_watch_only)))
+        if with_secrets { if secret is .Some(k) { one.set("xprv", text(k.to_text(true, w.network))) } }
+        let used: Vec<(str, bool)> = []
+        for at in pair.1 { used.push((slot_text(w, at), w.slots[at].active is .Some(_))) }
+        used.sort_by { x, y => x.0.cmp(y.0) }
+        let descs: Vec<Json> = []
+        for u in used {
+            let d = Json.object()
+            d.set("desc", text(u.0))
+            d.set("active", flag(u.1))
+            descs.push(d)
+        }
+        one.set("descriptors", .List(descs))
+        list.push(one)
+    }
+    .List(list)
+}
+
+priv fn createwalletdescriptor(mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    let kind = read_output_type(a.text(0)?)?
+    let options = if a.has(1) { a.at(1) } else { Json.object() }
+    let sides: Vec<bool> = if options.get("internal").is_null() { [false, true] } else { [as_flag(options.get("internal"))?] }
+    need_keys(w)?
+    let bare: Option<keys.ExtKey> = .None
+    if options.get("hdkey").is_null() {
+        let active = root_keys(w, .Active)
+        if active.len() != 1 { fail problem(BAD_ADDRESS_OR_KEY, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'") }
+        bare = .Some(active[0].0.clone())
+    } else {
+        bare = .Some(read_xpub(options.get("hdkey"), w)?)
+    }
+    let .Some(found) = bare else { return .Null }
+    let root = secret_of(w, found)?
+    let descs: Vec<Json> = []
+    for is_change in sides {
+        let nodes = read_nodes(wallet.usual_text(root, kind, is_change, w.network), w.network, false)?
+        if w.find_descriptor(nodes[0]) is .Some(_) { continue }
+        let at = w.add_descriptor(nodes[0], now.wall, 0, 0, 0) catch { e => fail wallet_problem(e) }
+        w.activate(at, kind, is_change)
+        descs.push(text(slot_text(w, at)))
+    }
+    if descs.is_empty() { fail problem(WALLET_ERROR, "Descriptor already exists") }
+    w.is_blank = false
+    let out = Json.object()
+    out.set("descs", .List(descs))
+    out
+}
+
+priv fn addhdkey(mut w: wallet.Wallet, a: Args, now: p2p.Now) -> Json needs { std.sys.Random, secp.Native } fails { Problem } {
+    if w.is_watch_only { fail problem(WALLET_ERROR, "addhdkey is not available for wallets without private keys") }
+    need_keys(w)?
+    let root: Option<keys.ExtKey> = .None
+    if a.has(0) {
+        let k = keys.ExtKey.parse(a.text(0)?, w.network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Could not parse HD key")
+        if k.secret is .None { fail problem(BAD_ADDRESS_OR_KEY, "Extended public key (xpub) provided, but extended private key (xprv) is required") }
+        root = .Some(k)
+    } else {
+        root = .Some(wallet.new_root() catch { e => fail wallet_problem(e) })
+    }
+    let .Some(k) = root else { return .Null }
+    let nodes = read_nodes("unused(${k.to_text(true, w.network)})", w.network, false)?
+    if w.find_descriptor(nodes[0]) is .Some(_) { fail problem(WALLET_ERROR, "HD key already exists") }
+    let _ = w.add_descriptor(nodes[0], now.wall, 0, 0, 0) catch { e => fail wallet_problem(e) }
+    let out = Json.object()
+    out.set("xpub", text(k.to_text(false, w.network)))
+    out
+}
+
+/// Reads a path like `m/84h/0h/0h`.
+priv fn read_path(given: str) -> Vec<u32> fails { Problem } {
+    let out: Vec<u32> = []
+    let parts = given.split("/")
+    for k in 0..parts.len() {
+        let part = parts[k]
+        if k == 0 && part == "m" { continue }
+        let digits = part.strip_suffix("h") ?? part.strip_suffix("'") ?? part
+        let n = digits.parse_u64() catch { _ => fail problem(BAD_PARAMETER, "Invalid BIP32 keypath") }
+        if n >= 0x80000000 { fail problem(BAD_PARAMETER, "Invalid BIP32 keypath") }
+        out.push(if digits == part { n.to_u32() } else { n.to_u32() | keys.HARDENED })
+    }
+    out
+}
+
+priv fn derivehdkey(w: wallet.Wallet, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    if w.is_watch_only { fail problem(WALLET_ERROR, "derivehdkey is not available for watch-only wallets") }
+    let path = read_path(a.text(0)?)?
+    let options = if a.has(1) { a.at(1) } else { Json.object() }
+    let is_hard = false
+    for step in path { if step & keys.HARDENED != 0 { is_hard = true } }
+    if !is_hard { fail problem(BAD_PARAMETER, "Derivation path requires at least one hardened step") }
+    need_keys(w)?
+    let unused = root_keys(w, .Unused)
+    let active = root_keys(w, .Active)
+    let bare: Option<keys.ExtKey> = .None
+    if !options.get("hdkey").is_null() {
+        let given = read_xpub(options.get("hdkey"), w)?
+        for list in [unused, active] { for pair in list { if pair.0 == given { bare = .Some(given.clone()) } } }
+        if bare is .None { fail problem(BAD_ADDRESS_OR_KEY, "HD key is not used by an active or unused(KEY) descriptor") }
+    } else if unused.len() > 1 {
+        fail problem(BAD_ADDRESS_OR_KEY, "Unable to determine which HD key to use. Please specify with 'hdkey'")
+    } else if unused.len() == 1 {
+        bare = .Some(unused[0].0.clone())
+    } else {
+        if active.is_empty() { fail problem(BAD_ADDRESS_OR_KEY, "No active or unused(KEY) descriptor found") }
+        if active.len() > 1 { fail problem(BAD_ADDRESS_OR_KEY, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'") }
+        bare = .Some(active[0].0.clone())
+    }
+    let .Some(found) = bare else { return .Null }
+    let root = secret_of(w, found)?
+    let child = root.derive_path(path) ?? fail problem(BAD_PARAMETER, "Unable to derive HD key at the requested path")
+    let out = Json.object()
+    out.set("origin", text("[${std.enc.hex_str(keys.fingerprint(root.key))}${keys.path_text(path, false)}]"))
+    out.set("xpub", text(child.to_text(false, w.network)))
+    if field_flag(options, "private", false)? { out.set("xprv", text(child.to_text(true, w.network))) }
+    out
+}
+
+priv fn exportwatchonlywallet(mut w: wallet.Wallet, a: Args) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let to = a.text(0)?
+    if to.is_empty() { fail problem(WALLET_ERROR, "Error: Export destination cannot be empty") }
+    if exists(to) { fail problem(WALLET_ERROR, "Error: Export destination '$to' already exists") }
+    if w.slots.is_empty() { fail problem(WALLET_ERROR, "Error: Wallet has no descriptors to export") }
+    for k in 0..w.slots.len() { let _ = w.top_up(k, .None) }
+    w.public().write_to(to) catch { _ => fail problem(WALLET_ERROR, "Error: Could not create file '$to'") }
+    let out = Json.object()
+    out.set("exported_file", text(to))
+    out
+}

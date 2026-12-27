@@ -1,0 +1,385 @@
+namespace descriptor
+
+/// What is around a piece of the text.
+@derive(Copy, Eq)
+priv enum Place {
+    Top
+    Sh
+    Wpkh
+    Wsh
+    Tr
+}
+
+priv struct Parser {
+    network: bitcoin.Network
+    /// How many keys there are so far.
+    count: u32
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str_ascii(bytes) catch { _ => "" } }
+
+/// Takes from `rest` up to a comma or a bracket that closes what's around.
+priv fn take_expr(mut rest: Vec<u8>) -> Vec<u8> {
+    let level: u64 = 0
+    let end = rest.len()
+    for k in 0..rest.len() {
+        let c = rest[k]
+        if c == 0x28 || c == 0x7b {
+            level += 1
+        } else if level > 0 && (c == 0x29 || c == 0x7d) {
+            level -= 1
+        } else if level == 0 && (c == 0x29 || c == 0x7d || c == 0x2c) {
+            end = k
+            break
+        }
+    }
+    let out = rest[0..end].to_vec()
+    rest = rest[end..rest.len()].to_vec()
+    out
+}
+
+/// Takes one character if it's the next one.
+priv fn take(mut rest: Vec<u8>, c: u8) -> bool {
+    if rest.is_empty() || rest[0] != c { return false }
+    rest = rest[1..rest.len()].to_vec()
+    true
+}
+
+/// What is inside `name(…)`, if that's all there is.
+priv fn inside(e: [u8], name: str) -> Option<Vec<u8>> {
+    let n = name.len()
+    if e.len() < n + 2 || e[0..n] != std.bytes.of_str(name) || e[n] != 0x28 || e[e.len() - 1] != 0x29 { return .None }
+    .Some(e[n + 1..e.len() - 1].to_vec())
+}
+
+priv fn split(bytes: [u8], c: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for k in 0..bytes.len() {
+        if bytes[k] != c { continue }
+        out.push(bytes[start..k].to_vec())
+        start = k + 1
+    }
+    out.push(bytes[start..bytes.len()].to_vec())
+    out
+}
+
+priv fn small(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 { return .None }
+    let out: u64 = 0
+    for c in text {
+        if c < 0x30 || c > 0x39 { return .None }
+        out = out * 10 + (c - 0x30).to_u64()
+    }
+    if out > 0xffffffff { return .None }
+    .Some(out)
+}
+
+priv fn read_step(e: [u8], mut apostrophe: bool) -> u32 fails { BadDescriptor } {
+    if e.is_empty() { fail bad("Key path value '' is not valid") }
+    let last = e[e.len() - 1]
+    let is_hard = last == 0x27 || last == 0x68
+    let n = small(if is_hard { e[0..e.len() - 1] } else { e[0..e.len()] }) ?? fail bad("Key path value '${text_of(e)}' is not a valid uint32")
+    if n >= 0x80000000 { fail bad("Key path value $n is out of range") }
+    if is_hard { apostrophe = last == 0x27 }
+    n.to_u32() | if is_hard { keys.HARDENED } else { 0 }
+}
+
+/// The paths that some steps stand for: several if there's something like `<0;1>`.
+priv fn read_paths(steps: [Vec<u8>], many: bool, mut apostrophe: bool) -> Vec<Vec<u32>> fails { BadDescriptor } {
+    let path: Vec<u32> = []
+    let options: Vec<u32> = []
+    let place: u64 = 0
+    for e in steps {
+        if e.is_empty() || e[0] != 0x3c || e[e.len() - 1] != 0x3e {
+            path.push(read_step(e, mut apostrophe)?)
+            continue
+        }
+        if !many { fail bad("Key path value '${text_of(e)}' specifies multipath in a section where multipath is not allowed") }
+        if !options.is_empty() { fail bad("Multiple multipath key path specifiers found") }
+        let nums = if e.len() > 1 { split(e[1..e.len() - 1], 0x3b) } else { [] }
+        if nums.len() < 2 { fail bad("Multipath key path specifiers must have at least two items") }
+        for n in nums {
+            let step = read_step(n, mut apostrophe)?
+            for other in options { if other == step { fail bad("Duplicated key path value $step in multipath specifier") } }
+            options.push(step)
+        }
+        place = path.len()
+        path.push(0)
+    }
+    if options.is_empty() { return [path] }
+    let out: Vec<Vec<u32>> = []
+    for o in options {
+        path[place] = o
+        out.push(path.clone())
+    }
+    out
+}
+
+priv fn plain(index: u32, move key: Vec<u8>, secret: Option<[u8; 32]>, xonly: bool) -> KeyExpr {
+    KeyExpr {
+        index, origin: .None, apostrophe: false, key, secret, xonly, root: .None, path: [], range: .None, parent: .None, hardened: .None, derived: []
+    }
+}
+
+priv fn Parser.key_inner(mut p: Parser, e: [u8], place: Place, mut apostrophe: bool) -> Vec<KeyExpr> needs { secp.Native } fails { BadDescriptor } {
+    let any_size = place == .Top || place == .Sh
+    let steps = split(e, 0x2f)
+    let text = text_of(steps[0])
+    let first = std.bytes.of_str(text)
+    let _ = try steps.remove(0)
+    if first.is_empty() { fail bad("No key provided") }
+    if is_space(first[0]) || is_space(first[first.len() - 1]) { fail bad("Key '$text' is invalid due to whitespace") }
+    let index = p.count
+    p.count += 1
+    if steps.is_empty() {
+        if (try std.enc.hex_decode_vec(text)) is .Ok(data) {
+            if (data.len() == 65) && (data[0] == 6 || data[0] == 7) { fail bad("Hybrid public keys are not allowed") }
+            if data.len() == 32 && place == .Tr {
+                let full = signer.join([[2], data])
+                if secp.read_key(full, true) is .Some(key) { return [plain(index, key, .None, true)] }
+            } else if secp.read_key(data, data.len() == 33) is .Some(key) {
+                if key.len() != 33 && !any_size { fail bad("Uncompressed keys are not allowed") }
+                return [plain(index, key, .None, false)]
+            }
+            fail bad("Pubkey '$text' is invalid")
+        }
+        if keys.Secret.parse(text, p.network) is .Some(s) {
+            if !s.compressed && !any_size { fail bad("Uncompressed keys are not allowed") }
+            return [plain(index, s.key(), .Some(s.bytes), place == .Tr)]
+        }
+    }
+    let root = keys.ExtKey.parse(text, p.network) ?? fail bad("key '$text' is not valid")
+    let range = Range.None
+    if !steps.is_empty() {
+        let last = text_of(steps[steps.len() - 1])
+        if last == "*" { range = .Normal }
+        if last == "*'" || last == "*h" {
+            range = .Hardened
+            apostrophe = last == "*'"
+        }
+        if range != .None { let _ = try steps.pop() }
+    }
+    let out: Vec<KeyExpr> = []
+    for path in read_paths(steps, true, mut apostrophe)? {
+        let one = KeyExpr {
+            index, origin: .None, apostrophe, key: [], secret: .None, xonly: false, root: .Some(root.clone()), path: path.clone(), range, parent: .None, hardened: .None, derived: []
+        }
+        one.prepare()
+        out.push(one)
+    }
+    out
+}
+
+priv fn is_space(c: u8) -> bool { c == 0x20 || (c >= 9 && c <= 13) }
+
+priv fn Parser.key(mut p: Parser, e: [u8], place: Place) -> Vec<KeyExpr> needs { secp.Native } fails { BadDescriptor } {
+    if e.len() >= 6 && e[0..6] == b"musig(" {
+        if place != .Tr { fail bad("musig() is only allowed in tr() and rawtr()") }
+        fail bad("musig() is not supported by this node")
+    }
+    let parts = split(e, 0x5d)
+    if parts.len() > 2 { fail bad("Multiple ']' characters found for a single pubkey") }
+    let apostrophe = false
+    if parts.len() == 1 { return p.key_inner(e, place, mut apostrophe)? }
+    let front = parts[0].clone()
+    if front.is_empty() || front[0] != 0x5b {
+        let c = if front.is_empty() { "]" } else { text_of(front[0..1]) }
+        fail bad("Key origin start '[ character expected but not found, got '$c' instead")
+    }
+    let steps = split(front[1..front.len()], 0x2f)
+    if steps[0].len() != 8 { fail bad("Fingerprint is not 4 bytes (${steps[0].len()} characters instead of 8 characters)") }
+    let print = std.enc.hex_decode_vec(text_of(steps[0])) catch { _ => fail bad("Fingerprint '${text_of(steps[0])}' is not hex") }
+    let path = read_paths(steps[1..steps.len()], false, mut apostrophe)?[0].clone()
+    let origin = signer.Origin { fingerprint: [print[0], print[1], print[2], print[3]], path }
+    let list = p.key_inner(parts[1], place, mut apostrophe)?
+    for k in 0..list.len() {
+        list[k].origin = .Some(origin.clone())
+        list[k].apostrophe = apostrophe
+    }
+    list
+}
+
+/// One descriptor for each key.
+priv fn Parser.single(mut p: Parser, e: [u8], place: Place, kind: Kind, name: str) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let list = p.key(e, place) catch { x => fail if kind == .Unused { x } else { bad("$name(): ${x.why}") } }
+    let out: Vec<Node> = []
+    for k in list {
+        if kind == .Unused && k.is_range() { fail bad("unused(): key cannot be ranged") }
+        let n = Node.new(kind)
+        n.xonly = place == .Tr
+        n.keys.push(k.clone())
+        out.push(n)
+    }
+    out
+}
+
+priv fn char_of(e: [u8]) -> str { text_of(e[0..1]) }
+
+priv fn Parser.multi(mut p: Parser, move e: Vec<u8>, place: Place, sorted: bool) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let first = take_expr(mut e)
+    let needed = small(first) ?? fail bad("Multi threshold '${text_of(first)}' is not valid")
+    let lists: Vec<Vec<KeyExpr>> = []
+    let size: u64 = 0
+    let ways: u64 = 1
+    while !e.is_empty() {
+        if !take(mut e, 0x2c) { fail bad("Multi: expected ',', got '${char_of(e)}'") }
+        let one = take_expr(mut e)
+        let list = p.key(one, place) catch { x => fail bad("Multi: ${x.why}") }
+        size += list[0].size() + 1
+        ways = std.num.max(ways, list.len())
+        lists.push(list)
+    }
+    let is_a = place == .Tr
+    let most: u64 = if is_a { 999 } else { 20 }
+    let count = lists.len()
+    if count == 0 || count > most {
+        fail bad("Cannot have $count keys in ${if is_a { "multi_a" } else { "multisig" }}; must have between 1 and $most keys, inclusive")
+    }
+    if needed < 1 { fail bad("Multisig threshold cannot be 0, must be at least 1") }
+    if needed > count { fail bad("Multisig threshold cannot be larger than the number of keys; threshold is $needed but only $count keys specified") }
+    if place == .Top && count > 3 { fail bad("Cannot have $count pubkeys in bare multisig; only at most 3 pubkeys") }
+    if place == .Sh && size + 3 > 520 { fail bad("P2SH script is too large, ${size + 3} bytes is larger than 520 bytes") }
+    for l in lists { if l.len() != 1 && l.len() != ways { fail bad("multi(): Multipath derivation paths have mismatched lengths") } }
+    let out: Vec<Node> = []
+    for w in 0..ways {
+        let n = Node.new(if is_a { .MultiA } else { .Multi })
+        n.needed = needed
+        n.sorted = sorted
+        n.xonly = is_a
+        for l in lists { n.keys.push(l[if l.len() == 1 { 0 } else { w }].clone()) }
+        out.push(n)
+    }
+    out
+}
+
+priv fn Parser.taproot(mut p: Parser, move e: Vec<u8>) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let first = take_expr(mut e)
+    let internal = p.key(first, .Tr) catch { x => fail bad("tr(): ${x.why}") }
+    let ways = internal.len()
+    let lists: Vec<Vec<Node>> = []
+    let depths: Vec<u8> = []
+    if !e.is_empty() {
+        if !take(mut e, 0x2c) { fail bad("tr: expected ',', got '${char_of(e)}'") }
+        // For each level, whether we're on its right side.
+        let path: Vec<bool> = []
+        loop {
+            while take(mut e, 0x7b) {
+                path.push(false)
+                if path.len() > 128 { fail bad("tr() supports at most 128 nesting levels") }
+            }
+            let one = take_expr(mut e)
+            let list = p.script(one, .Tr)?
+            ways = std.num.max(ways, list.len())
+            lists.push(list)
+            depths.push(path.len().to_u8())
+            while !path.is_empty() && path[path.len() - 1] {
+                if !take(mut e, 0x7d) { fail bad("tr(): expected '}' after script expression") }
+                let _ = try path.pop()
+            }
+            if path.is_empty() { break }
+            if !take(mut e, 0x2c) { fail bad("tr(): expected ',' after script expression") }
+            path[path.len() - 1] = true
+        }
+        if !e.is_empty() { fail bad("tr(): expected ')' after script expression") }
+    }
+    for l in lists { if l.len() != 1 && l.len() != ways { fail bad("tr(): Multipath subscripts have mismatched lengths") } }
+    if internal.len() > 1 && internal.len() != ways { fail bad("tr(): Multipath internal key mismatches multipath subscripts lengths") }
+    let out: Vec<Node> = []
+    for w in 0..ways {
+        let n = Node.new(.Tr)
+        n.keys.push(internal[if internal.len() == 1 { 0 } else { w }].clone())
+        for l in lists { n.children.push(l[if l.len() == 1 { 0 } else { w }].clone()) }
+        n.depths = depths.clone()
+        out.push(n)
+    }
+    out
+}
+
+priv fn Parser.wrap(mut p: Parser, move e: Vec<u8>, place: Place, kind: Kind) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let whole = text_of(e)
+    let one = take_expr(mut e)
+    let list = p.script(one, place)?
+    if !e.is_empty() { fail bad("'$whole' is not a valid descriptor function") }
+    let out: Vec<Node> = []
+    for c in list {
+        let n = Node.new(kind)
+        n.children.push(c.clone())
+        out.push(n)
+    }
+    out
+}
+
+priv fn Parser.script(mut p: Parser, e: [u8], place: Place) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let is_old = place != .Tr
+    if inside(e, "pk") is .Some(x) { return p.single(x, place, .Pk, "pk")? }
+    if is_old { if inside(e, "pkh") is .Some(x) { return p.single(x, place, .Pkh, "pkh")? } }
+    if inside(e, "combo") is .Some(x) {
+        if place != .Top { fail bad("Can only have combo() at top level") }
+        return p.single(x, place, .Combo, "combo")?
+    }
+    for sorted in [false, true] {
+        if inside(e, if sorted { "sortedmulti" } else { "multi" }) is .Some(x) {
+            if !is_old { fail bad("Can only have multi/sortedmulti at top level, in sh(), or in wsh()") }
+            return p.multi(x, place, sorted)?
+        }
+        if inside(e, if sorted { "sortedmulti_a" } else { "multi_a" }) is .Some(x) {
+            if is_old { fail bad("Can only have multi_a/sortedmulti_a inside tr()") }
+            return p.multi(x, place, sorted)?
+        }
+    }
+    if inside(e, "wpkh") is .Some(x) {
+        if place != .Top && place != .Sh { fail bad("Can only have wpkh() at top level or inside sh()") }
+        return p.single(x, .Wpkh, .Wpkh, "wpkh")?
+    }
+    if inside(e, "sh") is .Some(x) {
+        if place != .Top { fail bad("Can only have sh() at top level") }
+        return p.wrap(x, .Sh, .Sh)?
+    }
+    if inside(e, "wsh") is .Some(x) {
+        if place != .Top && place != .Sh { fail bad("Can only have wsh() at top level or inside sh()") }
+        return p.wrap(x, .Wsh, .Wsh)?
+    }
+    if inside(e, "addr") is .Some(x) {
+        if place != .Top { fail bad("Can only have addr() at top level") }
+        let n = Node.new(.Addr)
+        n.script = address.script_of(text_of(x), p.network) ?? fail bad("Address is not valid")
+        return [n]
+    }
+    if inside(e, "tr") is .Some(x) {
+        if place != .Top { fail bad("Can only have tr at top level") }
+        return p.taproot(x)?
+    }
+    if inside(e, "rawtr") is .Some(x) {
+        if place != .Top { fail bad("Can only have rawtr at top level") }
+        let one = take_expr(mut x)
+        if !x.is_empty() { fail bad("rawtr(): only one key expected.") }
+        return p.single(one, .Tr, .RawTr, "rawtr")?
+    }
+    if inside(e, "unused") is .Some(x) {
+        if place != .Top { fail bad("Can only have unused at top level") }
+        let one = take_expr(mut x)
+        if !x.is_empty() { fail bad("unused(): only one key expected") }
+        return p.single(one, place, .Unused, "unused")?
+    }
+    if inside(e, "raw") is .Some(x) {
+        if place != .Top { fail bad("Can only have raw() at top level") }
+        let n = Node.new(.Raw)
+        n.script = std.enc.hex_decode_vec(text_of(x)) catch { _ => fail bad("Raw script is not hex") }
+        return [n]
+    }
+    if place == .Sh { fail bad("A function is needed within P2SH") }
+    if place == .Wsh { fail bad("A function is needed within P2WSH") }
+    fail bad("'${text_of(e)}' is not a valid descriptor function")
+}
+
+/// Reads a descriptor. The result is several if it has something like `<0;1>`.
+pub fn parse(text: str, network: bitcoin.Network, checksum_required: bool) -> Vec<Node> needs { secp.Native } fails { BadDescriptor } {
+    let body = without_checksum(text, checksum_required)?
+    let p = Parser { network, count: 0 }
+    let rest = std.bytes.of_str(body)
+    let one = take_expr(mut rest)
+    let out = p.script(one, .Top)?
+    if !rest.is_empty() { fail bad("'$body' is not a valid descriptor function") }
+    out
+}

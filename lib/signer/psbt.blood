@@ -1,0 +1,257 @@
+namespace signer
+
+/// Why some bytes aren't a PSBT, in Bitcoin Core's words.
+pub struct BadPsbt {
+    pub why: str
+}
+
+priv fn bad(move why: str) -> BadPsbt { BadPsbt { why } }
+
+/// A record that we pass on as it came.
+@derive(Eq)
+pub struct Extra {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+pub struct PsbtInput {
+    pub prevout: bitcoin.OutPoint
+    pub sequence: Option<u32> = .None
+    /// The least lock times that it needs, as a time and as a height.
+    pub time_lock: Option<u32> = .None
+    pub height_lock: Option<u32> = .None
+    /// The whole transaction that has the output it spends.
+    pub full_tx: Option<bitcoin.Tx> = .None
+    /// Or only the output.
+    pub utxo: Option<bitcoin.TxOut> = .None
+    pub sigs: Vec<(Vec<u8>, Vec<u8>)> = []
+    pub sighash: Option<u32> = .None
+    pub redeem_script: Vec<u8> = []
+    pub witness_script: Vec<u8> = []
+    pub origins: Vec<(Vec<u8>, Origin)> = []
+    /// Secrets that a script asks for, with the record's type and their hash.
+    pub preimages: Vec<Extra> = []
+    pub tap_sig: Vec<u8> = []
+    pub tap_sigs: Vec<TapSig> = []
+    pub tap_leaves: Vec<Leaf> = []
+    pub tap_keys: Vec<TapKey> = []
+    pub tap_internal: Vec<u8> = []
+    pub tap_root: Vec<u8> = []
+    pub musig: Vec<Extra> = []
+    pub final_sig: Vec<u8> = []
+    pub final_witness: Vec<Vec<u8>> = []
+    pub proprietary: Vec<Extra> = []
+    pub unknown: Vec<Extra> = []
+}
+
+pub struct PsbtOutput {
+    pub output: bitcoin.TxOut
+    pub redeem_script: Vec<u8> = []
+    pub witness_script: Vec<u8> = []
+    pub origins: Vec<(Vec<u8>, Origin)> = []
+    pub tap_internal: Vec<u8> = []
+    /// The depth, version and script of each leaf.
+    pub tap_tree: Vec<(u8, u8, Vec<u8>)> = []
+    pub tap_keys: Vec<TapKey> = []
+    pub musig: Vec<Extra> = []
+    pub proprietary: Vec<Extra> = []
+    pub unknown: Vec<Extra> = []
+}
+
+/// A transaction that may still need signatures, with what helps to make them.
+pub struct Psbt {
+    /// 0 (BIP174) or 2 (BIP370).
+    pub version: u32
+    pub tx_version: u32
+    pub lock_time: Option<u32>
+    /// What others may still change. Only in version 2.
+    pub modifiable: Option<u8>
+    /// Extended keys (78 bytes) and where they come from.
+    pub xpubs: Vec<(Vec<u8>, Origin)>
+    pub inputs: Vec<PsbtInput>
+    pub outputs: Vec<PsbtOutput>
+    pub proprietary: Vec<Extra>
+    pub unknown: Vec<Extra>
+}
+
+pub fn Psbt.new(tx: bitcoin.Tx, version: u32) -> Psbt {
+    let inputs: Vec<PsbtInput> = []
+    for i in tx.inputs { inputs.push(PsbtInput { prevout: i.prevout, sequence: .Some(i.sequence) }) }
+    let outputs: Vec<PsbtOutput> = []
+    for o in tx.outputs { outputs.push(PsbtOutput { output: o.clone() }) }
+    Psbt { version, tx_version: tx.version, lock_time: .Some(tx.lock_time), modifiable: .None, xpubs: [], inputs, outputs, proprietary: [], unknown: [] }
+}
+
+/// The lock time that satisfies every input (BIP370). `.None` if some want a time and others a height.
+pub fn Psbt.find_lock_time(p: Psbt) -> Option<u32> {
+    let time: Option<u32> = .Some(0)
+    let height: Option<u32> = .Some(0)
+    if p.version >= 2 {
+        for i in p.inputs {
+            if i.time_lock is .Some(_) && i.height_lock is .None { height = .None }
+            if i.time_lock is .None && i.height_lock is .Some(_) { time = .None }
+            if time is .None && height is .None { return .None }
+            if i.time_lock is .Some(n) { if time is .Some(old) { time = .Some(std.num.max(old, n)) } }
+            if i.height_lock is .Some(n) { if height is .Some(old) { height = .Some(std.num.max(old, n)) } }
+        }
+        if (height ?? 0) > 0 { return height }
+        if (time ?? 0) > 0 { return time }
+    }
+    .Some(p.lock_time ?? 0)
+}
+
+/// The transaction without signatures.
+pub fn Psbt.unsigned(p: Psbt) -> Option<bitcoin.Tx> {
+    let lock_time = p.find_lock_time()?
+    let inputs: Vec<bitcoin.TxIn> = []
+    for i in p.inputs { inputs.push(bitcoin.TxIn { prevout: i.prevout, sequence: i.sequence ?? 0xffffffff }) }
+    let outputs: Vec<bitcoin.TxOut> = []
+    for o in p.outputs { outputs.push(o.output.clone()) }
+    .Some(bitcoin.Tx { version: p.tx_version, inputs, outputs, lock_time })
+}
+
+/// The output that an input spends, if it's there.
+pub fn PsbtInput.spent(i: PsbtInput) -> Option<bitcoin.TxOut> {
+    if i.full_tx is .Some(tx) {
+        if i.prevout.index.to_u64() >= tx.outputs.len() || tx.txid() != i.prevout.txid { return .None }
+        return .Some(tx.outputs[i.prevout.index.to_u64()].clone())
+    }
+    i.utxo.clone()
+}
+
+pub fn PsbtInput.is_final(i: PsbtInput) -> bool { !i.final_sig.is_empty() || !i.final_witness.is_empty() }
+
+// Writing.
+
+priv fn put(mut out: std.bytes.Bytes, kind: u8, rest: [u8], value: [u8]) {
+    bitcoin.push_size(mut out, rest.len() + 1)
+    out.push_byte(kind)
+    out.push_bytes(rest)
+    bitcoin.push_sized(mut out, value)
+}
+
+priv fn put_extras(mut out: std.bytes.Bytes, list: [Extra]) {
+    for e in list {
+        bitcoin.push_sized(mut out, e.key)
+        bitcoin.push_sized(mut out, e.value)
+    }
+}
+
+priv fn le_32(n: u32) -> [u8; 4] { [n.to_u8(), (n >> 8).to_u8(), (n >> 16).to_u8(), (n >> 24).to_u8()] }
+
+priv fn origin_bytes(o: Origin) -> Vec<u8> {
+    let out = o.fingerprint.to_vec()
+    for step in o.path { for b in le_32(step) { out.push(b) } }
+    out
+}
+
+priv fn put_origins(mut out: std.bytes.Bytes, kind: u8, list: [(Vec<u8>, Origin)]) {
+    for pair in list { put(mut out, kind, pair.0, origin_bytes(pair.1)) }
+}
+
+priv fn put_tap_keys(mut out: std.bytes.Bytes, kind: u8, list: [TapKey]) {
+    for k in list {
+        let value = std.bytes.Bytes.new()
+        bitcoin.push_size(mut value, k.leaves.len())
+        for leaf in k.leaves { value.push_bytes(leaf) }
+        value.push_bytes(origin_bytes(k.origin))
+        put(mut out, kind, k.x, value)
+    }
+}
+
+priv fn PsbtInput.write(i: PsbtInput, version: u32, mut out: std.bytes.Bytes) {
+    if i.full_tx is .Some(tx) { put(mut out, 0x00, [], tx.encode(.Strip)) }
+    if i.utxo is .Some(o) {
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(o.value.to_u64())
+        bitcoin.push_sized(mut value, o.script_pubkey)
+        put(mut out, 0x01, [], value)
+    }
+    if !i.is_final() {
+        for pair in i.sigs { put(mut out, 0x02, pair.0, pair.1) }
+        if i.sighash is .Some(n) { put(mut out, 0x03, [], le_32(n)) }
+        if !i.redeem_script.is_empty() { put(mut out, 0x04, [], i.redeem_script) }
+        if !i.witness_script.is_empty() { put(mut out, 0x05, [], i.witness_script) }
+        put_origins(mut out, 0x06, i.origins)
+        put_extras(mut out, i.preimages)
+        if !i.tap_sig.is_empty() { put(mut out, 0x13, [], i.tap_sig) }
+        for s in i.tap_sigs { put(mut out, 0x14, join([s.x, s.leaf]), s.sig) }
+        for l in i.tap_leaves { put(mut out, 0x15, l.control, join([l.script, [l.version]])) }
+        put_tap_keys(mut out, 0x16, i.tap_keys)
+        if !i.tap_internal.is_empty() { put(mut out, 0x17, [], i.tap_internal) }
+        if !i.tap_root.is_empty() { put(mut out, 0x18, [], i.tap_root) }
+        put_extras(mut out, i.musig)
+    }
+    if !i.final_sig.is_empty() { put(mut out, 0x07, [], i.final_sig) }
+    if !i.final_witness.is_empty() {
+        let value = std.bytes.Bytes.new()
+        bitcoin.push_size(mut value, i.final_witness.len())
+        for item in i.final_witness { bitcoin.push_sized(mut value, item) }
+        put(mut out, 0x08, [], value)
+    }
+    if version >= 2 {
+        put(mut out, 0x0e, [], i.prevout.txid.bytes)
+        put(mut out, 0x0f, [], le_32(i.prevout.index))
+        if i.sequence is .Some(n) { put(mut out, 0x10, [], le_32(n)) }
+        if i.time_lock is .Some(n) { put(mut out, 0x11, [], le_32(n)) }
+        if i.height_lock is .Some(n) { put(mut out, 0x12, [], le_32(n)) }
+    }
+    put_extras(mut out, i.proprietary)
+    put_extras(mut out, i.unknown)
+    out.push_byte(0)
+}
+
+priv fn PsbtOutput.write(o: PsbtOutput, version: u32, mut out: std.bytes.Bytes) {
+    if !o.redeem_script.is_empty() { put(mut out, 0x00, [], o.redeem_script) }
+    if !o.witness_script.is_empty() { put(mut out, 0x01, [], o.witness_script) }
+    put_origins(mut out, 0x02, o.origins)
+    if version >= 2 {
+        let value = std.bytes.Bytes.new()
+        value.push_u64_le(o.output.value.to_u64())
+        put(mut out, 0x03, [], value)
+        put(mut out, 0x04, [], o.output.script_pubkey)
+    }
+    put_extras(mut out, o.proprietary)
+    if !o.tap_internal.is_empty() { put(mut out, 0x05, [], o.tap_internal) }
+    if !o.tap_tree.is_empty() {
+        let value = std.bytes.Bytes.new()
+        for leaf in o.tap_tree {
+            value.push_byte(leaf.0)
+            value.push_byte(leaf.1)
+            bitcoin.push_sized(mut value, leaf.2)
+        }
+        put(mut out, 0x06, [], value)
+    }
+    put_tap_keys(mut out, 0x07, o.tap_keys)
+    put_extras(mut out, o.musig)
+    put_extras(mut out, o.unknown)
+    out.push_byte(0)
+}
+
+pub fn Psbt.encode(p: Psbt) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"psbt")
+    out.push_byte(0xff)
+    if p.version < 2 { if p.unsigned() is .Some(tx) { put(mut out, 0x00, [], tx.encode(.Strip)) } }
+    put_origins(mut out, 0x01, p.xpubs)
+    if p.version >= 2 {
+        put(mut out, 0x02, [], le_32(p.tx_version))
+        if p.lock_time is .Some(n) { put(mut out, 0x03, [], le_32(n)) }
+        let count = std.bytes.Bytes.new()
+        bitcoin.push_size(mut count, p.inputs.len())
+        put(mut out, 0x04, [], count)
+        count = std.bytes.Bytes.new()
+        bitcoin.push_size(mut count, p.outputs.len())
+        put(mut out, 0x05, [], count)
+        if p.modifiable is .Some(bits) { put(mut out, 0x06, [], [bits]) }
+        put(mut out, 0xfb, [], le_32(p.version))
+    }
+    put_extras(mut out, p.proprietary)
+    put_extras(mut out, p.unknown)
+    out.push_byte(0)
+    for i in p.inputs { i.write(p.version, mut out) }
+    for o in p.outputs { o.write(p.version, mut out) }
+    out
+}
+
+pub fn Psbt.to_text(p: Psbt) -> str { std.enc.base64_str(p.encode(), std.enc.Base64.Standard) }

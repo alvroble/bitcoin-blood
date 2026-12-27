@@ -1,0 +1,336 @@
+/// The addresses of a wallet, and what they were paid.
+namespace rpc
+
+priv fn read_label(j: Json) -> str fails { Problem } {
+    if j.is_null() { return "" }
+    let name = as_text(j)?
+    if name == "*" { fail problem(BAD_LABEL, "Invalid label name") }
+    name
+}
+
+priv fn read_wallet_address(w: wallet.Wallet, given: str, why: str) -> Vec<u8> fails { Problem } {
+    address.script_of(given, w.network) ?? fail problem(BAD_ADDRESS_OR_KEY, why.clone())
+}
+
+/// The address of a script, or nothing if it has none.
+priv fn show_address(w: wallet.Wallet, s: [u8]) -> str { address.address_of(s, w.network) ?? "" }
+
+/// Gives out a new address, for others or for change.
+priv fn getnewaddress(mut w: wallet.Wallet, a: Args, is_change: bool) -> Json needs { secp.Native } fails { Problem } {
+    let can_give = false
+    for s in w.slots { if s.active is .Some((_, side)) { if side == is_change { can_give = true } } }
+    if !can_give { fail problem(WALLET_ERROR, "Error: This wallet has no available keys") }
+    let label = if is_change { "" } else { read_label(a.at(0))? }
+    let k: u64 = if is_change { 0 } else { 1 }
+    let kind = if is_change { w.options.change_type ?? w.options.address_type } else { w.options.address_type }
+    if a.has(k) { kind = read_output_type(a.text(k)?)? }
+    let s = w.new_script(kind, is_change) catch { e => fail problem(-12, e.why.clone()) }
+    if !is_change { w.set_label(s, label, true) }
+    text(show_address(w, s))
+}
+
+priv fn setlabel(mut w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let s = read_wallet_address(w, a.text(0)?, "Invalid Bitcoin address")?
+    let is_ours = w.is_mine(s)
+    w.set_label(s, read_label(a.at(1))?, is_ours)
+    .Null
+}
+
+priv fn getaddressesbylabel(w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let name = read_label(a.at(0))?
+    let out = Json.object()
+    for l in w.labels {
+        if l.name != name { continue }
+        let one = Json.object()
+        one.set("purpose", text(if l.is_ours { "receive" } else { "send" }))
+        out.set(show_address(w, l.script), one)
+    }
+    if out == Json.object() { fail problem(BAD_LABEL, "No addresses with label $name") }
+    out
+}
+
+priv fn listlabels(w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let purpose = if a.has(0) { a.text(0)? } else { "" }
+    match purpose {
+        "" | "send" | "receive" | "refund" => {}
+        _ => fail problem(BAD_PARAMETER, "Invalid 'purpose' argument, must be a known purpose string, typically 'send', or 'receive'."),
+    }
+    let names: Vec<str> = []
+    for l in w.labels {
+        if !purpose.is_empty() && purpose != (if l.is_ours { "receive" } else { "send" }) { continue }
+        let is_new = true
+        for other in names { if other == l.name { is_new = false } }
+        if is_new { names.push(l.name.clone()) }
+    }
+    names.sort()
+    .List([text(name) for name in names])
+}
+
+priv fn keypoolrefill(mut w: wallet.Wallet, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let size: Option<u32> = .None
+    if a.has(0) {
+        let given = a.int(0)?
+        if given < 0 { fail problem(BAD_PARAMETER, "Invalid parameter, expected valid size.") }
+        if given > 0 { size = .Some(given.to_u32()) }
+    }
+    need_keys(w)?
+    for k in 0..w.slots.len() { let _ = w.top_up(k, size) }
+    w.find_coins()
+    .Null
+}
+
+priv fn signmessage(w: wallet.Wallet, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    need_keys(w)?
+    let s = read_wallet_address(w, a.text(0)?, "Invalid address")?
+    let hash = key_hash_of(a.text(0)?, w.network)?
+    let secret: Option<keys.Secret> = .None
+    // The key can have been given for another type of address.
+    for form in [s, signer.join([[0x00, 0x14], hash]), signer.pay_to_script(signer.join([[0x00, 0x14], hash]))] {
+        if secret is .Some(_) { break }
+        let .Some(p) = w.provider(form) else { continue }
+        if p.by_hash(hash) is .Some(k) { if k.secret is .Some(bytes) { secret = .Some(keys.Secret { bytes, compressed: k.key.len() == 33 }) } }
+    }
+    let .Some(found) = secret else { fail problem(WALLET_ERROR, "Private key not available") }
+    text(keys.sign_message(found, a.text(1)?) ?? fail problem(BAD_ADDRESS_OR_KEY, "Sign failed"))
+}
+
+/// The keys and scripts behind an address.
+priv fn add_solution(mut out: Json, s: [u8], p: signer.Provider, w: wallet.Wallet) {
+    match signer.shape_of(s) {
+        .KeyHash(hash) => if p.by_hash(hash) is .Some(k) {
+            out.set("pubkey", hex_text(k.key))
+            out.set("iscompressed", flag(k.key.len() == 33))
+        },
+        .WitnessKeyHash(hash) => { if p.by_hash(hash) is .Some(k) { out.set("pubkey", hex_text(k.key)) } }
+        .ScriptHash(_) | .WitnessScriptHash(_) => if inner_script(s, p) is .Some(inner) {
+            out.set("script", text(kind_text(mempool.script_kind(inner))))
+            out.set("hex", hex_text(inner))
+            if address.address_of(inner, w.network) is .Some(name) {
+                let one = Json.object()
+                add_address_detail(mut one, inner)
+                add_solution(mut one, inner, p, w)
+                one.set("address", text(name))
+                one.set("scriptPubKey", hex_text(inner))
+                if !one.get("pubkey").is_null() { out.set("pubkey", one.get("pubkey")) }
+                out.set("embedded", one)
+            } else if signer.shape_of(inner) is .Multisig { needed, keys: list } {
+                out.set("sigsrequired", uint_of(needed))
+                out.set("pubkeys", .List([hex_text(k) for k in list]))
+            }
+        },
+        _ => {}
+    }
+}
+
+/// The script whose hash is in another.
+priv fn inner_script(s: [u8], p: signer.Provider) -> Option<Vec<u8>> {
+    for one in p.scripts { if signer.pay_to_script(one) == s || signer.pay_to_witness_script(one) == s { return .Some(one.clone()) } }
+    .None
+}
+
+/// A descriptor of the wallet, with as much derived as the public keys need.
+priv fn slot_text(w: wallet.Wallet, at: u64) -> str {
+    let d = w.slots[at].desc
+    d.text(.Normalized, w.network) ?? d.text(.Public, w.network) ?? ""
+}
+
+/// The descriptor that a script of the wallet comes from.
+priv fn parent_text(w: wallet.Wallet, s: [u8]) -> Option<str> {
+    let (at, _) = w.find_script(s)?
+    .Some(slot_text(w, at.to_u64()))
+}
+
+priv fn getaddressinfo(w: wallet.Wallet, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let s = read_wallet_address(w, a.text(0)?, "Invalid or unsupported Segwit (Bech32) or Base58 encoding.")?
+    let out = Json.object()
+    out.set("address", text(show_address(w, s)))
+    out.set("scriptPubKey", hex_text(s))
+    out.set("ismine", flag(w.is_mine(s)))
+    let p = w.provider(s)
+    let is_solvable = false
+    if p is .Some(known) {
+        let d = descriptor.infer(s, known, w.network)
+        is_solvable = d.is_solvable()
+        out.set("solvable", flag(is_solvable))
+        if is_solvable { out.set("desc", text(d.text(.Public, w.network) ?? "")) }
+    } else {
+        out.set("solvable", flag(false))
+    }
+    if parent_text(w, s) is .Some(parent) { out.set("parent_desc", text(parent)) }
+    out.set("iswatchonly", flag(false))
+    add_address_detail(mut out, s)
+    if p is .Some(known) { add_solution(mut out, s, known, w) }
+    out.set("ischange", flag(w.is_change(s)))
+    if w.find_script(s) is .Some((at, _)) {
+        out.set("timestamp", int(w.slots[at.to_u64()].created))
+        if p is .Some(known) {
+            if known.keys.len() == 1 {
+                if known.keys[0].origin is .Some(o) {
+                    out.set("hdkeypath", text("m${keys.path_text(o.path, false)}"))
+                    out.set("hdseedid", hash_text(bitcoin.Hash256.ZERO))
+                    out.set("hdmasterfingerprint", hex_text(o.fingerprint))
+                }
+            }
+        }
+    }
+    out.set("labels", .List(if w.label_of(s) is .Some(l) { [text(l.name)] } else { [] }))
+    out
+}
+
+/// Whether what a transaction paid counts. A coinbase counts only once it's in a block and old enough.
+priv fn counts(w: wallet.Wallet, at: u64, min_depth: i64, with_immature: bool) -> bool {
+    let depth = w.depth(at)
+    if depth < min_depth { return false }
+    !w.txs[at].is_coinbase() || (depth >= 1 && (with_immature || w.blocks_to_maturity(at) == 0))
+}
+
+priv fn getreceived(w: wallet.Wallet, a: Args, by_label: bool) -> Json fails { Problem } {
+    let wanted: Vec<Vec<u8>> = []
+    if by_label {
+        let name = read_label(a.at(0))?
+        for l in w.labels { if l.name == name { wanted.push(l.script.clone()) } }
+        if wanted.is_empty() { fail problem(WALLET_ERROR, "Label not found in wallet") }
+    } else {
+        wanted.push(read_wallet_address(w, a.text(0)?, "Invalid Bitcoin address")?)
+    }
+    wanted.retain { s => w.is_mine(s) }
+    if wanted.is_empty() { fail problem(WALLET_ERROR, "Address not found in wallet") }
+    let min_depth = if a.has(1) { a.int(1)? } else { 1 }
+    let with_immature = a.flag_or(2, false)?
+    let set: Set<Vec<u8>> = Set.new()
+    for s in wanted { let _ = set.insert(s.clone()) }
+    let sum: i64 = 0
+    for k in 0..w.txs.len() {
+        if !counts(w, k, min_depth, with_immature) { continue }
+        for o in w.txs[k].tx.outputs { if set.contains(o.script_pubkey) { sum += o.value } }
+    }
+    amount(sum)
+}
+
+/// What an address was paid.
+priv struct Tally {
+    priv amount: i64
+    /// The depth of the last payment, or -1 if there's none.
+    priv depth: i64
+    priv txids: Vec<Json>
+}
+
+priv fn least_depth(one: i64, other: i64) -> i64 { if one < 0 { other } else if other < 0 { one } else { std.num.min(one, other) } }
+
+priv fn listreceived(w: wallet.Wallet, a: Args, by_label: bool) -> Json fails { Problem } {
+    let min_depth = if a.has(0) { a.int(0)? } else { 1 }
+    let with_empty = a.flag_or(1, false)?
+    let only: Option<Vec<u8>> = .None
+    if !by_label && a.has(3) {
+        let given = a.text(3)?
+        if !given.is_empty() { only = .Some(address.script_of(given, w.network) ?? fail problem(WALLET_ERROR, "address_filter parameter was invalid")) }
+    }
+    let with_immature = a.flag_or(if by_label { 3 } else { 4 }, false)?
+    let found: Map<Vec<u8>, u64> = Map.new()
+    let tallies: Vec<Tally> = []
+    for k in 0..w.txs.len() {
+        if !counts(w, k, min_depth, with_immature) { continue }
+        for o in w.txs[k].tx.outputs {
+            if !w.is_mine(o.script_pubkey) { continue }
+            let at = tallies.len()
+            if found.get_cloned(o.script_pubkey) is .Some(old) {
+                at = old
+            } else {
+                tallies.push(Tally { amount: 0, depth: -1, txids: [] })
+                found.insert(o.script_pubkey.clone(), at)
+            }
+            tallies[at].amount += o.value
+            tallies[at].depth = least_depth(tallies[at].depth, w.depth(k))
+            tallies[at].txids.push(hash_text(w.txs[k].txid))
+        }
+    }
+    let list: Vec<Json> = []
+    let names: Vec<str> = []
+    let totals: Vec<Tally> = []
+    for l in w.labels {
+        if only is .Some(s) { if s != l.script { continue } }
+        let t = Tally { amount: 0, depth: -1, txids: [] }
+        if found.get_cloned(l.script) is .Some(at) {
+            t = tallies[at].clone()
+        } else if !with_empty || !w.is_mine(l.script) {
+            continue
+        }
+        if !by_label {
+            let one = Json.object()
+            one.set("address", text(show_address(w, l.script)))
+            one.set("amount", amount(t.amount))
+            one.set("confirmations", int(std.num.max(t.depth, 0)))
+            one.set("label", text(l.name))
+            one.set("txids", .List(t.txids.clone()))
+            list.push(one)
+            continue
+        }
+        let at = names.len()
+        for k in 0..names.len() { if names[k] == l.name { at = k } }
+        if at == names.len() {
+            names.push(l.name.clone())
+            totals.push(Tally { amount: 0, depth: -1, txids: [] })
+        }
+        totals[at].amount += t.amount
+        totals[at].depth = least_depth(totals[at].depth, t.depth)
+    }
+    for k in 0..names.len() {
+        let one = Json.object()
+        one.set("amount", amount(totals[k].amount))
+        one.set("confirmations", int(std.num.max(totals[k].depth, 0)))
+        one.set("label", text(names[k]))
+        list.push(one)
+    }
+    .List(list)
+}
+
+/// Adds some scripts to the group that has any of them, and puts together the groups that share one.
+priv fn join_group(mut groups: Vec<Vec<Vec<u8>>>, new: [Vec<u8>]) {
+    let all: Vec<Vec<u8>> = []
+    for s in new { if !all.contains(s) { all.push(s.clone()) } }
+    let rest: Vec<Vec<Vec<u8>>> = []
+    for g in groups {
+        let shares = false
+        for s in new { if g.contains(s) { shares = true } }
+        if !shares {
+            rest.push(g.clone())
+            continue
+        }
+        for s in g { if !all.contains(s) { all.push(s.clone()) } }
+    }
+    rest.push(all)
+    groups = rest
+}
+
+/// The addresses that others can tell are of the same person, because a transaction spent from them together.
+priv fn listaddressgroupings(w: wallet.Wallet) -> Json {
+    let groups: Vec<Vec<Vec<u8>>> = []
+    let balances: Map<Vec<u8>, i64> = Map.new()
+    for k in 0..w.txs.len() {
+        let t = w.txs[k]
+        let together: Vec<Vec<u8>> = []
+        for i in t.tx.inputs { if w.our_output(i.prevout) is .Some(o) { together.push(o.script_pubkey.clone()) } }
+        if !together.is_empty() {
+            for o in t.tx.outputs { if w.is_change(o.script_pubkey) { together.push(o.script_pubkey.clone()) } }
+            join_group(mut groups, together)
+        }
+        for n in 0..t.tx.outputs.len() {
+            let o = t.tx.outputs[n]
+            if !w.is_mine(o.script_pubkey) { continue }
+            join_group(mut groups, [o.script_pubkey.clone()])
+            let is_there = w.is_trusted(k) && w.blocks_to_maturity(k) == 0 && !w.is_spent(bitcoin.OutPoint { txid: t.txid, index: n.to_u32() })
+            if is_there { balances.insert(o.script_pubkey.clone(), (balances.get_cloned(o.script_pubkey) ?? 0) + o.value) }
+        }
+    }
+    let list: Vec<Json> = []
+    for g in groups {
+        let group: Vec<Json> = []
+        for s in g {
+            let one: Vec<Json> = [text(show_address(w, s)), amount(balances.get_cloned(s) ?? 0)]
+            if w.label_of(s) is .Some(l) { one.push(text(l.name)) }
+            group.push(.List(one))
+        }
+        list.push(.List(group))
+    }
+    .List(list)
+}

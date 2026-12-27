@@ -1,0 +1,424 @@
+/// Follows the chain and the pool.
+namespace wallet
+
+/// Whether a conflict with a block at this height changes a state. The first block with one is what counts.
+priv fn gives_way(s: State, height: u32) -> bool {
+    match s {
+        .Conflicted { height: other, hash: _ } => height < other,
+        .Confirmed { height: _, hash: _, place: _ } => false,
+        _ => true,
+    }
+}
+
+priv fn as_waiting(s: State) -> bool { s == State.Waiting }
+
+/// Builds again what comes from the transactions and the scripts.
+pub fn Wallet.find_coins(mut w: Wallet) {
+    w.coins = []
+    w.by_txid = Map.new()
+    w.spenders = Map.new()
+    for k in 0..w.txs.len() { w.index_tx(k.to_u32()) }
+}
+
+pub fn Wallet.index_tx(mut w: Wallet, at: u32) {
+    let tx = w.txs[at.to_u64()].tx.clone()
+    w.by_txid.insert(w.txs[at.to_u64()].txid, at)
+    for i in tx.inputs {
+        // All the coinbases have the same one, and it's nobody's.
+        if i.prevout == bitcoin.OutPoint.NULL { continue }
+        let list = w.spenders.get_cloned(i.prevout) ?? []
+        list.push(at)
+        w.spenders.insert(i.prevout, list)
+    }
+    for n in 0..tx.outputs.len() { if w.is_mine(tx.outputs[n].script_pubkey) { w.coins.push((at, n.to_u32())) } }
+}
+
+/// The wallet's transaction with this id.
+pub fn Wallet.find_tx(w: Wallet, txid: bitcoin.Hash256) -> Option<u64> {
+    let at = w.by_txid.get_cloned(txid)?
+    .Some(at.to_u64())
+}
+
+/// The output of ours that an input spends.
+pub fn Wallet.our_output(w: Wallet, o: bitcoin.OutPoint) -> Option<bitcoin.TxOut> {
+    let at = w.find_tx(o.txid)?
+    if o.index.to_u64() >= w.txs[at].tx.outputs.len() { return .None }
+    let out = w.txs[at].tx.outputs[o.index.to_u64()].clone()
+    if w.is_mine(out.script_pubkey) { .Some(out) } else { .None }
+}
+
+/// Whether it spends something of ours.
+pub fn Wallet.is_from_us(w: Wallet, tx: bitcoin.Tx) -> bool {
+    for i in tx.inputs { if w.our_output(i.prevout) is .Some(_) { return true } }
+    false
+}
+
+priv fn pays_us(w: Wallet, tx: bitcoin.Tx) -> bool {
+    for o in tx.outputs { if w.is_mine(o.script_pubkey) { return true } }
+    false
+}
+
+/// Changes the state of a transaction and of the ones that depend on it.
+priv fn set_state(mut w: Wallet, first: u64, from: |State| -> bool, to: State) {
+    let todo: Vec<u64> = [first]
+    let done: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let .Ok(at) = try todo.pop() else { break }
+        if !done.insert(at) || !from(w.txs[at].state) { continue }
+        w.txs[at].state = to
+        w.is_dirty = true
+        for n in 0..w.txs[at].tx.outputs.len() {
+            let o = bitcoin.OutPoint { txid: w.txs[at].txid, index: n.to_u32() }
+            for s in w.spenders.get_cloned(o) ?? [] { todo.push(s.to_u64()) }
+        }
+    }
+}
+
+/// Adds a transaction, or changes what is known of it. Returns where it is, or `.None` if it isn't ours.
+pub fn Wallet.add_tx(
+    mut w: Wallet,
+    tx: bitcoin.Tx,
+    state: State,
+    now: i64,
+    block_time: Option<i64>,
+    is_old: bool,
+) -> Option<u64> needs { secp.Native } {
+    let txid = tx.txid()
+    // What spends the same can't be in the chain too.
+    if state is .Confirmed { height, hash, place: _ } {
+        for i in tx.inputs {
+            for s in w.spenders.get_cloned(i.prevout) ?? [] {
+                let other = s.to_u64()
+                if w.txs[other].txid != txid { set_state(mut w, other, |s| gives_way(s, height), State.Conflicted { height, hash }) }
+            }
+        }
+    }
+    let at = w.txs.len()
+    if w.find_tx(txid) is .Some(old) {
+        at = old
+        if state != w.txs[at].state {
+            // A block says more than the pool, and what was given up comes back only with one of them.
+            w.txs[at].state = state
+            w.is_dirty = true
+        }
+        w.keep_variant(at, tx)
+    } else {
+        if !pays_us(w, tx) && !w.is_from_us(tx) { return .None }
+        w.order += 1
+        w.txs.push(WalletTx {
+            others: []
+            tx: tx.clone()
+            txid
+            state
+            received: now
+            time: smart_time(w, now, block_time, is_old)
+            order: w.order - 1
+            comment: ""
+            comment_to: ""
+            replaces: .None
+            replaced_by: .None
+            in_pool: false
+            pool_conflicts: []
+        })
+        w.index_tx(at.to_u32())
+        w.copy_notes(at)
+        w.is_dirty = true
+        // It may spend what a block already gave to another.
+        for i in tx.inputs {
+            if w.find_tx(i.prevout.txid) is .Some(parent) {
+                if w.txs[parent].state is .Conflicted { height, hash } { w.txs[at].state = .Conflicted { height, hash } }
+            }
+        }
+    }
+    for i in tx.inputs { if w.is_coin_locked(i.prevout) { w.locked.retain { l => l.0 != i.prevout } } }
+    for o in tx.outputs { w.mark_used(o.script_pubkey) }
+    if w.avoids_reuse { w.note_reuse(at) }
+    .Some(at)
+}
+
+/// Keeps a transaction that we have with other witnesses. The one from a block is the one to show, and before
+/// that, the smallest one that has them.
+priv fn Wallet.keep_variant(mut w: Wallet, at: u64, tx: bitcoin.Tx) {
+    let wtxid = tx.wtxid()
+    let all: Vec<bitcoin.Tx> = [w.txs[at].tx.clone()]
+    for other in w.txs[at].others { all.push(other.clone()) }
+    let is_new = true
+    for other in all { if other.wtxid() == wtxid { is_new = false } }
+    if is_new { all.push(tx.clone()) }
+    let best = lightest_variant(all)
+    if w.txs[at].is_confirmed() {
+        for k in 0..all.len() { if all[k].wtxid() == wtxid { best = k } }
+    }
+    if !is_new && best == 0 { return }
+    w.show_variant(at, all, best)
+}
+
+priv fn Wallet.show_variant(mut w: Wallet, at: u64, move all: Vec<bitcoin.Tx>, best: u64) {
+    w.txs[at].tx = all.remove(best) catch { _ => return }
+    w.txs[at].others = all
+    w.is_dirty = true
+}
+
+priv fn lightest_variant(all: [bitcoin.Tx]) -> u64 {
+    let best: u64 = 0
+    for k in 1..all.len() {
+        let (has, had) = (all[k].has_witness(), all[best].has_witness())
+        if (has && !had) || (has == had && all[k].weight() < all[best].weight()) { best = k }
+    }
+    best
+}
+
+/// The transactions that only differ from this one in their signatures, the oldest first. Without a witness,
+/// anyone can change a signature a bit, and then the transaction has another id.
+pub fn Wallet.variants(w: Wallet, at: u64) -> Vec<u64> {
+    let out: Vec<(i64, u64)> = []
+    let bare = unsigned(w.txs[at].tx)
+    if w.txs[at].is_coinbase() || bare.inputs.is_empty() { return [at] }
+    for s in w.spenders.get_cloned(bare.inputs[0].prevout) ?? [] {
+        let k = s.to_u64()
+        if unsigned(w.txs[k].tx) == bare { out.push((w.txs[k].order, k)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    [pair.1 for pair in out]
+}
+
+priv fn unsigned(tx: bitcoin.Tx) -> bitcoin.Tx {
+    let out = tx.clone()
+    for k in 0..out.inputs.len() {
+        out.inputs[k].script_sig = []
+        out.inputs[k].witness = []
+    }
+    out
+}
+
+/// Gives a transaction what someone wrote about another one that is the same.
+priv fn Wallet.copy_notes(mut w: Wallet, at: u64) {
+    let first = w.variants(at)[0]
+    if first == at { return }
+    let from = w.txs[first].clone()
+    w.txs[at].comment = from.comment.clone()
+    w.txs[at].comment_to = from.comment_to.clone()
+    w.txs[at].replaces = from.replaces
+    w.txs[at].replaced_by = from.replaced_by
+    w.txs[at].time = from.time
+}
+
+/// Notes the scripts that a transaction spends from.
+priv fn Wallet.note_reuse(mut w: Wallet, at: u64) {
+    for i in w.txs[at].tx.inputs.clone() {
+        if w.our_output(i.prevout) is .Some(o) {
+            let was = w.spent_from.insert(o.script_pubkey)
+            if was { w.is_dirty = true }
+        }
+    }
+}
+
+/// Whether something was spent from this script before.
+pub fn Wallet.is_reused(w: Wallet, s: [u8]) -> bool { w.spent_from.contains(s.to_vec()) }
+
+pub fn Wallet.set_avoid_reuse(mut w: Wallet, on: bool) {
+    w.avoids_reuse = on
+    w.is_dirty = true
+}
+
+/// The time to show: the block's, but never before the transactions that came earlier.
+priv fn smart_time(w: Wallet, now: i64, block_time: Option<i64>, is_old: bool) -> i64 {
+    let .Some(time) = block_time else { return now }
+    if is_old { return time }
+    let latest = now
+    let earlier: i64 = 0
+    let k = w.txs.len()
+    while k > 0 {
+        k -= 1
+        let t = w.txs[k].time
+        if t <= now + 300 {
+            earlier = t
+            latest = std.num.max(latest, t)
+            break
+        }
+    }
+    std.num.max(earlier, std.num.min(time, latest))
+}
+
+priv fn Wallet.add_block(mut w: Wallet, c: chain.Chain, at: u32, now: i64) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    let e = c.index.entries[at.to_u64()]
+    let hash = e.hash
+    let height = e.height
+    let time = e.header.time.to_i64()
+    // As in Bitcoin Core, times can be two hours off.
+    let birth = w.birth()
+    if birth is .Some(b) { if time >= b - 7200 { w.scan_block(c.read_block(at)?, hash, height, now, time, false) } }
+}
+
+priv fn Wallet.scan_block(
+    mut w: Wallet,
+    block: bitcoin.Block,
+    hash: bitcoin.Hash256,
+    height: u32,
+    now: i64,
+    time: i64,
+    is_old: bool,
+) needs { secp.Native } {
+    for k in 0..block.txs.len() { let _ = w.add_tx(block.txs[k], .Confirmed { height, hash, place: k.to_u32() }, now, .Some(time), is_old) }
+}
+
+/// Undoes a block that isn't in the best chain any more.
+priv fn Wallet.remove_block(mut w: Wallet, hash: bitcoin.Hash256, height: u32) {
+    for k in 0..w.txs.len() {
+        match w.txs[k].state {
+            .Confirmed { height: _, hash: h, place: _ } => if h == hash {
+                w.txs[k].state = .Waiting
+                w.is_dirty = true
+                if !w.txs[k].others.is_empty() {
+                    let all: Vec<bitcoin.Tx> = [w.txs[k].tx.clone()]
+                    for other in w.txs[k].others { all.push(other.clone()) }
+                    let best = lightest_variant(all)
+                    if best != 0 { w.show_variant(k, all, best) }
+                }
+                // Nobody will have that money again, so what spends it can't be good either.
+                if w.txs[k].is_coinbase() { set_state(mut w, k, |s| s == State.Waiting, .Abandoned) }
+            },
+            .Conflicted { height: other, hash: _ } => if other >= height {
+                w.txs[k].state = .Waiting
+                w.is_dirty = true
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Undoes the blocks that the best chain doesn't have.
+priv fn Wallet.forget_lost_blocks(mut w: Wallet, c: chain.Chain) {
+    let lost: Set<bitcoin.Hash256> = Set.new()
+    for t in w.txs {
+        let hash = match t.state {
+            .Confirmed { height: _, hash, place: _ } => hash,
+            .Conflicted { height: _, hash } => hash,
+            _ => continue,
+        }
+        let is_there = false
+        if c.index.find(hash) is .Some(at) { is_there = c.is_active(at) }
+        if !is_there { let _ = lost.insert(hash) }
+    }
+    for hash in lost.items() { w.remove_block(hash, 0) }
+}
+
+/// Follows the chain for up to `max` blocks. Returns whether it got to the end.
+pub fn Wallet.follow(mut w: Wallet, c: chain.Chain, now: i64, max: u32) -> bool needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    if w.tip == c.tip_hash() { return true }
+    // A tip that we don't have means that the files are from another chain or a later copy. Everything counts.
+    if c.index.find(w.tip) is .None { w.forget_lost_blocks(c) }
+    let at = c.index.find(w.tip) ?? c.at_height(0)
+    while !c.is_active(at) {
+        let e = c.index.entries[at.to_u64()]
+        w.remove_block(e.hash, e.height)
+        at = c.index.ancestor(at, e.height - 1)
+    }
+    let height = c.index.entries[at.to_u64()].height
+    let end = std.num.min(c.height(), height + max)
+    for h in height + 1..end + 1 { w.add_block(c, c.at_height(h), now)? }
+    w.height = end
+    w.tip = c.index.entries[c.at_height(end).to_u64()].hash
+    end == c.height()
+}
+
+/// Looks again at the blocks of the best chain from one height to another.
+pub fn Wallet.rescan(mut w: Wallet, c: chain.Chain, from: u32, to: u32, now: i64) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    // As in Bitcoin Core, what's in an old block has the latest time up to there.
+    let latest: i64 = 0
+    for h in 0..to + 1 {
+        let at = c.at_height(h)
+        latest = std.num.max(latest, c.index.entries[at.to_u64()].header.time.to_i64())
+        if h >= from { w.scan_block(c.read_block(at)?, c.index.entries[at.to_u64()].hash, h, now, latest, true) }
+    }
+}
+
+/// Looks at what's new in the pool.
+pub fn Wallet.follow_pool(mut w: Wallet, p: mempool.Pool, now: i64) needs { secp.Native } {
+    if w.pool_changes == .Some(p.changes) { return }
+    // The order in which they came, so that parents go first.
+    let new: Vec<(u64, u32)> = []
+    for id in p.ids() { if w.pool_changes is .None || p.entry(id).sequence >= w.pool_sequence { new.push((p.entry(id).sequence, id)) } }
+    new.sort_by { a, b => a.0.cmp(b.0) }
+    // After a reorganization a parent can come after its child, which is ours only because of it.
+    let found = true
+    while found {
+        found = false
+        let others: Vec<(u64, u32)> = []
+        for n in new { if w.add_tx(p.entry(n.1).tx, .Waiting, now, .None, false) is .Some(_) { found = true } else { others.push(n) } }
+        new = others
+    }
+    w.pool_sequence = p.sequence()
+    w.pool_changes = .Some(p.changes)
+    w.check_pool(p)
+}
+
+/// Looks at the whole pool again, for when there are new scripts.
+pub fn Wallet.rescan_pool(mut w: Wallet, p: mempool.Pool, now: i64) needs { secp.Native } {
+    w.pool_changes = .None
+    w.follow_pool(p, now)
+}
+
+/// Works out again what is in the pool and what can't get in.
+pub fn Wallet.check_pool(mut w: Wallet, p: mempool.Pool) {
+    let order: Vec<u64> = []
+    for k in 0..w.txs.len() {
+        w.txs[k].in_pool = p.find(w.txs[k].txid) is .Some(_)
+        w.txs[k].pool_conflicts = []
+        if w.txs[k].state is .Waiting || w.txs[k].state is .Abandoned { if !w.txs[k].in_pool { order.push(k) } }
+    }
+    // Children can come before their parents, so go around until nothing changes.
+    let changed = true
+    while changed {
+        changed = false
+        for k in order {
+            let list = w.txs[k].pool_conflicts.clone()
+            for i in w.txs[k].tx.inputs {
+                if p.spender(i.prevout) is .Some(id) { add_once(mut list, p.entry(id).txid) }
+                if w.find_tx(i.prevout.txid) is .Some(parent) {
+                    for c in w.txs[parent].pool_conflicts { add_once(mut list, c) }
+                    if w.txs[parent].state is .Waiting {
+                        // A parent of version 3 can have only one child there, whatever output it spends.
+                        for n in 0..w.txs[parent].tx.outputs.len() {
+                            if p.spender(bitcoin.OutPoint { txid: i.prevout.txid, index: n.to_u32() }) is .Some(id) {
+                                if p.entry(id).tx.version == 3 { add_once(mut list, p.entry(id).txid) }
+                            }
+                        }
+                    }
+                }
+            }
+            if list.len() != w.txs[k].pool_conflicts.len() {
+                w.txs[k].pool_conflicts = list
+                changed = true
+            }
+        }
+    }
+}
+
+priv fn add_once(mut list: Vec<bitcoin.Hash256>, h: bitcoin.Hash256) {
+    for other in list { if other == h { return } }
+    list.push(h)
+}
+
+/// Gives up a transaction, so that what it spends can be used again. Fails if a block or the pool has it.
+pub fn Wallet.abandon(mut w: Wallet, at: u64) fails { WalletError } {
+    let t = w.txs[at].clone()
+    if t.is_confirmed() || t.in_pool || t.is_conflicted() { fail wrong(.BadAddress, "Transaction not eligible for abandonment") }
+    set_state(mut w, at, |s| as_waiting(s), .Abandoned)
+}
+
+/// Forgets a transaction.
+pub fn Wallet.forget(mut w: Wallet, at: u64) {
+    let _ = try w.txs.remove(at)
+    w.find_coins()
+    w.is_dirty = true
+}
+
+/// Our other transactions that spend the same as this one.
+pub fn Wallet.conflicts(w: Wallet, at: u64) -> Vec<bitcoin.Hash256> {
+    let out: Vec<bitcoin.Hash256> = []
+    for i in w.txs[at].tx.inputs {
+        for s in w.spenders.get_cloned(i.prevout) ?? [] { if s.to_u64() != at { add_once(mut out, w.txs[s.to_u64()].txid) } }
+    }
+    out
+}

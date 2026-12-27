@@ -1,0 +1,230 @@
+/// Keys, signatures and multisig addresses without a wallet.
+namespace rpc
+
+/// The addresses that a descriptor's type gives.
+priv fn read_output_type(name: str) -> descriptor.OutputType fails { Problem } {
+    descriptor.OutputType.parse(name) ?? fail problem(BAD_ADDRESS_OR_KEY, "Unknown address type '$name'")
+}
+
+priv fn read_secret(digits: str, n: p2p.Node) -> keys.Secret needs { secp.Native } fails { Problem } {
+    keys.Secret.parse(digits, n.chain.params.network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Invalid private key")
+}
+
+priv fn signmessagewithprivkey(n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    text(keys.sign_message(read_secret(a.text(0)?, n)?, a.text(1)?) ?? fail problem(BAD_ADDRESS_OR_KEY, "Sign failed"))
+}
+
+/// The hash of the key behind an address, for the messages that its owner signs.
+priv fn key_hash_of(given: str, network: bitcoin.Network) -> Vec<u8> fails { Problem } {
+    let s = address.script_of(given, network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Invalid address")
+    let .KeyHash(hash) = signer.shape_of(s) else { fail problem(TYPE_ERROR, "Address does not refer to key") }
+    hash
+}
+
+priv fn verifymessage(n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let hash = key_hash_of(a.text(0)?, n.chain.params.network)?
+    let sig = std.enc.base64_decode_vec(a.text(1)?, std.enc.Base64.Standard) catch { _ => fail problem(TYPE_ERROR, "Malformed base64 encoding") }
+    let .Some(key) = keys.signer_of(sig, a.text(2)?) else { return flag(false) }
+    flag(bitcoin.hash160(key) == hash)
+}
+
+priv const MAX_MULTISIG_KEYS: u64 = 20
+priv const MAX_P2SH_SCRIPT: u64 = 520
+
+priv fn createmultisig(n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let needed = a.int(0)?
+    let list: Vec<Vec<u8>> = []
+    let has_long = false
+    for item in as_list(a.at(1))? {
+        let digits = as_text(item)?
+        let key = from_hex(digits) ?? fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must be a hex string")
+        if key.len() != 33 && key.len() != 65 { fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must have a length of either 33 or 65 bytes") }
+        if secp.read_key(key, true) is .None { fail problem(BAD_ADDRESS_OR_KEY, "Pubkey \"$digits\" must be cryptographically valid.") }
+        if key.len() == 65 { has_long = true }
+        list.push(key)
+    }
+    let kind = read_output_type(if a.has(2) { a.text(2)? } else { "legacy" })?
+    if kind == .Bech32m { fail problem(BAD_ADDRESS_OR_KEY, "createmultisig cannot create bech32m multisig addresses") }
+    if needed < 1 { fail problem(BAD_PARAMETER, "a multisignature address must require at least one key to redeem") }
+    if list.len().to_i64() < needed {
+        fail problem(BAD_PARAMETER, "not enough keys supplied (got ${list.len()} keys, but need at least $needed to redeem)")
+    }
+    if list.len() > MAX_MULTISIG_KEYS {
+        fail problem(BAD_PARAMETER, "Number of keys involved in the multisignature address creation > $MAX_MULTISIG_KEYS\nReduce the number")
+    }
+    let p = signer.Provider.new()
+    let inner = std.bytes.Bytes.new()
+    push_count(mut inner, needed.to_u64())
+    for key in list { script.push_data(mut inner, key) }
+    push_count(mut inner, list.len())
+    inner.push_byte(script.OP_CHECKMULTISIG)
+    let redeem = inner.into_vec()
+    // Keys in 65 bytes can't go in a witness.
+    let real = if has_long { descriptor.OutputType.Legacy } else { kind }
+    if redeem.len() > MAX_P2SH_SCRIPT && real == .Legacy { fail problem(BAD_PARAMETER, "redeemScript exceeds size limit: ${redeem.len()} > $MAX_P2SH_SCRIPT") }
+    p.add_script(redeem.clone())
+    let wrapped = signer.pay_to_witness_script(redeem)
+    p.add_script(wrapped.clone())
+    let s = match real {
+        .Legacy => signer.pay_to_script(redeem),
+        .P2shSegwit => signer.pay_to_script(wrapped),
+        _ => wrapped,
+    }
+    let network = n.chain.params.network
+    let out = Json.object()
+    out.set("address", text(address.address_of(s, network) ?? ""))
+    out.set("redeemScript", hex_text(redeem))
+    out.set("descriptor", text(descriptor.infer(s, p, network).text(.Public, network) ?? ""))
+    if real != kind { out.set("warnings", .List([text("Unable to make chosen address type, please ensure no uncompressed public keys are present.")])) }
+    out
+}
+
+/// The number of keys or signatures in a multisig script.
+priv fn push_count(mut out: std.bytes.Bytes, count: u64) {
+    if count <= 16 { out.push_byte(script.OP_1 + count.to_u8() - 1) } else { script.push_data(mut out, [count.to_u8()]) }
+}
+
+/// The outputs that a transaction spends, from the pool and the chain.
+priv fn find_spent(mut n: p2p.Node, tx: bitcoin.Tx) -> Vec<Option<bitcoin.TxOut>> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Option<bitcoin.TxOut>> = []
+    for i in tx.inputs { out.push(find_output(mut n, i.prevout)?) }
+    out
+}
+
+/// An output that nothing in the chain has spent, or one in the pool.
+priv fn find_output(mut n: p2p.Node, o: bitcoin.OutPoint) -> Option<bitcoin.TxOut> needs { std.sys.Fs } fails { Problem } {
+    if n.pool.find(o.txid) is .Some(id) {
+        let outputs = n.pool.entry(id).tx.outputs.clone()
+        return if o.index.to_u64() < outputs.len() { .Some(outputs[o.index.to_u64()].clone()) } else { .None }
+    }
+    let coin = chain_coin(mut n, o)? ?? return .None
+    .Some(coin.output)
+}
+
+/// Reads what someone says about the outputs that a transaction spends. With `p`, it gets their scripts.
+priv fn read_prevouts(given: Json, tx: bitcoin.Tx, mut spent: Vec<Option<bitcoin.TxOut>>, mut p: signer.Provider, with_scripts: bool) needs { secp.Native } fails { Problem } {
+    if given.is_null() { return }
+    for item in as_list(given)? {
+        if item is .Object(_) {} else { fail problem(BAD_ENCODING, "expected object with {\"txid'\",\"vout\",\"scriptPubKey\"}") }
+        for pair in [("txid", "string"), ("vout", "number"), ("scriptPubKey", "string")] { check_field(item, pair.0, pair.1, true)? }
+        let txid = as_hash(item.get("txid"), "txid")?
+        let index = as_i32(item.get("vout"))?
+        if index < 0 { fail problem(BAD_ENCODING, "vout cannot be negative") }
+        let s = as_bytes(item.get("scriptPubKey"), "scriptPubKey")?
+        // Without an amount, it's one that no output has.
+        let value = if item.get("amount").is_null() { bitcoin.MAX_MONEY } else { as_amount(item.get("amount"))? }
+        for k in 0..tx.inputs.len() {
+            if tx.inputs[k].prevout != (bitcoin.OutPoint { txid, index: index.to_u32() }) { continue }
+            if spent[k] is .Some(old) {
+                if old.script_pubkey != s {
+                    fail problem(BAD_ENCODING, "Previous output scriptPubKey mismatch:\n${assembly(old.script_pubkey, false)}\nvs:\n${assembly(s, false)}")
+                }
+            }
+            spent[k] = .Some(bitcoin.TxOut { value, script_pubkey: s.clone() })
+        }
+        let shape = signer.shape_of(s)
+        if !with_scripts || !(shape is .ScriptHash(_) || shape is .WitnessScriptHash(_)) { continue }
+        for name in ["redeemScript", "witnessScript"] { check_field(item, name, "string", false)? }
+        let redeem = item.get("redeemScript")
+        let witness = item.get("witnessScript")
+        if redeem.is_null() && witness.is_null() { fail problem(BAD_PARAMETER, "Missing redeemScript/witnessScript") }
+        let inner = if !witness.is_null() { as_bytes(witness, "witnessScript")? } else { as_bytes(redeem, "redeemScript")? }
+        let wrapped = signer.pay_to_witness_script(inner)
+        p.add_script(inner.clone())
+        p.add_script(wrapped.clone())
+        if !witness.is_null() && !redeem.is_null() && witness != redeem {
+            if as_bytes(redeem, "redeemScript")? != wrapped { fail problem(BAD_PARAMETER, "redeemScript does not correspond to witnessScript") }
+        }
+        let fits = if shape is .ScriptHash(_) { s == signer.pay_to_script(inner) || s == signer.pay_to_script(wrapped) } else { s == wrapped }
+        if !fits { fail problem(BAD_PARAMETER, "redeemScript/witnessScript does not match scriptPubKey") }
+    }
+}
+
+priv const HASH_TYPES: [(str, u8); 7] = [
+    ("DEFAULT", 0), ("ALL", 1), ("ALL|ANYONECANPAY", 0x81), ("NONE", 2), ("NONE|ANYONECANPAY", 0x82), ("SINGLE", 3), ("SINGLE|ANYONECANPAY", 0x83)
+]
+
+/// The type of the signatures to make, if someone gave one.
+priv fn read_hash_type(j: Json) -> Option<u32> fails { Problem } {
+    if j.is_null() { return .None }
+    let name = as_text(j)?
+    for pair in HASH_TYPES { if pair.0 == name { return .Some(pair.1.to_u32()) } }
+    fail problem(BAD_PARAMETER, "'$name' is not a valid sighash parameter.")
+}
+
+/// A signed transaction and what's missing.
+priv fn describe_signed(tx: bitcoin.Tx, spent: [Option<bitcoin.TxOut>], errors: [wallet.InputError]) -> Json fails { Problem } {
+    let list: Vec<Json> = []
+    for e in errors {
+        let i = tx.inputs[e.input]
+        if e.why == "Missing amount" {
+            let digits = if spent[e.input] is .Some(o) { std.enc.hex_str(o.script_pubkey[0..std.num.min(o.script_pubkey.len(), 15)]) } else { "" }
+            fail problem(TYPE_ERROR, "Missing amount for CTxOut(nValue=21000000.00000000, scriptPubKey=$digits)")
+        }
+        let one = Json.object()
+        one.set("txid", hash_text(i.prevout.txid))
+        one.set("vout", uint_of(i.prevout.index.to_u64()))
+        one.set("witness", .List([hex_text(item) for item in i.witness]))
+        one.set("scriptSig", hex_text(i.script_sig))
+        one.set("sequence", uint_of(i.sequence.to_u64()))
+        one.set("error", text(e.why))
+        list.push(one)
+    }
+    let out = Json.object()
+    out.set("hex", hex_text(tx.encode(.Include)))
+    out.set("complete", flag(errors.is_empty()))
+    if !list.is_empty() { out.set("errors", .List(list)) }
+    out
+}
+
+priv fn read_tx_or_fail(j: Json) -> bitcoin.Tx fails { Problem } {
+    read_tx(as_text(j)?) ?? fail problem(BAD_ENCODING, "TX decode failed. Make sure the tx has at least one input.")
+}
+
+priv fn signrawtransactionwithkey(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let tx = read_tx_or_fail(a.at(0))?
+    let p = signer.Provider.new()
+    for item in as_list(a.at(1))? {
+        let secret = read_secret(as_text(item)?, n)?
+        p.add_key(signer.KnownKey.new(secret.key(), .Some(secret.bytes), .None))
+    }
+    let spent = find_spent(mut n, tx)?
+    read_prevouts(a.at(2), tx, mut spent, mut p, true)?
+    let kind = read_hash_type(a.at(3))? ?? 0
+    let errors: Vec<wallet.InputError> = []
+    let providers: Vec<signer.Provider> = [p.clone() for _ in tx.inputs]
+    let signed = wallet.sign_with(tx, spent, providers, kind.to_u8(), mut errors)
+    describe_signed(signed, spent, errors)?
+}
+
+/// A transaction without its signatures, which is what they share.
+priv fn unsigned_id(tx: bitcoin.Tx) -> bitcoin.Hash256 {
+    let bare = tx.clone()
+    for k in 0..bare.inputs.len() { bare.inputs[k].script_sig = [] }
+    bare.txid()
+}
+
+priv fn combinerawtransaction(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, std.sys.Random, secp.Native } fails { Problem } {
+    let txs: Vec<bitcoin.Tx> = []
+    let items = as_list(a.at(0))?
+    if items.len() < 2 { fail problem(BAD_ENCODING, "Missing transactions. At least two transactions required.") }
+    for k in 0..items.len() {
+        txs.push(read_tx(as_text(items[k])?) ?? fail problem(BAD_ENCODING, "TX decode failed for tx $k. Make sure the tx has at least one input."))
+    }
+    for k in 1..txs.len() {
+        if unsigned_id(txs[k]) != unsigned_id(txs[0]) { fail problem(BAD_PARAMETER, "Transaction number ${k + 1} not compatible with first transaction") }
+    }
+    let out = txs[0].clone()
+    let spent = find_spent(mut n, out)?
+    for one in spent { if one is .None { fail problem(VERIFY_ERROR, "Input not found or already spent") } }
+    let jobs: Vec<signer.Job> = [signer.Job.new(tx.clone(), spent, script.SIGHASH_ALL) for tx in txs]
+    for k in 0..out.inputs.len() {
+        let .Some(o) = spent[k].clone() else { continue }
+        let all = jobs[0].taken(k)
+        for j in 1..jobs.len() { all.merge(jobs[j].taken(k)) }
+        let _ = jobs[0].solve(k, o.script_pubkey, signer.Provider.new(), mut all)
+        out.inputs[k].script_sig = all.script_sig.clone()
+        out.inputs[k].witness = all.witness.clone()
+    }
+    hex_text(out.encode(.Include))
+}

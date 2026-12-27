@@ -3,12 +3,14 @@
 
     tools/functional.py CORE_SOURCE OUR_BITCOIND OUR_BITCOIN_CLI [TEST]... [-- ARGUMENT...]
 
-The tests aren't changed, but two things around them are, because they look at how Bitcoin Core works
+The tests aren't changed, but three things around them are, because they look at how Bitcoin Core works
 inside and not at what it does:
 
-- Our files have other names, so the chain that the tests start from is prepared here.
+- Our files have other names, so the chain that the tests start from is prepared here, and the tests that
+  copy or delete the coins do it with our files.
 - What Bitcoin Core writes in its log isn't checked. `--log-lines` counts how many of those checks
   each test skipped.
+- We don't use SQLite, so the errors that start with its name are looked for without it.
 
 Without test names, it runs all of the ones in PASSING.
 """
@@ -19,8 +21,8 @@ REST = sys.argv[4:]
 EXTRA = REST[REST.index("--") + 1:] if "--" in REST else []
 NAMES = REST[:REST.index("--")] if "--" in REST else REST
 
-COMPONENTS = "ENABLE_CLI=true\nENABLE_BITCOIND=true\n" + "\n".join(name + "=false" for name in """
-ENABLE_WALLET BUILD_BENCH BUILD_BITCOIN_TX ENABLE_BITCOIN_UTIL ENABLE_BITCOIN_CHAINSTATE ENABLE_WALLET_TOOL ENABLE_FUZZ_BINARY
+COMPONENTS = "ENABLE_CLI=true\nENABLE_WALLET=true\nENABLE_BITCOIND=true\n" + "\n".join(name + "=false" for name in """
+BUILD_BENCH BUILD_BITCOIN_TX ENABLE_BITCOIN_UTIL ENABLE_BITCOIN_CHAINSTATE ENABLE_WALLET_TOOL ENABLE_FUZZ_BINARY
 ENABLE_ZMQ ENABLE_EMBEDDED_ASMAP ENABLE_EXTERNAL_SIGNER ENABLE_USDT_TRACEPOINTS ENABLE_IPC BUILD_GUI
 """.split())
 
@@ -31,11 +33,13 @@ mining_getblocktemplate_longpoll mining_prioritisetransaction mining_template_ve
 feature_bip68_sequence feature_block feature_chain_tiebreaks feature_cltv feature_csv_activation feature_dersig feature_framework_testshell feature_maxtipage feature_minchainwork feature_rbf feature_shutdown feature_uacomment
 p2p_1p1c_network p2p_addr_relay p2p_block_sync p2p_blocksonly p2p_compactblocks p2p_feefilter p2p_getdata p2p_ibd_stalling p2p_ibd_txrelay p2p_invalid_block p2p_invalid_locator p2p_invalid_messages p2p_invalid_tx p2p_leak p2p_leak_tx p2p_mutated_blocks p2p_nobloomfilter_messages p2p_opportunistic_1p1c p2p_orphan_handling p2p_outbound_eviction p2p_ping p2p_segwit p2p_unrequested_blocks
 interface_rpc
+rpc_createmultisig rpc_deriveaddresses rpc_getdescriptorinfo rpc_psbt rpc_scantxoutset rpc_signmessagewithprivkey rpc_signrawtransactionwithkey
+wallet_abandonconflict wallet_address_types wallet_anchor wallet_avoid_mixing_output_types wallet_avoidreuse wallet_balance wallet_blank wallet_bumpfee wallet_change_address wallet_coinbase_category wallet_conflicts wallet_create_tx wallet_createwallet wallet_createwalletdescriptor wallet_deprecated_rbf wallet_derivehdkey wallet_disable wallet_encryption wallet_fallbackfee wallet_fast_rescan wallet_fundrawtransaction wallet_gethdkeys wallet_groups wallet_hd wallet_importprunedfunds wallet_keypool wallet_keypool_topup wallet_labels wallet_listreceivedby wallet_listsinceblock wallet_listtransactions wallet_multisig_descriptor_psbt wallet_orphanedreward wallet_reorgsrestore wallet_rescan_unconfirmed wallet_resendwallettransactions wallet_send wallet_sendall wallet_sendmany wallet_signmessagewithaddress wallet_signrawtransactionwithwallet wallet_simulaterawtx wallet_spend_unconfirmed wallet_startup wallet_taproot wallet_timelock wallet_transactiontime_rescan wallet_txn_clone wallet_txn_doublespend wallet_v3_txs
 """.split()
 
 # Runs in the test's own process, before it.
 PATCH = '''
-import contextlib, fcntl, os, runpy, shutil, sys, time
+import contextlib, fcntl, os, pathlib, runpy, shutil, sys, time
 sys.path.insert(0, sys.argv[1])
 script = sys.argv[2]
 sys.argv = [script] + sys.argv[3:]
@@ -57,6 +61,15 @@ def busy_wait_for_debug_log(self, expected_msgs, timeout=60):
 
 TestNode.assert_debug_log = assert_debug_log
 TestNode.busy_wait_for_debug_log = busy_wait_for_debug_log
+
+_assert_start_raises_init_error = TestNode.assert_start_raises_init_error
+
+def assert_start_raises_init_error(self, extra_args=None, expected_msg=None, *args, **kw):
+    if isinstance(expected_msg, str):
+        expected_msg = expected_msg.replace("SQLiteDatabase: ", "")
+    return _assert_start_raises_init_error(self, extra_args, expected_msg, *args, **kw)
+
+TestNode.assert_start_raises_init_error = assert_start_raises_init_error
 
 def _initialize_chain(self):
     # Only the first test that gets here makes the chain.
@@ -84,10 +97,35 @@ def _make_cache(self):
         self.stop_nodes()
         self.nodes = []
         for entry in (cache / self.chain).iterdir():
-            if entry.name not in ("blocks", "state"):
+            if entry.name == "wallets":
+                shutil.rmtree(entry)
+            elif entry.name not in ("blocks", "state"):
                 entry.unlink()
 
 tf.BitcoinTestFramework._initialize_chain = _initialize_chain
+
+_cleanup_folder = tf.BitcoinTestFramework.cleanup_folder
+# This node keeps the coins in another folder.
+def cleanup_folder(self, path):
+    path = pathlib.Path(path)
+    if path.name == "chainstate":
+        for part in path.parent.glob("state*"):
+            shutil.rmtree(part) if part.is_dir() else part.unlink()
+    else:
+        _cleanup_folder(self, path)
+
+tf.BitcoinTestFramework.cleanup_folder = cleanup_folder
+
+_copytree = shutil.copytree
+
+def copytree(source, target, *args, **kw):
+    source, target = pathlib.Path(source), pathlib.Path(target)
+    if source.name != "chainstate":
+        return _copytree(source, target, *args, **kw)
+    for part in source.parent.glob("state*"):
+        (_copytree if part.is_dir() else shutil.copyfile)(part, target.parent / part.name)
+
+shutil.copytree = copytree
 try:
     runpy.run_path(script, run_name="__main__")
 finally:

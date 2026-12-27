@@ -13,6 +13,8 @@ priv struct Work {
     // The status of a single call's answer.
     priv status: u32
     priv arrival: Arrival
+    // The wallet that they're for, if they say it.
+    priv wallet_name: Option<str>
 }
 
 priv struct Client {
@@ -242,7 +244,12 @@ priv fn take_request(mut c: Client, users: [User], arrival: Arrival) -> bool {
     }
     c.last_used = arrival.ms
     c.keep_open = request.keep_open
-    if request.path != "/" {
+    let wallet_name: Option<str> = .None
+    if (try request.path.strip_prefix("/wallet/")) is .Ok(name) {
+        let plain = ""
+        std.enc.push_percent_decode_lossy(mut plain, name)
+        wallet_name = .Some(plain)
+    } else if request.path != "/" {
         c.reply(404, "")
         return true
     }
@@ -272,7 +279,7 @@ priv fn take_request(mut c: Client, users: [User], arrival: Arrival) -> bool {
         }
     }
     calls.reverse()
-    c.work = .Some(Work { is_empty: calls.is_empty(), calls, is_batch, answers: [], status: 200, arrival })
+    c.work = .Some(Work { is_empty: calls.is_empty(), calls, is_batch, answers: [], status: 200, arrival, wallet_name })
     true
 }
 
@@ -293,7 +300,7 @@ priv fn run_work(
             .Err(problem(-28, why.clone()))
         } else {
             let .Text(name) = call.get("method") else { return true }
-            try v.call(mut n, mut s, name, call.get("params"), w.arrival)
+            try v.call(mut n, mut s, name, call.get("params"), w.arrival, w.wallet_name)
         }
         match move done {
             .Ok(result) => { if !is_notification(call) { w.answers.push(answer(call, result, .Null)) } }

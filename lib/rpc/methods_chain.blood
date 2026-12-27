@@ -12,7 +12,7 @@ priv fn network_name(network: bitcoin.Network) -> str {
 
 priv fn tip_bits(n: p2p.Node) -> u32 { n.chain.index.entries[n.chain.tip().to_u64()].header.bits }
 
-priv fn getblock(n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+priv fn getblock(n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
     let hash = a.hash(0, "blockhash")?
     let verbosity = a.verbosity(1, 1, true)?
     let at = find_block(n.chain, hash)?
@@ -290,7 +290,7 @@ priv fn chain_coin(mut n: p2p.Node, outpoint: bitcoin.OutPoint) -> Option<chain.
     n.chain.coin(outpoint) catch { e => fail .Chain(e) }
 }
 
-priv fn gettxout(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+priv fn gettxout(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
     let txid = a.hash(0, "txid")?
     let k = as_int(a.at(1))?
     if k < 0 || k > 0xffffffff { fail problem(MISC_ERROR, "JSON integer out of range") }
@@ -364,7 +364,7 @@ priv fn gettxoutsetinfo(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } f
     out
 }
 
-priv fn scantxoutset(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+priv fn scantxoutset(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
     let action = a.text(0)?
     // A scan ends before the next call, so there's never one to ask about.
     if action == "status" { return .Null }
@@ -372,18 +372,18 @@ priv fn scantxoutset(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fail
     if action != "start" { fail problem(BAD_PARAMETER, "Invalid action '$action'") }
     if !a.has(1) { fail problem(MISC_ERROR, "scanobjects argument is required for the start action") }
     let scripts: Vec<Vec<u8>> = []
+    let p = signer.Provider.new()
     for item in as_list(a.at(1))? {
-        let given = if item is .Object(_) { item.get("desc") } else { item.clone() }
-        scripts.push(read_descriptor(as_text(given)?, n.chain.params.network)?)
+        for s in read_scripts(item, n.chain.params.network, mut p)? { scripts.push(s.clone()) }
     }
+    let wanted: Set<Vec<u8>> = Set.new()
+    for s in scripts { let _ = wanted.insert(s.clone()) }
     let count: u64 = 0
     let total: i64 = 0
     let found: Vec<(bitcoin.OutPoint, chain.Coin)> = []
     let done = try n.chain.each_coin { outpoint, coin =>
         count += 1
-        let wanted = false
-        for s in scripts { if std.bytes.eq(s, coin.output.script_pubkey) { wanted = true } }
-        if wanted { found.push((outpoint, coin.clone())) }
+        if wanted.contains(coin.output.script_pubkey) { found.push((outpoint, coin.clone())) }
     }
     if done is .Err(e) { fail .Chain(e) }
     let height = n.chain.height()
@@ -395,7 +395,7 @@ priv fn scantxoutset(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fail
         one.set("txid", hash_text(pair.0.txid))
         one.set("vout", uint_of(pair.0.index.to_u64()))
         one.set("scriptPubKey", hex_text(coin.output.script_pubkey))
-        one.set("desc", text(describe_descriptor(coin.output.script_pubkey, n.chain.params.network)))
+        one.set("desc", text(descriptor.infer(coin.output.script_pubkey, p, n.chain.params.network).text(.Public, n.chain.params.network) ?? ""))
         one.set("amount", amount(coin.output.value))
         one.set("coinbase", flag(coin.coinbase))
         one.set("height", uint_of(coin.height.to_u64()))

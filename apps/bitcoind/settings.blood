@@ -44,6 +44,23 @@ priv const USAGE: str = """
       -rpcuser=NAME, -rpcpassword=TEXT   who can give commands; without them, DIR/CHAIN/.cookie says it
       -rpcauth=USER          the same, as rpcauth.py writes it; can be repeated
 
+      -wallet=NAME           open this wallet at the start; can be repeated
+      -settings=FILE         which wallets to open is kept in DIR/CHAIN/FILE (default: settings.json)
+      -walletdir=DIR         where the wallets are (default: DIR/CHAIN/wallets)
+      -disablewallet=1       don't offer the commands about wallets
+      -addresstype=TYPE      legacy, p2sh-segwit, bech32 (default) or bech32m; also -changetype
+      -keypool=N             how many new addresses to have ready (default: 1000)
+      -fallbackfee=BTC       the rate if there's no estimate (default: 0, which asks for one)
+      -mintxfee=BTC          the least rate that a wallet uses (default: 0.00001)
+      -maxtxfee=BTC          the most that a wallet pays for a transaction (default: 0.1)
+      -discardfee=BTC, -consolidatefeerate=BTC, -maxapsfee=BTC   see Bitcoin Core's help
+      -txconfirmtarget=N     in how many blocks a transaction should be in (default: 6)
+      -spendzeroconfchange=0 don't spend our change until it's in a block
+      -walletrbf=0           don't say that transactions can be replaced
+      -avoidpartialspends=1  spend all the coins of an address together
+      -walletrejectlongchains=0  allow chains of transactions that the pool may not take
+      -walletbroadcast=0     don't send the transactions that the wallets make
+
       -blockmaxweight=N      the most weight of the blocks that we make (default: 4000000)
       -blockreservedweight=N what to leave free in them (default: 8000)
       -blockmintxfee=BTC     the least that their transactions pay (default: 0.00000001)
@@ -52,7 +69,10 @@ priv const USAGE: str = """
     """
 
 // Options of Bitcoin Core that make no difference here. A file for it works for us too.
-priv const IGNORED: str = " addresstype asmap assumevalid changetype blockfilterindex blockreconstructionextratxn blocksdir capturemessages checkaddrman checkblockindex checkblocks checklevel checkmempool coinstatsindex daemon debug debugexclude debuglogfile disablewallet discover dns dnsseed externalip fallbackfee fastprune prevoutfetchthreads printpriority fallbackfee fixedseeds forcednsseed help-debug i2pacceptincoming inboundrelaypercent mintxfee maxtxfee keypool limitancestorcount limitancestorsize limitdescendantcount limitdescendantsize listenonion logips loglevel logratelimit logsourcelocations logthreadnames logtimemicros logtimestamps maxreceivebuffer maxsendbuffer maxuploadtarget natpmp networkactive par peerblockfilters peerbloomfilters pid rest rpcallowip rpcdoccheck shrinkdebugfile timeout txospenderindex txreconciliation unsafesqlitesync upnp walletbroadcast walletcrosschain "
+/// The fees that are worth a warning, in satoshis for each 1000 bytes.
+priv const HIGH_FEE: i64 = 1_000_000
+
+priv const IGNORED: str = " asmap assumevalid blockfilterindex blockreconstructionextratxn blocksdir capturemessages checkaddrman checkblockindex checkblocks checklevel checkmempool coinstatsindex daemon debug debugexclude debuglogfile discover dns dnsseed externalip fastprune prevoutfetchthreads printpriority fixedseeds forcednsseed help-debug i2pacceptincoming inboundrelaypercent limitancestorcount limitancestorsize limitdescendantcount limitdescendantsize listenonion logips loglevel logratelimit logsourcelocations logthreadnames logtimemicros logtimestamps maxreceivebuffer maxsendbuffer maxuploadtarget natpmp networkactive par peerblockfilters peerbloomfilters pid rest rpcallowip rpcdoccheck shrinkdebugfile timeout txospenderindex txreconciliation unsafesqlitesync upnp walletcrosschain "
 
 /// What the command line and the file ask for.
 pub struct Settings {
@@ -89,6 +109,13 @@ pub struct Settings {
     pub max_inbound: u64
     pub users: Vec<rpc.User>
     pub mining: mining.Options
+    /// The wallets to open at the start, where they are and how they behave.
+    pub wallets: Vec<str>
+    pub open_last: bool
+    pub wallet_dir: Option<str>
+    pub startup_file: Option<str>
+    pub wallet: wallet.Options
+    pub wallet_warnings: Vec<str>
     /// What to say in the log about the options.
     pub notes: Vec<str>
 }
@@ -138,7 +165,7 @@ pub fn read_settings(args: [str], home: str) -> Settings needs { std.sys.Fs } fa
 }
 
 /// Works out what the options mean together.
-priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network, move notes: Vec<str>) -> Settings fails { Failure } {
+priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network, move notes: Vec<str>) -> Settings needs { std.sys.Fs } fails { Failure } {
     let params = bitcoin.Params.of(network)
     let is_test = network != bitcoin.Network.Mainnet
     if g.find("minimumchainwork") is .Some(value) { params.min_chain_work = read_work(value)? }
@@ -255,6 +282,7 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
     if g.find("rpcpassword") is .Some(password) { users.push(.Plain { name: g.find("rpcuser") ?? "", password }) }
     if (g.find("prune") ?? "0") != "0" { fail Failure { message: "Error: -prune isn't supported" } }
     let time = number_of(g, "mocktime", 0, 0xffffffff)?.to_i64()
+    let wallet_options = read_wallet_options(g, policy)?
     Settings {
         rpc_queue: number_of(g, "rpcthreads", 16, 1 << 20)? + number_of(g, "rpcworkqueue", 64, 1 << 20)?
         rpc_idle_ms: number_of(g, "rpcservertimeout", 30, 1 << 30)?.to_i64() * 1000
@@ -282,8 +310,76 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
         rpc_listen: rpc_places
         users
         mining: options
+        // `-nowallet` opens none, not even the ones from the last time.
+        wallets: [name.clone() for name in g.all("wallet") if name != "0"]
+        open_last: g.find("wallet") != .Some("0")
+        wallet_dir: if switch_of(g, "disablewallet", false)? { Option<str>.None } else { .Some(wallet_folder(g, "$base/$folder")?) }
+        startup_file: if g.find("settings") == .Some("0") { .None } else { .Some("$base/$folder/${g.find("settings") ?? "settings.json"}") }
+        wallet_warnings: wallet_warnings(g, wallet_options, policy.min_relay_rate)
+        wallet: wallet_options
         notes
     }
+}
+
+/// Where the wallets go. A node that was there before wallets keeps them beside everything else, as in
+/// Bitcoin Core.
+priv fn wallet_folder(g: config.Given, dir: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if g.find("walletdir") is .Some(folder) {
+        let front = "Error: Specified -walletdir \"$folder\""
+        if (try std.sys.Fs.exists(folder)) is .Ok(true) {} else { fail Failure { message: "$front does not exist" } }
+        if (try std.sys.Fs.list(folder)) is .Err(_) { fail Failure { message: "$front is not a directory" } }
+        if !folder.starts_with("/") { fail Failure { message: "$front is a relative path" } }
+        return folder
+    }
+    let is_there = (try std.sys.Fs.exists(dir)) is .Ok(true)
+    let has_folder = (try std.sys.Fs.exists("$dir/wallets")) is .Ok(true)
+    if is_there && !has_folder { dir.clone() } else { "$dir/wallets" }
+}
+
+priv fn type_of(g: config.Given, name: str) -> Option<descriptor.OutputType> fails { Failure } {
+    let value = g.find(name) ?? return .None
+    .Some(descriptor.OutputType.parse(value) ?? fail Failure { message: "Error: Unknown ${if name == "changetype" { "change" } else { "address" }} type '$value'" })
+}
+
+priv fn read_wallet_options(g: config.Given, policy: mempool.Policy) -> wallet.Options fails { Failure } {
+    let o = wallet.Options {}
+    o.keypool = std.num.max(number_of(g, "keypool", o.keypool.to_u64(), 1 << 24)?, 1).to_u32()
+    o.address_type = type_of(g, "addresstype")? ?? o.address_type
+    o.change_type = type_of(g, "changetype")?
+    o.fallback_rate = rate_of(g, "fallbackfee", o.fallback_rate)?
+    o.min_rate = rate_of(g, "mintxfee", o.min_rate)?
+    o.discard_rate = rate_of(g, "discardfee", o.discard_rate)?
+    o.consolidate_rate = rate_of(g, "consolidatefeerate", o.consolidate_rate)?
+    o.max_fee = rate_of(g, "maxtxfee", o.max_fee)?
+    if o.max_fee < policy.min_relay_rate {
+        fail Failure { message: "Error: Invalid amount for -maxtxfee=<amount>: '${wallet.money_text(o.max_fee)}' (must be at least the minrelay fee of ${wallet.money_text(policy.min_relay_rate)} BTC/kvB to prevent stuck transactions)" }
+    }
+    // -1 never groups.
+    o.max_group_extra = if g.find("maxapsfee") == .Some("-1") { -1 } else { rate_of(g, "maxapsfee", o.max_group_extra)? }
+    o.target = number_of(g, "txconfirmtarget", o.target, 1008)?
+    o.spend_unconfirmed = switch_of(g, "spendzeroconfchange", o.spend_unconfirmed)?
+    o.replaceable = switch_of(g, "walletrbf", o.replaceable)?
+    o.avoid_partial = switch_of(g, "avoidpartialspends", o.avoid_partial)?
+    o.reject_long_chains = switch_of(g, "walletrejectlongchains", o.reject_long_chains)?
+    // A node that doesn't relay transactions doesn't send its own on its own either.
+    o.broadcast = switch_of(g, "walletbroadcast", !switch_of(g, "blocksonly", false)?)?
+    o
+}
+
+/// What the values about fees may mean for whoever set them.
+priv fn wallet_warnings(g: config.Given, o: wallet.Options, relay_rate: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let checks: Vec<(str, i64, i64, str)> = [
+        ("mintxfee", o.min_rate, HIGH_FEE, "This is the minimum transaction fee you pay on every transaction."),
+        ("maxapsfee", o.max_group_extra, HIGH_FEE / 100, "This is the maximum transaction fee you pay (in addition to the normal fee) to prioritize partial spend avoidance over regular coin selection."),
+        ("fallbackfee", o.fallback_rate, HIGH_FEE, "This is the transaction fee you may pay when fee estimates are not available."),
+        ("discardfee", o.discard_rate, HIGH_FEE, "This is the transaction fee you may discard if change is smaller than dust at this level"),
+        ("maxtxfee", o.max_fee, HIGH_FEE * 100, "Fees this large could be paid on a single transaction."),
+        ("minrelaytxfee", relay_rate, HIGH_FEE, "The wallet will avoid paying less than the minimum relay fee."),
+    ]
+    for c in checks { if g.find(c.0) is .Some(_) && c.1 > c.2 { out.push("-${c.0} is set very high! ${c.3}") } }
+    if g.find("walletrbf") is .Some(_) { out.push("-walletrbf is deprecated and will be fully removed in the next release.") }
+    out
 }
 
 /// Changes when a rule starts, as `NAME@HEIGHT`.
@@ -332,6 +428,6 @@ priv fn read_work(value: str) -> uint.U256 fails { Failure } {
     parsed.to_number()
 }
 
-priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf printtoconsole dbcache minimumchainwork maxtipage stopatheight connect addnode listen bind port v2transport whitelist maxconnections peertimeout uacomment blocksonly maxmempool mempoolexpiry persistmempool minrelaytxfee incrementalrelayfee dustrelayfee datacarrier datacarriersize permitbaremultisig bytespersigop acceptnonstdtxn limitclustercount limitclustersize server rpcport rpcbind rpcuser rpcpassword rpcauth rpcservertimeout rpcthreads rpcworkqueue deprecatedrpc prune txindex blockmaxweight blockreservedweight blockmintxfee blockversion mocktime testactivationheight vbparams signetchallenge "
+priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf printtoconsole dbcache minimumchainwork maxtipage stopatheight connect addnode listen bind port v2transport whitelist maxconnections peertimeout uacomment blocksonly maxmempool mempoolexpiry persistmempool minrelaytxfee incrementalrelayfee dustrelayfee datacarrier datacarriersize permitbaremultisig bytespersigop acceptnonstdtxn limitclustercount limitclustersize server rpcport rpcbind rpcuser rpcpassword rpcauth rpcservertimeout rpcthreads rpcworkqueue deprecatedrpc prune txindex blockmaxweight blockreservedweight blockmintxfee blockversion mocktime testactivationheight vbparams signetchallenge disablewallet settings wallet walletdir addresstype changetype keypool fallbackfee mintxfee discardfee consolidatefeerate maxtxfee maxapsfee txconfirmtarget spendzeroconfchange walletrbf avoidpartialspends walletrejectlongchains walletbroadcast "
 
 priv fn is_known(name: str) -> bool { !name.is_empty() && (NAMES.contains(" $name ") || IGNORED.contains(" $name ")) }

@@ -1,0 +1,17 @@
+/// `descriptor`: the text that says which scripts a wallet has and which keys they use (BIP380 to BIP390).
+/// It has no miniscript and no `musig()`.
+Package {
+    name: "descriptor"
+    version: "0.1.0"
+    src: "."
+    caps: [.Random]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "address" }
+        Dep { name: "bitcoin" }
+        Dep { name: "keys", allow_ffi: true }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+        Dep { name: "signer", caps: [.Random], allow_ffi: true }
+    ]
+}

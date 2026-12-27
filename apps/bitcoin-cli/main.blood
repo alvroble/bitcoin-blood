@@ -11,6 +11,7 @@ priv const USAGE: str = """
       -rpcconnect=ADDRESS    where the node is (default: 127.0.0.1)
       -rpcport=N             its port for commands
       -rpcuser=NAME, -rpcpassword=TEXT   what to say to it, instead of what's in its .cookie file
+      -rpcwallet=NAME        the wallet that the command is for, if there's more than one
       -rpcwait               wait for the node to start
       -rpcclienttimeout=N    how many seconds to wait for an answer (default: 900; 0 for no limit)
       -named                 the values are NAME=VALUE
@@ -18,7 +19,7 @@ priv const USAGE: str = """
 
     """
 
-priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf rpcconnect rpcport rpcuser rpcpassword rpccookiefile rpcwait rpcclienttimeout named stdin color "
+priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf rpcconnect rpcport rpcuser rpcpassword rpccookiefile rpcwallet rpcwait rpcclienttimeout named stdin color "
 
 /// Why there's no answer, and what to return to whoever ran this.
 pub struct Failure {
@@ -49,6 +50,11 @@ priv fn kind_of(m: rpc.Method, name: str) -> str {
     "s"
 }
 
+priv fn has_param(m: rpc.Method, name: str) -> bool {
+    for p in m.params { if p.names.contains(name) { return true } }
+    false
+}
+
 priv fn make_params(command: str, values: [str], named: bool) -> rpc.Json fails { Failure } {
     let m = rpc.Method { group: "", name: command.clone(), params: [] }
     for other in rpc.methods() { if other.name == command { m = other.clone() } }
@@ -64,10 +70,10 @@ priv fn make_params(command: str, values: [str], named: bool) -> rpc.Json fails 
     for value in values {
         let is_named = false
         let next = if list.len() < m.params.len() { m.params[list.len()].kind.clone() } else { "s" }
-        // A list or a text in JSON can have that sign too.
+        // A list or a text in JSON can have that sign too, and so can a text that names no parameter.
         let is_json = next != "s" && (try rpc.Json.parse(std.bytes.of_str(value))) is .Ok(_)
         if !is_json {
-            if (try value.split_once("=")) is .Ok(pair) {
+            if (try value.split_once("=")) is .Ok(pair) && (next != "s" || list.len() >= m.params.len() || has_param(m, pair.before)) {
                 is_named = true
                 let field = rpc.Field { name: pair.before.clone(), value: value_of(kind_of(m, pair.before), pair.after)? }
                 // The last one counts, as in Bitcoin Core.
@@ -190,6 +196,11 @@ priv fn run(args: [str], home: str) -> str needs {
     let host = (g.find("rpcconnect") ?? "127.0.0.1").replace("localhost", "127.0.0.1")
     let to = p2p.Address.parse(host, port) ?? fail failure("error: -rpcconnect needs an IP address, not '$host'")
     let limit = (g.find("rpcclienttimeout") ?? "900").parse_u64() catch { _ => fail failure("error: -rpcclienttimeout needs a number") }
+    let path = "/"
+    if g.find("rpcwallet") is .Some(name) {
+        path = "/wallet/"
+        std.enc.push_percent(mut path, name, .Component)
+    }
     let waits = g.find("rpcwait") == .Some("1")
     loop {
         let login = ""
@@ -199,7 +210,7 @@ priv fn run(args: [str], home: str) -> str needs {
             let path = g.find("rpccookiefile") ?? "${found.base}/${found.folder}/.cookie"
             if (try std.sys.Fs.read(path)) is .Ok(bytes) { login = std.text.from_utf8_slice(bytes) catch { _ => "" } }
         }
-        match try exchange(to, http_request(to, login, request.to_text()), limit) {
+        match try exchange(to, http_request(to, path, login, request.to_text()), limit) {
             .Ok(answer) => {
                 if answer.0 == 401 {
                     if waits && login.is_empty() {
@@ -224,10 +235,10 @@ priv fn run(args: [str], home: str) -> str needs {
     }
 }
 
-priv fn http_request(to: p2p.Address, login: str, body: str) -> Vec<u8> {
+priv fn http_request(to: p2p.Address, path: str, login: str, body: str) -> Vec<u8> {
     let coded = std.enc.base64_str(std.bytes.of_str(login), std.enc.Base64.Standard)
     let bytes = std.bytes.of_str(body)
-    let head = "POST / HTTP/1.1\r\nHost: $to\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Basic $coded\r\nContent-Length: ${bytes.len()}\r\n\r\n"
+    let head = "POST $path HTTP/1.1\r\nHost: $to\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Basic $coded\r\nContent-Length: ${bytes.len()}\r\n\r\n"
     std.bytes.of_str("$head$body")
 }
 

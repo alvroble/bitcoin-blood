@@ -1,0 +1,47 @@
+namespace secp
+
+priv const SECRET: str = "0000000000000000000000000000000000000000000000000000000000000001"
+
+test "signatures match RFC 6979 with low R, and check out" {
+    provide { Native } {
+        let secret = hash_of(SECRET)
+        let key = key_of(secret, true) ?? []
+        assert std.enc.hex_str(key) == KEY
+        for n in 0..20u8 {
+            let hash = std.crypto.sha256([n])
+            let sig = ecdsa_sign(secret, hash) ?? []
+            assert sig.len() <= 70
+            assert ecdsa_verify(sig, key, hash)
+            assert ecdsa_is_low_s(sig)
+            let (compact, which) = sign_recoverable(secret, hash) ?? ([0; 64], 9)
+            assert recover_key(compact, which, hash, true) == .Some(key.clone())
+        }
+        let none: [u8; 32] = [0; 32]
+        assert key_of(none, true) is .None
+        assert ecdsa_sign(none, none) is .None
+        assert read_key(key_of(secret, false) ?? [], true) == .Some(key)
+    }
+}
+
+test "Schnorr signs like the first vector of BIP340, and for a tweaked key" {
+    provide { Native } {
+        let secret = hash_of("0000000000000000000000000000000000000000000000000000000000000003")
+        let zero: [u8; 32] = [0; 32]
+        let sig = schnorr_sign(secret, zero, zero, .None) ?? [0; 64]
+        assert std.enc.hex_str(sig) == "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"
+        let internal = (key_of(secret, true) ?? [])[1..33].to_vec()
+        let tweak = std.crypto.sha256(internal)
+        let (output, odd) = tweak_xonly(internal, tweak) ?? (zero, false)
+        assert tweak_check(output, odd, internal, tweak)
+        assert schnorr_verify(schnorr_sign(secret, zero, zero, .Some(tweak)) ?? [0; 64], output, zero)
+    }
+}
+
+test "adding to a secret key and to its public key gives a pair" {
+    provide { Native } {
+        let secret = hash_of(SECRET)
+        let tweak = std.crypto.sha256([1u8])
+        let sum = add_to_secret(secret, tweak) ?? secret
+        assert add_to_key(key_of(secret, true) ?? [], tweak) == key_of(sum, true)
+    }
+}

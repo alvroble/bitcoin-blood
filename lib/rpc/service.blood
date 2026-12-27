@@ -12,6 +12,11 @@ pub struct Options {
     pub deprecated: Vec<str> = []
     /// Whether to keep an index of transactions.
     pub index_txs: bool = false
+    /// Where the wallets are. Without it, there are none.
+    pub wallet_dir: Option<str> = .None
+    /// The file that says which wallets to open when the node starts. It's like Bitcoin Core's.
+    pub startup_file: Option<str> = .None
+    pub wallet: wallet.Options = wallet.Options {}
 }
 
 /// What the methods keep between calls.
@@ -34,6 +39,13 @@ pub struct Service {
     priv template_time: i64
     // The weight and the number of transactions of the last template.
     priv last_template: Option<(i64, u64)>
+    // The wallets that are open, and when to lock again the ones that someone unlocked.
+    priv wallets: Vec<wallet.Wallet>
+    priv relocks: Vec<(str, i64)>
+    // The open files that keep other nodes from opening the same wallets.
+    priv locks: Vec<(str, i32)>
+    priv next_save: i64
+    priv next_resend: i64
 }
 
 pub fn Service.new(move options: Options) -> Service needs { std.sys.Clock } {
@@ -50,6 +62,11 @@ pub fn Service.new(move options: Options) -> Service needs { std.sys.Clock } {
         template_changes: 0
         template_time: 0
         last_template: .None
+        wallets: []
+        relocks: []
+        locks: []
+        next_save: 0
+        next_resend: 0
     }
 }
 
@@ -72,14 +89,17 @@ pub fn Service.call(
     name: str,
     params: Json,
     arrival: Arrival,
+    wallet_name: Option<str>,
 ) -> Json needs {
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets
 } fails { Problem } {
     let method: Option<Method> = .None
     for m in methods() { if m.name == name { method = .Some(m.clone()) } }
     let .Some(m) = method else { fail problem(METHOD_NOT_FOUND, "Method not found") }
+    if m.group == "Wallet" && v.options.wallet_dir is .None { fail problem(METHOD_NOT_FOUND, "Method not found") }
     let a = check_params(m, params)?
     let now = s.now()
+    if m.group == "Wallet" { return v.call_wallet(mut n, name, a, wallet_name, now)? }
     match name {
         "getbestblockhash" => hash_text(n.chain.tip_hash()),
         "getblock" => getblock(n, a)?,
@@ -143,7 +163,7 @@ pub fn Service.call(
             generate(mut v, mut n, script, a.int(0)?, a.int_or(2, 1_000_000)?, now)?
         }
         "generatetodescriptor" => {
-            let script = read_descriptor(a.text(1)?, n.chain.params.network)?
+            let script = read_one_script(a.text(1)?, n.chain.params.network)?
             generate(mut v, mut n, script, a.int(0)?, a.int_or(2, 1_000_000)?, now)?
         }
         "generate" => fail problem(METHOD_NOT_FOUND, "generate\n\nhas been replaced by the -generate cli option. Refer to -help for more information.\n"),
@@ -183,6 +203,21 @@ pub fn Service.call(
             out
         }
         "getdescriptorinfo" => getdescriptorinfo(n, a)?,
+        "deriveaddresses" => deriveaddresses(n, a)?,
+        "createmultisig" => createmultisig(n, a)?,
+        "signmessagewithprivkey" => signmessagewithprivkey(n, a)?,
+        "verifymessage" => verifymessage(n, a)?,
+        "signrawtransactionwithkey" => signrawtransactionwithkey(mut n, a)?,
+        "combinerawtransaction" => combinerawtransaction(mut n, a)?,
+        "createpsbt" => createpsbt(n, a)?,
+        "converttopsbt" => converttopsbt(a)?,
+        "decodepsbt" => decodepsbt(n, a)?,
+        "combinepsbt" => combinepsbt(a)?,
+        "finalizepsbt" => finalizepsbt(a)?,
+        "joinpsbts" => joinpsbts(a)?,
+        "analyzepsbt" => analyzepsbt(a)?,
+        "utxoupdatepsbt" => utxoupdatepsbt(v, mut n, a)?,
+        "descriptorprocesspsbt" => descriptorprocesspsbt(v, mut n, a)?,
         "validateaddress" => validateaddress(n, a)?,
         "echo" | "echojson" => .List(a.values.clone()),
         "syncwithvalidationinterfacequeue" => .Null,

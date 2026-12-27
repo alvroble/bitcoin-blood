@@ -5,11 +5,12 @@
 
 B only knows our node, so when B has A's tip, our node downloaded, checked, stored and
 served the whole chain. Repeats that with new blocks, reorganizations, restarts and both
-kinds of connection. Then does the same with transactions and compact blocks.
+kinds of connection. Then does the same with transactions and compact blocks, and at last
+our wallet pays from every kind of address and the Core nodes judge what it signs.
 
     tools/interop-regtest.py OUR_BITCOIND CORE_BIN_DIR
 """
-import hashlib, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import base64, hashlib, http.client, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 OURS, CORE = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 
@@ -54,15 +55,27 @@ class Core:
 
 class Ours:
     def __init__(self, root, port, *args):
-        self.dir, self.port = os.path.join(root, "ours"), port
+        self.dir, self.port, self.rpc = os.path.join(root, "ours"), port, free_port()
         os.mkdir(self.dir)
         self.log = open(os.path.join(root, "ours.log"), "a")
         self.start(*args)
 
     def start(self, *args):
         self.process = subprocess.Popen(
-            [OURS, "-chain=regtest", f"-datadir={self.dir}", f"-bind=127.0.0.1:{self.port}", *args],
+            [OURS, "-chain=regtest", f"-datadir={self.dir}", f"-bind=127.0.0.1:{self.port}",
+             f"-rpcport={self.rpc}", *args],
             stdout=self.log, stderr=self.log)
+
+    def __call__(self, method, *args, wallet=None, **named):
+        with open(os.path.join(self.dir, "regtest", ".cookie")) as f:
+            login = base64.b64encode(f.read().encode()).decode()
+        link = http.client.HTTPConnection("127.0.0.1", self.rpc, timeout=60)
+        link.request("POST", f"/wallet/{wallet}" if wallet else "/",
+                     json.dumps({"id": 0, "method": method, "params": named or args}), {"Authorization": "Basic " + login})
+        answer = json.loads(link.getresponse().read())
+        if answer["error"]:
+            raise RuntimeError(f"{method}: {answer['error']}")
+        return answer["result"]
 
     def stop(self, how=signal.SIGTERM):
         self.process.send_signal(how)
@@ -96,9 +109,10 @@ ANYONE = "0020" + hashlib.sha256(b"\x51").hexdigest()
 
 
 def spend(prevouts, outputs, bare=False):
-    """A transaction as hex, and its txid. `prevouts` are (txid, index), and `outputs` are satoshis.
-    `bare` is for coins that pay to `OP_TRUE` itself."""
-    outs = [struct.pack("<q", value) + b"\x22" + bytes.fromhex(ANYONE) for value in outputs]
+    """A transaction as hex, and its txid. `prevouts` are (txid, index), and `outputs` are satoshis,
+    or pairs of satoshis and a script. `bare` is for coins that pay to `OP_TRUE` itself."""
+    pairs = [o if isinstance(o, tuple) else (o, ANYONE) for o in outputs]
+    outs = [struct.pack("<q", value) + bytes([len(script) // 2]) + bytes.fromhex(script) for value, script in pairs]
     ins = b"".join(bytes.fromhex(t)[::-1] + struct.pack("<IBI", n, 0, 0xfffffffd) for t, n in prevouts)
     head, tail = struct.pack("<i", 2), struct.pack("<I", 0)
     body = bytes([len(prevouts)]) + ins + bytes([len(outs)]) + b"".join(outs)
@@ -111,6 +125,103 @@ def spend(prevouts, outputs, bare=False):
 def log_of(node):
     with open(os.path.join(node.dir, "regtest", "debug.log"), errors="replace") as f:
         return f.read()
+
+
+def judged(what, raw):
+    """Core has to accept a transaction of ours before anyone sends it."""
+    verdict = a("testmempoolaccept", [raw])[0]
+    assert verdict["allowed"], f"{what}: {verdict}"
+
+
+def check_wallet():
+    """Pays from each kind of address to all the others, with our wallet and Core as the judge."""
+    ours("createwallet", "one")
+    kinds = ["legacy", "p2sh-segwit", "bech32", "bech32m"]
+    to = [ours("getnewaddress", "", kind, wallet="one") for kind in kinds for _ in range(2)]
+    coinbase = a("getblock", a("getblockhash", "102"))["tx"][0]
+    raw, _ = spend([(coinbase, 0)], [(500_000_000, ours("getaddressinfo", t, wallet="one")["scriptPubKey"]) for t in to], bare=True)
+    a("generateblock", a("getdescriptorinfo", "raw(51)")["descriptor"], [raw])
+    same_tip("blocks that pay our wallet")
+    tip = a("getbestblockhash")
+    wait("the wallet at the tip", lambda: ours("getwalletinfo", wallet="one")["lastprocessedblock"]["hash"] == tip)
+    coins = {}
+    for c in ours("listunspent", wallet="one"):
+        coins.setdefault(ours("getaddressinfo", c["address"], wallet="one")["desc"].split("(")[0], []).append(c)
+    assert len(coins) == 4 and all(len(c) == 2 for c in coins.values()), coins
+
+    def pay(what, inputs):
+        outputs = [{ours("getnewaddress", "", kind, wallet="one"): 0.5} for kind in kinds]
+        made = ours("send", wallet="one", outputs=outputs, options={
+            "inputs": [{"txid": c["txid"], "vout": c["vout"]} for c in inputs], "add_to_wallet": False, "fee_rate": 5})
+        assert made["complete"], made
+        judged(what, made["hex"])
+        ours("sendrawtransaction", made["hex"])
+        return made["txid"]
+
+    sent = [pay(f"from {kind}", found[:1]) for kind, found in coins.items()]
+    sent.append(pay("from all of them at once", [found[1] for found in coins.values()]))
+    wait("our payments at both nodes", lambda: all(set(sent) <= set(node("getrawmempool")) for node in (a, b)))
+    print("ok   Core accepts payments from legacy, p2sh-segwit, bech32 and bech32m")
+
+    old = ours("sendtoaddress", ours("getnewaddress", wallet="one"), 1, wallet="one")
+    judged_ids = [old, ours("bumpfee", old, wallet="one")["txid"]]
+    wait("the replacement at Core", lambda: judged_ids[1] in a("getrawmempool") and old not in a("getrawmempool"))
+    print("ok   Core takes the replacement of a payment")
+    mine(a, 1)
+    same_tip("the block with the payments")
+    wait("the payments confirmed", lambda: ours("gettransaction", judged_ids[1], wallet="one")["confirmations"] == 1)
+
+    # Two of three keys, each in its wallet. Core joins what they sign, and closes it.
+    names = ["one", "two", "three"]
+    for name in names[1:]:
+        ours("createwallet", name)
+    keys = {"public": [], "private": []}
+    for name in names:
+        for kind, found in keys.items():
+            listed = ours("listdescriptors", kind == "private", wallet=name)["descriptors"]
+            found.append(next(d["desc"] for d in listed if d["desc"].startswith("wpkh(") and not d["internal"]).split("wpkh(")[1].split(")")[0])
+    for shape in ("wsh(sortedmulti(2,{}))", "sh(wsh(sortedmulti(2,{})))", "tr({},{{pk({}),multi_a(2,{})}})"):
+        def text(mine):
+            chosen = [keys["private" if k == mine else "public"][k] for k in range(3)]
+            joined = ",".join(chosen)
+            if not shape.startswith("tr("):
+                return shape.format(joined)
+            # Nobody has the key of this point, so only the scripts are left.
+            nobody = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
+            return shape.format(nobody, nobody, joined)
+        for k in range(3):
+            name = f"{shape.split('(')[0]}{len(shape)}-{k}"
+            ours("createwallet", name, False, True)
+            desc = ours("getdescriptorinfo", text(k))
+            full = f"{text(k)}#{desc['checksum']}"
+            result = ours("importdescriptors", [
+                {"desc": full, "active": True, "internal": False, "range": [0, 10], "timestamp": "now"}], wallet=name)
+            assert result[0]["success"], result
+        group = [f"{shape.split('(')[0]}{len(shape)}-{k}" for k in range(3)]
+        kind = "bech32m" if shape.startswith("tr(") else "bech32" if shape.startswith("wsh") else "p2sh-segwit"
+        address = ours("getnewaddress", "", kind, wallet=group[0])
+        assert address == ours("getnewaddress", "", kind, wallet=group[1]), "two wallets with other addresses"
+        assert a("deriveaddresses", a("getdescriptorinfo", text(None))["descriptor"], [0, 0]) == [address], "Core derives another"
+        paid = ours("sendtoaddress", address, 2, wallet="one")
+        wait("the shared coin at Core", lambda: paid in a("getrawmempool"))
+        mine(a, 1)
+        same_tip("the block with a shared coin")
+        wait("the shared coin confirmed", lambda: ours("getbalance", wallet=group[2]) == 2)
+        psbt = ours("walletcreatefundedpsbt", [], [{ours("getnewaddress", wallet="one"): 1}], 0,
+                    {"fee_rate": 5, "changeAddress": address}, wallet=group[0])["psbt"]
+        signed = [ours("walletprocesspsbt", psbt, True, "DEFAULT", True, False, wallet=name)["psbt"] for name in group[1:]]
+        for one in signed:
+            assert not a("finalizepsbt", one)["complete"], "one signature is enough"
+        closed = a("finalizepsbt", a("combinepsbt", signed))
+        assert closed["complete"], a("analyzepsbt", a("combinepsbt", signed))
+        judged(shape, closed["hex"])
+        # And ours closes it the same way.
+        assert ours("finalizepsbt", ours("combinepsbt", signed))["hex"] == closed["hex"], shape
+        print(f"ok   Core joins two signatures of {shape.format('…', '…', '…')}")
+    # What it costs to get wrong: a signature for other amounts isn't good.
+    made = ours("send", [{ours("getnewaddress", wallet="one"): 1}], None, "unset", 5, {"add_to_wallet": False}, wallet="one")["hex"]
+    spoilt = made.replace(struct.pack("<q", 100_000_000).hex(), struct.pack("<q", 100_000_001).hex())
+    assert spoilt != made and not a("testmempoolaccept", [spoilt])[0]["allowed"], "Core accepts anything"
 
 
 def mine(node, count, script="51"):
@@ -251,6 +362,12 @@ try:
     count = len(a("getrawmempool"))
     wait("our pool after a restart", lambda: f"{count} transactions from mempool.dat" in open(ours.log.name).read())
     print("ok   the pool after a restart")
+    ours.stop()
+
+    ours.start(f"-connect=127.0.0.1:{a.port}", "-fallbackfee=0.0001")
+    same_tip("start again for the wallet", 90)
+    wait("our RPC", lambda: os.path.exists(os.path.join(ours.dir, "regtest", ".cookie")))
+    check_wallet()
     ours.stop()
     passed = True
 finally:

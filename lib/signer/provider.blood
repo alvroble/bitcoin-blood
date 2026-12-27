@@ -1,0 +1,142 @@
+namespace signer
+
+/// Where a key comes from: the start of the hash of the first key, and the steps from there.
+@derive(Eq)
+pub struct Origin {
+    pub fingerprint: [u8; 4]
+    pub path: Vec<u32>
+}
+
+/// A key that a script can need.
+pub struct KnownKey {
+    pub key: Vec<u8>
+    pub secret: Option<[u8; 32]>
+    pub origin: Option<Origin>
+    priv id: [u8; 20]
+}
+
+pub fn KnownKey.new(move key: Vec<u8>, secret: Option<[u8; 32]>, move origin: Option<Origin>) -> KnownKey {
+    let id = bitcoin.hash160(key)
+    KnownKey { key, secret, origin, id }
+}
+
+/// One script of a Taproot output, with what shows that it's in the tree (BIP341).
+@derive(Eq)
+pub struct Leaf {
+    pub depth: u8
+    pub version: u8
+    pub script: Vec<u8>
+    pub control: Vec<u8>
+}
+
+/// The scripts of a Taproot output and its key.
+@derive(Eq)
+pub struct Tree {
+    pub output: Vec<u8>
+    pub internal: Vec<u8>
+    /// Empty if there are no scripts.
+    pub root: Vec<u8>
+    pub leaves: Vec<Leaf>
+}
+
+priv struct Branch {
+    depth: u8
+    hash: [u8; 32]
+    // The leaves under it.
+    leaves: Vec<u64>
+}
+
+/// Puts a tree together from its leaves, in order and with their depths. `.None` if the depths don't make
+/// one, or the key isn't valid.
+pub fn Tree.new(internal: [u8], scripts: [(u8, u8, Vec<u8>)]) -> Option<Tree> needs { secp.Native } {
+    let paths: Vec<Vec<u8>> = []
+    let stack: Vec<Branch> = []
+    for k in 0..scripts.len() {
+        paths.push([])
+        if scripts[k].0 > 128 { return .None }
+        // What is waiting on the left can't be deeper than what comes.
+        if !stack.is_empty() { if stack[stack.len() - 1].depth > scripts[k].0 { return .None } }
+        stack.push(Branch { depth: scripts[k].0, hash: script.tapleaf_hash(scripts[k].1, scripts[k].2), leaves: [k] })
+        while stack.len() >= 2 && stack[stack.len() - 1].depth == stack[stack.len() - 2].depth {
+            let .Ok(right) = try stack.pop() else { break }
+            let .Ok(left) = try stack.pop() else { break }
+            if right.depth == 0 { return .None }
+            for n in left.leaves { for b in right.hash { paths[n].push(b) } }
+            for n in right.leaves { for b in left.hash { paths[n].push(b) } }
+            let leaves = left.leaves.clone()
+            for n in right.leaves { leaves.push(n) }
+            stack.push(Branch { depth: left.depth - 1, hash: script.tapbranch_hash(left.hash, right.hash), leaves })
+        }
+    }
+    let root: Vec<u8> = []
+    if !scripts.is_empty() {
+        if stack.len() != 1 || stack[0].depth != 0 { return .None }
+        root = stack[0].hash.to_vec()
+    }
+    let (output, odd) = secp.tweak_xonly(internal, script.taptweak_hash(internal, root))?
+    let leaves: Vec<Leaf> = []
+    for k in 0..scripts.len() {
+        let control: Vec<u8> = [scripts[k].1 | if odd { 1u8 } else { 0u8 }]
+        control.append_copy(internal.to_vec())
+        control.append_copy(paths[k])
+        leaves.push(Leaf { depth: scripts[k].0, version: scripts[k].1, script: scripts[k].2.clone(), control })
+    }
+    .Some(Tree { output: output.to_vec(), internal: internal.to_vec(), root, leaves })
+}
+
+/// What someone knows that can help to sign.
+pub struct Provider {
+    pub keys: Vec<KnownKey>
+    pub scripts: Vec<Vec<u8>>
+    pub trees: Vec<Tree>
+}
+
+pub fn Provider.new() -> Provider { Provider { keys: [], scripts: [], trees: [] } }
+
+/// Adds a key, or what's missing in the one that is there.
+pub fn Provider.add_key(mut p: Provider, move k: KnownKey) {
+    for i in 0..p.keys.len() {
+        if p.keys[i].id != k.id { continue }
+        if p.keys[i].secret is .None { p.keys[i].secret = k.secret }
+        if p.keys[i].origin is .None { p.keys[i].origin = k.origin.clone() }
+        return
+    }
+    p.keys.push(k)
+}
+
+pub fn Provider.add_script(mut p: Provider, move s: Vec<u8>) {
+    for other in p.scripts { if other == s { return } }
+    p.scripts.push(s)
+}
+
+pub fn Provider.merge(mut p: Provider, other: Provider) {
+    for k in other.keys { p.add_key(k.clone()) }
+    for s in other.scripts { p.add_script(s.clone()) }
+    for t in other.trees { p.trees.push(t.clone()) }
+}
+
+/// The key with this hash.
+pub fn Provider.by_hash(p: Provider, hash: [u8]) -> Option<KnownKey> {
+    for k in p.keys { if k.id == hash { return .Some(k.clone()) } }
+    .None
+}
+
+/// The key with this X coordinate, which is all that Taproot uses.
+pub fn Provider.by_x(p: Provider, x: [u8]) -> Option<KnownKey> {
+    let found: Option<KnownKey> = .None
+    for k in p.keys { if k.key.len() == 33 && k.key[1..33] == x && (found is .None || k.secret is .Some(_)) { found = .Some(k.clone()) } }
+    found
+}
+
+/// The scripts of the output with this key.
+pub fn Provider.tree_of(p: Provider, output: [u8]) -> Option<Tree> {
+    for t in p.trees { if t.output == output { return .Some(t.clone()) } }
+    .None
+}
+
+/// The same without the secret keys.
+pub fn Provider.public(p: Provider) -> Provider {
+    let out = p.clone()
+    for i in 0..out.keys.len() { out.keys[i].secret = .None }
+    out
+}

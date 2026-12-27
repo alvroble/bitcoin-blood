@@ -1,0 +1,453 @@
+namespace signer
+
+priv fn cut_short(e: bitcoin.DecodeError) -> BadPsbt { bad("SpanReader::read(): end of data: iostream error") }
+
+/// The next record. `.None` at the end of the group.
+priv fn next_record(mut d: bitcoin.Decoder, seen: [Vec<u8>], group: str) -> Option<Extra> fails { BadPsbt } {
+    let key = d.read_bytes() catch { e => fail cut_short(e) }
+    if key.is_empty() { return .None }
+    for other in seen { if other == key { fail bad("Duplicate Key, $group key \"${std.enc.hex_str(key)}\" already provided") } }
+    let value = d.read_bytes() catch { e => fail cut_short(e) }
+    .Some(Extra { key, value })
+}
+
+/// Checks that a record's key has a type and nothing else, or `size` bytes in all.
+priv fn expect(e: Extra, name: str, size: u64) fails { BadPsbt } { if e.key.len() != size { fail bad("Size of key was not $size for the type $name") } }
+
+priv fn wrong_size() -> BadPsbt { bad("Size of value was not the stated size") }
+
+priv fn read_32(bytes: [u8]) -> u32 fails { BadPsbt } {
+    if bytes.len() != 4 { fail wrong_size() }
+    bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+}
+
+priv fn exactly(bytes: [u8], len: u64) -> Vec<u8> fails { BadPsbt } {
+    if bytes.len() != len { fail wrong_size() }
+    bytes.to_vec()
+}
+
+priv fn read_origin(bytes: [u8]) -> Origin fails { BadPsbt } {
+    if bytes.is_empty() || bytes.len() % 4 != 0 { fail bad("Invalid length for HD key path") }
+    let path: Vec<u32> = []
+    for k in 1..bytes.len() / 4 { path.push(read_32(bytes[4 * k..4 * k + 4])?) }
+    Origin { fingerprint: [bytes[0], bytes[1], bytes[2], bytes[3]], path }
+}
+
+priv fn read_key_origin(e: Extra, mut list: Vec<(Vec<u8>, Origin)>) needs { secp.Native } fails { BadPsbt } {
+    if e.key.len() != 34 && e.key.len() != 66 { fail bad("Size of key was not the expected size for the type BIP32 keypath") }
+    let key = e.key[1..e.key.len()]
+    if secp.read_key(key, true) is .None { fail bad("Invalid pubkey") }
+    place_origin(mut list, key, read_origin(e.value)?)
+}
+
+priv fn read_tap_key(e: Extra, group: str) -> TapKey fails { BadPsbt } {
+    expect(e, "$group Taproot BIP32 Keypath", 33)?
+    let d = bitcoin.Decoder.new(e.value)
+    let count = d.read_size() catch { _ => fail bad("$group Taproot BIP32 keypath has an invalid length") }
+    let leaves: Vec<Vec<u8>> = []
+    for _ in 0..count { leaves.push(d.read_exact(32) catch { _ => fail bad("$group Taproot BIP32 keypath has an invalid length") }) }
+    leaves.sort_by { a, b => std.bytes.cmp(a, b) }
+    let rest = d.remaining()
+    TapKey { x: e.key[1..33].to_vec(), leaves, origin: read_origin(e.value[e.value.len() - rest..e.value.len()])? }
+}
+
+/// Adds a record in the order of the keys, which is how Bitcoin Core writes them.
+priv fn place(mut list: Vec<Extra>, move e: Extra) {
+    let at = list.len()
+    for k in 0..list.len() {
+        if list[k].key == e.key { return }
+        if at == list.len() && std.bytes.cmp(e.key, list[k].key) == .Less { at = k }
+    }
+    let _ = try list.insert(at, e)
+}
+
+priv fn place_leaf(mut list: Vec<Leaf>, move l: Leaf) {
+    let at = list.len()
+    for k in 0..list.len() {
+        if list[k].control == l.control { return }
+        let by_script = std.bytes.cmp(l.script, list[k].script)
+        if at == list.len() && (by_script == .Less || (by_script == .Equal && std.bytes.cmp(l.control, list[k].control) == .Less)) { at = k }
+    }
+    let _ = try list.insert(at, l)
+}
+
+priv fn place_tap_key(mut list: Vec<TapKey>, move t: TapKey) {
+    let at = list.len()
+    for k in 0..list.len() {
+        if list[k].x == t.x { return }
+        if at == list.len() && std.bytes.cmp(t.x, list[k].x) == .Less { at = k }
+    }
+    let _ = try list.insert(at, t)
+}
+
+priv fn place_tap_sig(mut list: Vec<TapSig>, move s: TapSig) {
+    let at = list.len()
+    let name = join([s.x, s.leaf])
+    for k in 0..list.len() {
+        let other = join([list[k].x, list[k].leaf])
+        if other == name { return }
+        if at == list.len() && std.bytes.cmp(name, other) == .Less { at = k }
+    }
+    let _ = try list.insert(at, s)
+}
+
+priv fn is_tap_sig(sig: [u8], path: str) fails { BadPsbt } {
+    if sig.len() < 64 { fail bad("Input Taproot $path path signature is shorter than 64 bytes") }
+    if sig.len() > 65 { fail bad("Input Taproot $path path signature is longer than 65 bytes") }
+}
+
+priv fn check_musig(e: Extra, group: str) needs { secp.Native } fails { BadPsbt } {
+    if e.key[0] == 0x1a || group == "Output" {
+        expect(e, "$group MuSig2 Participants Pubkeys", 34)?
+        if secp.read_key(e.key[1..34], true) is .None { fail bad("$group musig2 aggregate pubkey is invalid") }
+        for k in 0..e.value.len() / 33 {
+            if secp.read_key(e.value[33 * k..33 * k + 33], true) is .None { fail bad("$group musig2 participant pubkey is invalid") }
+        }
+        if e.value.len() % 33 != 0 { fail bad("$group musig2 participants pubkeys value size is not a multiple of 33") }
+        return
+    }
+    let what = if e.key[0] == 0x1b { "pubnonce" } else { "partial sig" }
+    if e.key.len() != 67 && e.key.len() != 99 { fail bad("Input musig2 $what key is not expected size of 67 or 99 bytes") }
+    if secp.read_key(e.key[34..67], true) is .None { fail bad("musig2 aggregate pubkey is invalid") }
+    if secp.read_key(e.key[1..34], true) is .None { fail bad("musig2 participant pubkey is invalid") }
+    if e.key[0] == 0x1b && e.value.len() != 66 { fail bad("Input musig2 pubnonce value is not 66 bytes") }
+    if e.key[0] == 0x1c && e.value.len() != 32 { fail wrong_size() }
+}
+
+/// Whether a signature with its hash type is in the form that BIP66 asks for.
+priv fn is_well_formed(sig: [u8]) -> bool {
+    if !script.is_strict_der(sig) { return false }
+    let kind = sig[sig.len() - 1] & 0x7f
+    kind >= 1 && kind <= 3
+}
+
+priv fn read_input(mut d: bitcoin.Decoder, version: u32, move i: PsbtInput) -> PsbtInput needs { secp.Native } fails { BadPsbt } {
+    let seen: Vec<Vec<u8>> = []
+    let txid: Option<bitcoin.Hash256> = .None
+    let index: Option<u32> = .None
+    while next_record(mut d, seen, "input")? is .Some(e) {
+        seen.push(e.key.clone())
+        let v = e.value.clone()
+        match e.key[0] {
+            0x00 => {
+                expect(e, "Input Non-witness UTXO", 1)?
+                i.full_tx = .Some(bitcoin.Tx.decode(v) catch { x => fail cut_short(x) })
+            }
+            0x01 => {
+                expect(e, "Input Witness UTXO", 1)?
+                let r = bitcoin.Decoder.new(v)
+                let value = r.read_u64() catch { x => fail cut_short(x) }
+                let script_pubkey = r.read_bytes() catch { x => fail cut_short(x) }
+                if r.remaining() > 0 { fail wrong_size() }
+                i.utxo = .Some(bitcoin.TxOut { value: value.to_i64(), script_pubkey })
+            }
+            0x02 => {
+                if e.key.len() != 34 && e.key.len() != 66 { fail bad("Size of key was not the expected size for the type partial signature pubkey") }
+                let key = e.key[1..e.key.len()]
+                if secp.read_key(key, true) is .None { fail bad("Invalid pubkey") }
+                if !is_well_formed(v) { fail bad("Signature is not a valid encoding") }
+                place_sig(mut i.sigs, key, v)
+            }
+            0x03 => {
+                expect(e, "Input Sighash Type", 1)?
+                i.sighash = .Some(read_32(v)?)
+            }
+            0x04 => {
+                expect(e, "Input redeemScript", 1)?
+                i.redeem_script = v
+            }
+            0x05 => {
+                expect(e, "Input witnessScript", 1)?
+                i.witness_script = v
+            }
+            0x06 => read_key_origin(e, mut i.origins)?,
+            0x07 => {
+                expect(e, "Input Final scriptSig", 1)?
+                i.final_sig = v
+            }
+            0x08 => {
+                expect(e, "Input Final scriptWitness", 1)?
+                let r = bitcoin.Decoder.new(v)
+                let count = r.read_size() catch { x => fail cut_short(x) }
+                for _ in 0..count { i.final_witness.push(r.read_bytes() catch { x => fail cut_short(x) }) }
+                if r.remaining() > 0 { fail wrong_size() }
+            }
+            0x0a => {
+                expect(e, "Input RIPEMD160 Preimage", 21)?
+                place(mut i.preimages, e.clone())
+            }
+            0x0b => {
+                expect(e, "Input SHA256 Preimage", 33)?
+                place(mut i.preimages, e.clone())
+            }
+            0x0c => {
+                expect(e, "Input Hash160 Preimage", 21)?
+                place(mut i.preimages, e.clone())
+            }
+            0x0d => {
+                expect(e, "Input Hash256 Preimage", 33)?
+                place(mut i.preimages, e.clone())
+            }
+            0x0e => {
+                expect(e, "Input Previous TXID", 1)?
+                if version < 2 { fail bad("Previous txid is not allowed in PSBTv0") }
+                let bytes = exactly(v, 32)?
+                let r = bitcoin.Decoder.new(bytes)
+                txid = .Some(r.read_hash() catch { x => fail cut_short(x) })
+            }
+            0x0f => {
+                expect(e, "Input Previous Output's Index", 1)?
+                if version < 2 { fail bad("Previous output's index is not allowed in PSBTv0") }
+                index = .Some(read_32(v)?)
+            }
+            0x10 => {
+                expect(e, "Input Sequence", 1)?
+                if version < 2 { fail bad("Sequence is not allowed in PSBTv0") }
+                i.sequence = .Some(read_32(v)?)
+            }
+            0x11 => {
+                expect(e, "Input Required Time Based Locktime", 1)?
+                if version < 2 { fail bad("Required time based locktime is not allowed in PSBTv0") }
+                let n = read_32(v)?
+                if n < 500_000_000 { fail bad("Required time based locktime is invalid (less than 500000000)") }
+                i.time_lock = .Some(n)
+            }
+            0x12 => {
+                expect(e, "Input Required Height Based Locktime", 1)?
+                if version < 2 { fail bad("Required height based locktime is not allowed in PSBTv0") }
+                let n = read_32(v)?
+                if n >= 500_000_000 { fail bad("Required height based locktime is invalid (greater than or equal to 500000000)") }
+                if n == 0 { fail bad("Required height based locktime is invalid (0)") }
+                i.height_lock = .Some(n)
+            }
+            0x13 => {
+                expect(e, "Input Taproot Key Path Signature", 1)?
+                is_tap_sig(v, "key")?
+                i.tap_sig = v
+            }
+            0x14 => {
+                expect(e, "Input Taproot Script Path Signature", 65)?
+                is_tap_sig(v, "script")?
+                place_tap_sig(mut i.tap_sigs, TapSig { x: e.key[1..33].to_vec(), leaf: e.key[33..65].to_vec(), sig: v })
+            }
+            0x15 => {
+                if e.key.len() < 34 { fail bad("Input Taproot leaf script key is not at least 34 bytes") }
+                if (e.key.len() - 2) % 32 != 0 { fail bad("Input Taproot leaf script key's control block size is not valid") }
+                if v.is_empty() { fail bad("Input Taproot leaf script must be at least 1 byte") }
+                place_leaf(mut i.tap_leaves, Leaf {
+                    depth: ((e.key.len() - 34) / 32).to_u8()
+                    version: v[v.len() - 1]
+                    script: v[0..v.len() - 1].to_vec()
+                    control: e.key[1..e.key.len()].to_vec()
+                })
+            }
+            0x16 => place_tap_key(mut i.tap_keys, read_tap_key(e, "Input")?),
+            0x17 => {
+                expect(e, "Input Taproot Internal Key", 1)?
+                i.tap_internal = exactly(v, 32)?
+            }
+            0x18 => {
+                expect(e, "Input Taproot Merkle Root", 1)?
+                i.tap_root = exactly(v, 32)?
+            }
+            0x1a | 0x1b | 0x1c => {
+                check_musig(e, "Input")?
+                place(mut i.musig, e.clone())
+            }
+            0xfc => place(mut i.proprietary, e.clone()),
+            _ => place(mut i.unknown, e.clone()),
+        }
+    }
+    if version >= 2 {
+        i.prevout.txid = txid ?? fail bad("Previous TXID is required in PSBTv2")
+        i.prevout.index = index ?? fail bad("Previous output's index is required in PSBTv2")
+    }
+    if i.full_tx is .Some(tx) {
+        if tx.txid() != i.prevout.txid { fail bad("Non-witness UTXO does not match outpoint hash") }
+        if i.prevout.index.to_u64() >= tx.outputs.len() { fail bad("Input specifies output index that does not exist") }
+    }
+    i
+}
+
+priv fn read_output(mut d: bitcoin.Decoder, version: u32, move o: PsbtOutput) -> PsbtOutput needs { secp.Native } fails { BadPsbt } {
+    let seen: Vec<Vec<u8>> = []
+    let has_amount = false
+    let has_script = false
+    while next_record(mut d, seen, "output")? is .Some(e) {
+        seen.push(e.key.clone())
+        let v = e.value.clone()
+        match e.key[0] {
+            0x00 => {
+                expect(e, "Output redeemScript", 1)?
+                o.redeem_script = v
+            }
+            0x01 => {
+                expect(e, "Output witnessScript", 1)?
+                o.witness_script = v
+            }
+            0x02 => read_key_origin(e, mut o.origins)?,
+            0x03 => {
+                expect(e, "Output Amount", 1)?
+                if version < 2 { fail bad("Output amount is not allowed in PSBTv0") }
+                let bytes = exactly(v, 8)?
+                let r = bitcoin.Decoder.new(bytes)
+                o.output.value = (r.read_u64() catch { x => fail cut_short(x) }).to_i64()
+                has_amount = true
+            }
+            0x04 => {
+                expect(e, "Output Script", 1)?
+                if version < 2 { fail bad("Output script is not allowed in PSBTv0") }
+                o.output.script_pubkey = v
+                has_script = true
+            }
+            0x05 => {
+                expect(e, "Output Taproot Internal Key", 1)?
+                o.tap_internal = exactly(v, 32)?
+            }
+            0x06 => {
+                expect(e, "Output Taproot Tree Key", 1)?
+                if v.is_empty() { fail bad("Output Taproot tree must not be empty") }
+                let r = bitcoin.Decoder.new(v)
+                while r.remaining() > 0 {
+                    let depth = r.read_u8() catch { x => fail cut_short(x) }
+                    let leaf_version = r.read_u8() catch { x => fail cut_short(x) }
+                    let s = r.read_bytes() catch { x => fail cut_short(x) }
+                    if depth > 128 { fail bad("Output Taproot tree has as leaf greater than Taproot maximum depth") }
+                    if leaf_version & 1 != 0 { fail bad("Output Taproot tree has a leaf with an invalid leaf version") }
+                    o.tap_tree.push((depth, leaf_version, s))
+                }
+                if !is_tree(o.tap_tree) { fail bad("Output Taproot tree is malformed") }
+            }
+            0x07 => place_tap_key(mut o.tap_keys, read_tap_key(e, "Output")?),
+            0x08 => {
+                check_musig(e, "Output")?
+                place(mut o.musig, e.clone())
+            }
+            0xfc => place(mut o.proprietary, e.clone()),
+            _ => place(mut o.unknown, e.clone()),
+        }
+    }
+    if version >= 2 && !has_amount { fail bad("Output amount is required in PSBTv2") }
+    if version >= 2 && !has_script { fail bad("Output script is required in PSBTv2") }
+    o
+}
+
+priv fn is_tree(leaves: [(u8, u8, Vec<u8>)]) -> bool {
+    let open: Vec<u8> = []
+    for leaf in leaves {
+        if !open.is_empty() { if open[open.len() - 1] > leaf.0 { return false } }
+        open.push(leaf.0)
+        while open.len() >= 2 && open[open.len() - 1] == open[open.len() - 2] {
+            let depth = open[open.len() - 1]
+            if depth == 0 { return false }
+            open.truncate(open.len() - 2)
+            open.push(depth - 1)
+        }
+    }
+    open == [0u8]
+}
+
+/// Reads a PSBT that takes up all of `bytes`.
+pub fn Psbt.decode(bytes: [u8]) -> Psbt needs { secp.Native } fails { BadPsbt } {
+    if bytes.len() < 5 { fail bad("SpanReader::read(): end of data: iostream error") }
+    if bytes[0..4] != b"psbt" || bytes[4] != 0xff { fail bad("Invalid PSBT magic bytes") }
+    let d = bitcoin.Decoder.new(bytes[5..bytes.len()])
+    let seen: Vec<Vec<u8>> = []
+    let tx: Option<bitcoin.Tx> = .None
+    let tx_version: Option<u32> = .None
+    let lock_time: Option<u32> = .None
+    let counts: [Option<u64>; 2] = [.None, .None]
+    let version: u32 = 0
+    let out = Psbt { version: 0, tx_version: 0, lock_time: .None, modifiable: .None, xpubs: [], inputs: [], outputs: [], proprietary: [], unknown: [] }
+    while next_record(mut d, seen, "global")? is .Some(e) {
+        seen.push(e.key.clone())
+        match e.key[0] {
+            0x00 => {
+                expect(e, "Global Unsigned TX", 1)?
+                let read = bitcoin.Tx.decode_plain(e.value) catch { x => fail cut_short(x) }
+                for i in read.inputs { if !i.script_sig.is_empty() { fail bad("Unsigned tx does not have empty scriptSigs and scriptWitnesses.") } }
+                tx = .Some(read)
+            }
+            0x01 => {
+                expect(e, "Global XPUB", 79)?
+                if keys.ExtKey.decode(e.key[5..79], false) is .None { fail bad("Invalid pubkey") }
+                out.xpubs.push((e.key[1..79].to_vec(), read_origin(e.value)?))
+            }
+            0x02 => {
+                expect(e, "Global Transaction Version", 1)?
+                tx_version = .Some(read_32(e.value)?)
+            }
+            0x03 => {
+                expect(e, "Global Fallback Locktime", 1)?
+                lock_time = .Some(read_32(e.value)?)
+            }
+            0x04 | 0x05 => {
+                expect(e, if e.key[0] == 4 { "Global Input Count" } else { "Global Output Count" }, 1)?
+                let r = bitcoin.Decoder.new(e.value)
+                let count = r.read_size() catch { x => fail cut_short(x) }
+                if r.remaining() > 0 { fail wrong_size() }
+                counts[(e.key[0] - 4).to_u64()] = .Some(count)
+            }
+            0x06 => {
+                expect(e, "Global TX Modifiable Flags", 1)?
+                out.modifiable = .Some(exactly(e.value, 1)?[0])
+            }
+            0xfb => {
+                expect(e, "Global PSBT Version", 1)?
+                version = read_32(e.value)?
+                if version > 2 { fail bad("Unsupported version number") }
+            }
+            0xfc => place(mut out.proprietary, e.clone()),
+            _ => place(mut out.unknown, e.clone()),
+        }
+    }
+    out.version = version
+    // Bitcoin Core writes these in the order of where the keys come from.
+    out.xpubs.sort_by { a, b =>
+        let by_origin = std.bytes.cmp(origin_bytes(a.1), origin_bytes(b.1))
+        if by_origin != .Equal { by_origin } else { std.bytes.cmp(a.0, b.0) }
+    }
+    if version == 1 { fail bad("There is no PSBT version 1") }
+    if version == 0 {
+        if tx is .None { fail bad("No unsigned transaction was provided") }
+        if tx_version is .Some(_) { fail bad("PSBT_GLOBAL_TX_VERSION is not allowed in PSBTv0") }
+        if lock_time is .Some(_) { fail bad("PSBT_GLOBAL_FALLBACK_LOCKTIME is not allowed in PSBTv0") }
+        if counts[0] is .Some(_) { fail bad("PSBT_GLOBAL_INPUT_COUNT is not allowed in PSBTv0") }
+        if counts[1] is .Some(_) { fail bad("PSBT_GLOBAL_OUTPUT_COUNT is not allowed in PSBTv0") }
+        if out.modifiable is .Some(_) { fail bad("PSBT_GLOBAL_TX_MODIFIABLE is not allowed in PSBTv0") }
+    } else {
+        out.tx_version = tx_version ?? fail bad("PSBT_GLOBAL_TX_VERSION is required in PSBTv2")
+        if counts[0] is .None { fail bad("PSBT_GLOBAL_INPUT_COUNT is required in PSBTv2") }
+        if counts[1] is .None { fail bad("PSBT_GLOBAL_OUTPUT_COUNT is required in PSBTv2") }
+        if tx is .Some(_) { fail bad("PSBT_GLOBAL_UNSIGNED_TX is not allowed in PSBTv2") }
+        out.lock_time = lock_time
+    }
+    let inputs = counts[0] ?? 0
+    let outputs = counts[1] ?? 0
+    if tx is .Some(t) {
+        out.tx_version = t.version
+        out.lock_time = .Some(t.lock_time)
+        inputs = t.inputs.len()
+        outputs = t.outputs.len()
+    }
+    for k in 0..inputs {
+        if d.remaining() == 0 { fail bad("Inputs provided does not match the number of inputs in transaction.") }
+        let start = PsbtInput { prevout: bitcoin.OutPoint.NULL }
+        if tx is .Some(t) { start = PsbtInput { prevout: t.inputs[k].prevout, sequence: .Some(t.inputs[k].sequence) } }
+        out.inputs.push(read_input(mut d, version, start)?)
+    }
+    for k in 0..outputs {
+        if d.remaining() == 0 { fail bad("Outputs provided does not match the number of outputs in transaction.") }
+        let start = PsbtOutput { output: bitcoin.TxOut { value: 0, script_pubkey: [] } }
+        if tx is .Some(t) { start = PsbtOutput { output: t.outputs[k].clone() } }
+        out.outputs.push(read_output(mut d, version, start)?)
+    }
+    if d.remaining() > 0 { fail bad("extra data after PSBT") }
+    out
+}
+
+/// Reads a PSBT in base64.
+pub fn Psbt.parse(text: str) -> Psbt needs { secp.Native } fails { BadPsbt } {
+    let bytes = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch { _ => fail bad("invalid base64") }
+    Psbt.decode(bytes)?
+}

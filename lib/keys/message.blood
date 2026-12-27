@@ -1,0 +1,23 @@
+namespace keys
+
+/// What someone signs to show that they have the key of an address.
+priv fn message_hash(message: str) -> [u8; 32] {
+    let out = std.bytes.Bytes.new()
+    bitcoin.push_sized(mut out, b"Bitcoin Signed Message:\n")
+    bitcoin.push_sized(mut out, std.bytes.of_str(message))
+    bitcoin.sha256d(out).bytes
+}
+
+/// Signs a message and gives the signature in base64.
+pub fn sign_message(secret: Secret, message: str) -> Option<str> needs { secp.Native } {
+    let (sig, which) = secp.sign_recoverable(secret.bytes, message_hash(message))?
+    let raw: Vec<u8> = [27 + which + if secret.compressed { 4u8 } else { 0u8 }]
+    for b in sig { raw.push(b) }
+    .Some(std.enc.base64_str(raw, std.enc.Base64.Standard))
+}
+
+/// The public key that signed a message. `.None` if the signature is wrong.
+pub fn signer_of(sig: [u8], message: str) -> Option<Vec<u8>> needs { secp.Native } {
+    if sig.len() != 65 || sig[0] < 27 { return .None }
+    secp.recover_key(sig[1..65], (sig[0] - 27) & 3, message_hash(message), (sig[0] - 27) & 4 != 0)
+}

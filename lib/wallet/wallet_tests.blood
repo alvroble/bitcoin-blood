@@ -1,0 +1,227 @@
+namespace wallet
+
+priv const COIN: i64 = 100_000_000
+
+/// A regtest node without the network.
+priv linear struct World {
+    c: chain.Chain
+    p: mempool.Pool
+    now: i64
+}
+
+priv fn open_world() -> World needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError, std.sys.IoError } {
+    let p = mempool.Pool.new(300_000_000)?
+    World { c: chain.Chain.open("/node", bitcoin.Params.of(.Regtest), chain.Options {})?, p, now: 1_700_000_000 }
+}
+
+priv fn World.end(move x: World) needs { std.sys.Fs } {
+    let World { c, p: _, now: _ } = x
+    c.abandon()
+}
+
+/// Mines blocks that pay to a script, with what the pool has.
+priv fn World.try_mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    for _ in 0..count {
+        x.now += 600
+        let block = mining.new_template(x.c, x.p, true, script, mining.Options {}, x.now).block
+        mining.commit(mut block)
+        let tries: u64 = 1_000_000
+        assert mining.solve(mut block, x.c.params, mut tries)
+        let _ = x.c.submit_block(block, x.now)?
+        for step in x.c.take_steps() { if step is .Connected(at) { x.p.block_connected(x.c.read_block(at)?, x.now) } }
+        let _ = x.p.take_removed()
+    }
+}
+
+priv fn World.try_follow(x: World, mut w: Wallet) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    assert w.follow(x.c, x.now, 1000)?
+    w.follow_pool(x.p, x.now)
+    w.check_pool(x.p)
+}
+
+priv fn World.mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, std.sys.Random, secp.Native } { assert (try x.try_mine(count, script)).is_ok() }
+
+priv fn World.follow(x: World, mut w: Wallet) needs { std.sys.Fs, secp.Native } { assert (try x.try_follow(mut w)).is_ok() }
+
+priv fn World.market(x: World) -> Market { Market { floor: x.p.policy.min_relay_rate, relay_rate: x.p.policy.min_relay_rate, long_estimate: .None, is_current: true } }
+
+/// Puts a transaction in the pool, or says why not.
+priv fn World.send(mut x: World, tx: bitcoin.Tx) -> str needs { std.sys.Fs, secp.Native } {
+    match try mempool.accept(mut x.p, mut x.c, tx, x.now) {
+        .Ok(_) => "",
+        .Err(.Refused(r)) => r.explain(),
+        .Err(_) => "error",
+    }
+}
+
+priv fn test_options() -> Options { Options { keypool: 5, fallback_rate: 20_000 } }
+
+priv fn pay(s: [u8], value: i64) -> Payment { Payment { script: s.to_vec(), value, pays_fee: false } }
+
+priv fn why_of(r: Result<Made, WalletError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+priv const TYPES: [descriptor.OutputType; 4] = [.Legacy, .P2shSegwit, .Bech32, .Bech32m]
+
+/// A script of someone else.
+priv const OTHER: [u8; 22] = [0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+priv fn check_payments(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+    let w = Wallet.new("a", "/a", x.c, test_options())
+    w.make_keys(x.now)?
+    for t in TYPES { x.mine(3, w.new_script(t, false)?) }
+    x.mine(100, OTHER)
+    x.follow(mut w)
+    assert w.balance(0, true, false).trusted == 12 * 50 * COIN
+    let sent: i64 = 0
+    let fees: i64 = 0
+    let count: u64 = 0
+    let rates: [i64; 4] = [1000, 3000, 20_000, 60_000]
+    for round in 0..24u64 {
+        let rate = rates[round % 4]
+        let to: Vec<Payment> = [pay(OTHER, 1000 + round.to_i64() * 77_777_777), pay(w.new_script(TYPES[round % 4], false)?, 123_456)]
+        to[0].pays_fee = round % 5 == 0
+        let made = w.create(to, Plan { rate: .Some(rate), force_rate: true }, x.market(), x.p)?
+        assert x.send(made.tx) == ""
+        let vsize = ((made.tx.weight() + 3) / 4).to_i64()
+        assert made.fee >= mempool.fee_at(rate, vsize)
+        assert w.debit(made.tx) - w.credit(made.tx) >= 0
+        w.commit(made.tx, x.now, .None, "", "")
+        x.follow(mut w)
+        for o in made.tx.outputs { if o.script_pubkey == OTHER { sent += o.value } }
+        fees += made.fee
+        count += 1
+        if round % 6 == 5 { x.mine(1, OTHER) }
+    }
+    x.mine(1, OTHER)
+    x.follow(mut w)
+    assert count == 24
+    assert w.balance(0, true, false).trusted == 12 * 50 * COIN - sent - fees
+    // Everything at once, with the fee out of it.
+    let all = w.balance(0, true, false).trusted
+    let last = w.create([Payment { script: OTHER.to_vec(), value: all, pays_fee: true }], Plan { rate: .Some(5000) }, x.market(), x.p)?
+    assert last.change_place is .None
+    assert x.send(last.tx) == ""
+    w.commit(last.tx, x.now, .None, "", "")
+    x.follow(mut w)
+    assert w.balance(0, true, false).trusted == 0
+    assert why_of(try w.create([pay(OTHER, COIN)], Plan {}, x.market(), x.p)) == "Insufficient funds"
+}
+
+test "what the wallet makes gets into the pool and pays the fee that was asked" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let x = open_world()?
+        let done = try check_payments(mut x)
+        x.end()
+        let why = match done {
+            .Ok(_) => "",
+            .Err(e) => e.why.clone(),
+        }
+        assert why == ""
+    }
+}
+
+priv fn check_files(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+    let w = Wallet.new("a", "/wallet.dat", x.c, test_options())
+    w.make_keys(x.now)?
+    x.mine(1, w.new_script(.Bech32, false)?)
+    x.mine(100, w.new_script(.Bech32m, false)?)
+    x.follow(mut w)
+    w.set_label(OTHER, "someone", false)
+    w.save()?
+    let again = Wallet.load("a", "/wallet.dat", .Regtest, test_options())?
+    // Opening it gets ready the addresses that were given.
+    for k in 0..w.slots.len() { let _ = w.top_up(k, .None) }
+    assert again.encode().into_vec() == w.encode().into_vec()
+    assert again.balance(0, true, false).trusted == 50 * COIN
+    assert again.balance(0, true, false).immature == 100 * 50 * COIN
+    assert (try again.create([pay(OTHER, COIN)], Plan {}, x.market(), x.p)).is_ok()
+
+    w.encrypt("open sesame")?
+    assert w.is_locked()
+    assert why_of(try w.create([pay(OTHER, COIN)], Plan {}, x.market(), x.p)) == "Signing transaction failed"
+    w.save()?
+    let secret = w.is_encrypted()
+    assert secret
+    let locked = Wallet.load("a", "/wallet.dat", .Regtest, test_options())?
+    assert locked.is_locked()
+    assert (try locked.unlock("open sesamo")) is .Err(_)
+    // Addresses don't need the keys.
+    let next = locked.new_script(.Bech32, false)?
+    locked.unlock("open sesame")?
+    assert next == w.new_script(.Bech32, false)?
+    assert x.send(locked.create([pay(OTHER, COIN)], Plan {}, x.market(), x.p)?.tx) == ""
+    locked.change_passphrase("open sesame", "other")?
+    locked.lock()
+    assert (try locked.unlock("open sesame")) is .Err(_)
+    locked.unlock("other")?
+
+    // Damage and other formats aren't taken for wallets.
+    let bytes = std.sys.Fs.read("/wallet.dat") catch { _ => fail failed("no file") }
+    bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 1
+    assert (try std.sys.Fs.write("/bad", bytes)).is_ok()
+    assert (try Wallet.load("b", "/bad", .Regtest, test_options())) is .Err(_)
+    assert (try Wallet.load("b", "/wallet.dat", .Signet, test_options())) is .Err(_)
+}
+
+test "a saved wallet comes back the same, and an encrypted one keeps its keys closed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let x = open_world()?
+        let done = try check_files(mut x)
+        x.end()
+        let why = match done {
+            .Ok(_) => "",
+            .Err(e) => e.why.clone(),
+        }
+        assert why == ""
+    }
+}
+
+priv fn check_bump(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+    let w = Wallet.new("a", "/a", x.c, test_options())
+    w.make_keys(x.now)?
+    x.mine(2, w.new_script(.Bech32, false)?)
+    x.mine(100, OTHER)
+    x.follow(mut w)
+    let first = w.create([pay(OTHER, COIN)], Plan { rate: .Some(1000) }, x.market(), x.p)?
+    assert x.send(first.tx) == ""
+    w.commit(first.tx, x.now, .None, "", "")
+    x.follow(mut w)
+    let at = w.find_tx(first.tx.txid()) ?? 0
+    let spent: Vec<bitcoin.TxOut> = []
+    for i in first.tx.inputs { if w.our_output(i.prevout) is .Some(o) { spent.push(o) } }
+    let low = try w.bump(at, Plan { rate: .Some(1000) }, spent, [], .None, true, x.market(), x.p)
+    assert low is .Err(_)
+    let b = w.bump(at, Plan {}, spent, [], .None, true, x.market(), x.p)?
+    assert b.old_fee == first.fee
+    assert b.made.fee > first.fee
+    let errors: Vec<InputError> = []
+    let tx = w.sign(b.made.tx, [], 0, mut errors)
+    assert errors.is_empty()
+    assert x.send(tx) == ""
+    w.commit(tx, x.now, .Some(at), "", "")
+    x.follow(mut w)
+    assert x.p.len() == 1
+    assert !w.txs[at].in_pool
+    assert w.balance(0, true, false).trusted == 100 * COIN - COIN - b.made.fee
+    x.mine(1, OTHER)
+    x.follow(mut w)
+    assert w.txs[at].is_conflicted()
+}
+
+test "a replacement pays more and takes the place of the first in the pool" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let x = open_world()?
+        let done = try check_bump(mut x)
+        x.end()
+        let why = match done {
+            .Ok(_) => "",
+            .Err(e) => e.why.clone(),
+        }
+        assert why == ""
+    }
+}

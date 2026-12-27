@@ -146,7 +146,7 @@ pub fn Transport.incoming(magic: [u8; 4]) -> Transport needs { std.sys.Random, s
 priv fn Transport.make_key(mut t: Transport) needs { std.sys.Random, secp.Native } fails { std.os.Errno } {
     t.secret = random_32()?
     // Random bytes aren't a valid key about once in 2^128 times. Then the connection fails later.
-    if secp.ellswift_create(t.secret, random_32()?, random_32()?) is .Some(key) { t.our_key = key }
+    if secp.ellswift_create(t.secret, random_32()?) is .Some(key) { t.our_key = key }
     let size = std.sys.Random.bytes(2)?
     let len = std.bytes.load_u16_le(size, 0).to_u64() % (MAX_GARBAGE + 1)
     if len > 0 { t.our_garbage.push_bytes(std.sys.Random.bytes(len)?) }

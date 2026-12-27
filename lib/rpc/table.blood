@@ -60,17 +60,90 @@ priv const TABLE: str = """
     Network getpeerinfo
     Network listbanned
     Network ping
+    Rawtransactions analyzepsbt psbt:s
+    Rawtransactions combinepsbt txs:a
+    Rawtransactions combinerawtransaction txs:a
+    Rawtransactions converttopsbt hexstring:s permitsigdata:b? iswitness:b? psbt_version:n?
+    Rawtransactions createpsbt inputs:a outputs:* locktime:n? replaceable:b? version:n? psbt_version:n?
     Rawtransactions createrawtransaction inputs:a outputs:* locktime:n? replaceable:b? version:n?
+    Rawtransactions decodepsbt psbt:s
     Rawtransactions decoderawtransaction hexstring:s iswitness:b?
     Rawtransactions decodescript hexstring:s
+    Rawtransactions descriptorprocesspsbt psbt:s descriptors:a sighashtype:s? bip32derivs:b? finalize:b?
+    Rawtransactions finalizepsbt psbt:s extract:b?
     Rawtransactions getrawtransaction txid:s verbosity|verbose:*? blockhash:s?
+    Rawtransactions joinpsbts txs:a
     Rawtransactions sendrawtransaction hexstring:s maxfeerate:*? maxburnamount:*?
+    Rawtransactions signrawtransactionwithkey hexstring:s privkeys:a prevtxs:a? sighashtype:s?
     Rawtransactions submitpackage package:a maxfeerate:*? maxburnamount:*?
     Rawtransactions testmempoolaccept rawtxs:a maxfeerate:*?
+    Rawtransactions utxoupdatepsbt psbt:s descriptors:a?
+    Util createmultisig nrequired:n keys:a address_type:s?
+    Util deriveaddresses descriptor:s range:*?
     Util estimatesmartfee conf_target:n estimate_mode:s? fee_rate_estimator:s+ verbosity:n+ options:o?
     Util getdescriptorinfo descriptor:s
     Util getindexinfo index_name:s?
+    Util signmessagewithprivkey privkey:s message:s
     Util validateaddress address:s
+    Util verifymessage address:s signature:s message:s
+    Wallet abandontransaction txid:s
+    Wallet abortrescan
+    Wallet addhdkey hdkey:s?
+    Wallet backupwallet destination:s
+    Wallet bumpfee txid:s conf_target:n+ fee_rate:*+ replaceable:b+ estimate_mode:s+ outputs:*+ original_change_index:n+ options:o?
+    Wallet createwallet wallet_name:s disable_private_keys:b? blank:b? passphrase:s? avoid_reuse:b? descriptors:b? load_on_startup:b? external_signer:b?
+    Wallet createwalletdescriptor type:s internal:b+ hdkey:s+ options:o?
+    Wallet derivehdkey path:s private:b+ hdkey:s+ options:o?
+    Wallet encryptwallet passphrase:s
+    Wallet exportwatchonlywallet destination:s
+    Wallet fundrawtransaction hexstring:s add_inputs:b+ include_unsafe:b+ minconf:n+ maxconf:n+ change_type:s+ fee_rate:*+ conf_target:n+ estimate_mode:s+ replaceable:b+ solving_data:o+ max_tx_weight:n+ changeAddress:s+ changePosition:n+ includeWatching:b+ lockUnspents:b+ feeRate:*+ subtractFeeFromOutputs:a+ input_weights:a+ options:o? iswitness:b?
+    Wallet getaddressesbylabel label:s
+    Wallet getaddressinfo address:s
+    Wallet getbalance dummy:s? minconf:n? include_watchonly:b? avoid_reuse:b?
+    Wallet getbalances
+    Wallet gethdkeys active_only:b+ private:b+ options:o?
+    Wallet getnewaddress label:s? address_type:s?
+    Wallet getrawchangeaddress address_type:s?
+    Wallet getreceivedbyaddress address:s minconf:n? include_immature_coinbase:b?
+    Wallet getreceivedbylabel label:s minconf:n? include_immature_coinbase:b?
+    Wallet gettransaction txid:s include_watchonly:b? verbose:b?
+    Wallet getwalletinfo
+    Wallet importdescriptors requests:a
+    Wallet importprunedfunds rawtransaction:s txoutproof:s
+    Wallet keypoolrefill newsize:n?
+    Wallet listaddressgroupings
+    Wallet listdescriptors private:b?
+    Wallet listlabels purpose:s?
+    Wallet listlockunspent
+    Wallet listreceivedbyaddress minconf:n? include_empty:b? include_watchonly:b? address_filter:s? include_immature_coinbase:b?
+    Wallet listreceivedbylabel minconf:n? include_empty:b? include_watchonly:b? include_immature_coinbase:b?
+    Wallet listsinceblock blockhash:s? target_confirmations:n? include_watchonly:b? include_removed:b? include_change:b? label:s?
+    Wallet listtransactions label|dummy:s? count:n? skip:n? include_watchonly:b?
+    Wallet listunspent minconf:n? maxconf:n? addresses:a? include_unsafe:b? minimumAmount:*+ maximumAmount:*+ maximumCount:n+ minimumSumAmount:*+ include_immature_coinbase:b+ query_options:o?
+    Wallet listwalletdir
+    Wallet listwallets
+    Wallet loadwallet filename:s load_on_startup:b?
+    Wallet lockunspent unlock:b transactions:a? persistent:b?
+    Wallet migratewallet wallet_name:s? passphrase:s? load_wallet:b?
+    Wallet psbtbumpfee txid:s conf_target:n+ fee_rate:*+ replaceable:b+ estimate_mode:s+ outputs:*+ original_change_index:n+ psbt_version:n+ options:o?
+    Wallet removeprunedfunds txid:s
+    Wallet rescanblockchain start_height:n? stop_height:n?
+    Wallet restorewallet wallet_name:s backup_file:s load_on_startup:b?
+    Wallet send outputs:* conf_target:n? estimate_mode:s? fee_rate:*? add_inputs:b+ include_unsafe:b+ minconf:n+ maxconf:n+ add_to_wallet:b+ change_address:s+ change_position:n+ change_type:s+ include_watching:b+ inputs:a+ locktime:n+ lock_unspents:b+ psbt:b+ subtract_fee_from_outputs:a+ replaceable:b+ solving_data:o+ max_tx_weight:n+ options:o? version:n?
+    Wallet sendall recipients:a conf_target:n? estimate_mode:s? fee_rate:*? add_to_wallet:b+ include_watching:b+ inputs:a+ locktime:n+ lock_unspents:b+ psbt:b+ send_max:b+ minconf:n+ maxconf:n+ version:n+ replaceable:b+ solving_data:o+ options:o?
+    Wallet sendmany dummy:s? amounts:o minconf:n? comment:s? subtractfeefrom:a? replaceable:b? conf_target:n? estimate_mode:s? fee_rate:*? verbose:b?
+    Wallet sendtoaddress address:s amount:* comment:s? comment_to:s? subtractfeefromamount:b? replaceable:b? conf_target:n? estimate_mode:s? avoid_reuse:b? fee_rate:*? verbose:b?
+    Wallet setlabel address:s label:s
+    Wallet setwalletflag flag:s value:b?
+    Wallet signmessage address:s message:s
+    Wallet signrawtransactionwithwallet hexstring:s prevtxs:a? sighashtype:s?
+    Wallet simulaterawtransaction rawtxs:a include_watchonly:b+ options:o?
+    Wallet unloadwallet wallet_name:s? load_on_startup:b?
+    Wallet walletcreatefundedpsbt inputs:a? outputs:* locktime:n? add_inputs:b+ include_unsafe:b+ minconf:n+ maxconf:n+ change_type:s+ fee_rate:*+ conf_target:n+ estimate_mode:s+ replaceable:b+ solving_data:o+ max_tx_weight:n+ changeAddress:s+ changePosition:n+ includeWatching:b+ lockUnspents:b+ feeRate:*+ subtractFeeFromOutputs:a+ options:o? bip32derivs:b? version:n? psbt_version:n?
+    Wallet walletlock
+    Wallet walletpassphrase passphrase:s timeout:n
+    Wallet walletpassphrasechange oldpassphrase:s newpassphrase:s
+    Wallet walletprocesspsbt psbt:s sign:b? sighashtype:s? bip32derivs:b? finalize:b?
     Hidden addconnection address:s connection_type:s v2transport:b
     Hidden addpeeraddress address:s port:n tried:b?
     Hidden echo arg0:*? arg1:*? arg2:*? arg3:*? arg4:*? arg5:*? arg6:*? arg7:*? arg8:*? arg9:*?

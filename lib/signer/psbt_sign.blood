@@ -1,0 +1,243 @@
+namespace signer
+
+/// Why an input couldn't be signed.
+@derive(Copy, Eq)
+pub enum PsbtProblem {
+    MissingInputs
+    SighashMismatch
+    Incomplete
+    InvalidTx
+}
+
+/// What [[Psbt.sign_input]] couldn't find.
+pub struct Missing {
+    pub keys: Vec<Vec<u8>>
+    pub sigs: Vec<Vec<u8>>
+    pub redeem_script: Vec<u8>
+    pub witness_script: Vec<u8>
+}
+
+/// The job of signing a PSBT. `.None` if it has no lock time that fits every input.
+pub fn Psbt.job(p: Psbt) -> Option<Job> {
+    let tx = p.unsigned()?
+    let spent: Vec<Option<bitcoin.TxOut>> = []
+    for i in p.inputs { spent.push(i.spent()) }
+    .Some(Job.new(tx, spent, script.SIGHASH_DEFAULT))
+}
+
+/// Whether an input has a final script that is right.
+pub fn Psbt.is_signed(p: Psbt, job: Job, k: u64) -> bool needs { secp.Native } {
+    let .Some(o) = p.inputs[k].spent() else { return false }
+    // Some outputs need nothing at all.
+    job.is_solved(k, o.script_pubkey, p.inputs[k].final_sig, p.inputs[k].final_witness)
+}
+
+/// What an input already says about how to spend it.
+pub fn PsbtInput.known(i: PsbtInput) -> Solution {
+    let out = Solution.new()
+    out.sigs = i.sigs.clone()
+    out.origins = i.origins.clone()
+    out.redeem_script = i.redeem_script.clone()
+    out.witness_script = i.witness_script.clone()
+    out.tap_sig = i.tap_sig.clone()
+    out.tap_sigs = i.tap_sigs.clone()
+    out.tap_keys = i.tap_keys.clone()
+    out.tap_leaves = i.tap_leaves.clone()
+    out.tap_internal = i.tap_internal.clone()
+    out.tap_root = i.tap_root.clone()
+    if i.is_final() {
+        out.script_sig = i.final_sig.clone()
+        out.witness = i.final_witness.clone()
+        out.is_complete = true
+    }
+    out
+}
+
+/// Signs an input with what `provider` has, or only adds what it knows. `sighash` must be given to sign with
+/// a type that isn't the usual one. With `finalize`, a complete input gets its final script.
+pub fn Psbt.sign_input(
+    mut p: Psbt,
+    mut job: Job,
+    k: u64,
+    provider: Provider,
+    sighash: Option<u32>,
+    finalize: bool,
+    mut missing: Missing,
+) needs { secp.Native, std.sys.Random } fails { PsbtProblem } {
+    if p.is_signed(job, k) { return }
+    let out = p.inputs[k].known()
+    let .Some(o) = p.inputs[k].spent() else { fail .MissingInputs }
+    // Nobody can tell if this output is the right one, but only signatures with a witness cover its value.
+    let needs_witness = p.inputs[k].full_tx is .None
+    let is_taproot = shape_of(o.script_pubkey) is .Taproot(_)
+    let kind = sighash ?? if is_taproot { 0u32 } else { 1u32 }
+    if p.inputs[k].sighash is .Some(other) { if other != kind { fail .SighashMismatch } }
+    if kind != 0 && (is_taproot || kind != 1) { p.inputs[k].sighash = .Some(kind) }
+    let tap_sigs: Vec<Vec<u8>> = []
+    if !out.tap_sig.is_empty() { tap_sigs.push(out.tap_sig.clone()) }
+    for s in out.tap_sigs { tap_sigs.push(s.sig.clone()) }
+    for sig in tap_sigs { if (kind == 0 && sig.len() != 64) || (kind != 0 && (sig.len() != 65 || sig[64].to_u32() != kind)) { fail .SighashMismatch } }
+    if kind != 0 { for pair in out.sigs { if pair.1[pair.1.len() - 1].to_u32() != kind { fail .SighashMismatch } } }
+
+    job.sighash = kind.to_u8()
+    let is_done = job.solve(k, o.script_pubkey, provider, mut out)
+    if needs_witness && !out.is_witness { fail .Incomplete }
+    if !finalize { out.is_complete = false }
+    if out.is_complete {
+        p.inputs[k].sigs = []
+        p.inputs[k].origins = []
+        p.inputs[k].redeem_script = []
+        p.inputs[k].witness_script = []
+        if !out.script_sig.is_empty() { p.inputs[k].final_sig = out.script_sig.clone() }
+        if !out.witness.is_empty() { p.inputs[k].final_witness = out.witness.clone() }
+    } else {
+        p.inputs[k].sigs = out.sigs.clone()
+        p.inputs[k].origins = out.origins.clone()
+        p.inputs[k].redeem_script = out.redeem_script.clone()
+        p.inputs[k].witness_script = out.witness_script.clone()
+        p.inputs[k].tap_sig = out.tap_sig.clone()
+        p.inputs[k].tap_internal = out.tap_internal.clone()
+        p.inputs[k].tap_root = out.tap_root.clone()
+        for s in out.tap_sigs { place_tap_sig(mut p.inputs[k].tap_sigs, s.clone()) }
+        for l in out.tap_leaves { place_leaf(mut p.inputs[k].tap_leaves, l.clone()) }
+        p.inputs[k].tap_keys = out.tap_keys.clone()
+    }
+    if out.is_witness { p.inputs[k].utxo = .Some(o) }
+    missing = Missing {
+        keys: out.missing_keys
+        sigs: out.missing_sigs
+        redeem_script: out.missing_redeem_script
+        witness_script: out.missing_witness_script
+    }
+    if !is_done { fail .Incomplete }
+}
+
+pub fn Missing.new() -> Missing { Missing { keys: [], sigs: [], redeem_script: [], witness_script: [] } }
+
+/// Adds what `provider` knows about an output.
+pub fn Psbt.update_output(mut p: Psbt, k: u64, provider: Provider) needs { secp.Native, std.sys.Random } {
+    let o = p.outputs[k].output.clone()
+    let out = Solution.new()
+    out.redeem_script = p.outputs[k].redeem_script.clone()
+    out.witness_script = p.outputs[k].witness_script.clone()
+    out.origins = p.outputs[k].origins.clone()
+    out.tap_keys = p.outputs[k].tap_keys.clone()
+    out.tap_internal = p.outputs[k].tap_internal.clone()
+    // As if some transaction spent it.
+    let tx = bitcoin.Tx { version: 2, inputs: [bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL }], outputs: [], lock_time: 0 }
+    let job = Job.new(tx, [.Some(o.clone())], script.SIGHASH_ALL)
+    job.making = .Nothing
+    let _ = job.solve(0, o.script_pubkey, provider, mut out)
+    p.outputs[k].redeem_script = out.redeem_script
+    p.outputs[k].witness_script = out.witness_script
+    p.outputs[k].origins = out.origins
+    p.outputs[k].tap_keys = out.tap_keys
+    p.outputs[k].tap_internal = out.tap_internal
+    if p.outputs[k].tap_tree.is_empty() && shape_of(o.script_pubkey) is .Taproot(key) {
+        if provider.tree_of(key) is .Some(t) { for l in t.leaves { p.outputs[k].tap_tree.push((l.depth, l.version, l.script.clone())) } }
+    }
+}
+
+/// Drops the whole transactions when no signature needs them: if every input is Taproot or later.
+pub fn Psbt.drop_full_txs(mut p: Psbt) {
+    for i in p.inputs {
+        let .Some(o) = i.utxo.clone() else { return }
+        let version = script.witness_version(o.script_pubkey) ?? 0
+        if version == 0 || (i.sighash ?? 0) & 0x80 != 0 { return }
+    }
+    for k in 0..p.inputs.len() { p.inputs[k].full_tx = .None }
+}
+
+/// Makes the final script of every input that has what it takes. Returns whether they all do.
+pub fn Psbt.finalize(mut p: Psbt) -> bool needs { secp.Native, std.sys.Random } {
+    let .Some(job) = p.job() else { return false }
+    let all = true
+    for k in 0..p.inputs.len() {
+        let missing = Missing.new()
+        let kind = p.inputs[k].sighash
+        if (try p.sign_input(mut job, k, Provider.new(), kind, true, mut missing)) is .Err(_) { all = false }
+    }
+    all
+}
+
+/// The transaction with the final scripts.
+pub fn Psbt.extract(p: Psbt) -> Option<bitcoin.Tx> {
+    let tx = p.unsigned()?
+    for k in 0..tx.inputs.len() {
+        tx.inputs[k].script_sig = p.inputs[k].final_sig.clone()
+        tx.inputs[k].witness = p.inputs[k].final_witness.clone()
+    }
+    .Some(tx)
+}
+
+/// What two PSBTs for the same transaction share.
+priv fn Psbt.id(p: Psbt) -> Option<bitcoin.Hash256> {
+    let tx = p.unsigned()?
+    if p.version >= 2 { for k in 0..tx.inputs.len() { tx.inputs[k].sequence = 0 } }
+    .Some(tx.txid())
+}
+
+/// Adds everything that another PSBT for the same transaction has. Returns false if it's for another one.
+pub fn Psbt.merge(mut p: Psbt, other: Psbt) -> bool {
+    let id = p.id()
+    if id is .None || id != other.id() || p.version != other.version { return false }
+    for k in 0..p.inputs.len() { merge_input(mut p.inputs[k], other.inputs[k]) }
+    for k in 0..p.outputs.len() { merge_output(mut p.outputs[k], other.outputs[k]) }
+    p.merge_globals(other)
+    if p.lock_time is .None { p.lock_time = other.lock_time }
+    if p.modifiable is .Some(_) || other.modifiable is .Some(_) {
+        let a = p.modifiable ?? 0
+        let b = other.modifiable ?? 0
+        // One of the bits says that some signature needs its output where it is.
+        p.modifiable = .Some((a & b) | ((a | b) & 4))
+    }
+    true
+}
+
+/// Adds what another PSBT says that isn't about an input or an output. What was here first stays.
+pub fn Psbt.merge_globals(mut p: Psbt, other: Psbt) {
+    for x in other.xpubs {
+        let is_new = true
+        for y in p.xpubs { if x.0 == y.0 { is_new = false } }
+        if is_new { p.xpubs.push(x.clone()) }
+    }
+    for e in other.proprietary { place(mut p.proprietary, e.clone()) }
+    for e in other.unknown { place(mut p.unknown, e.clone()) }
+}
+
+priv fn merge_input(mut i: PsbtInput, o: PsbtInput) {
+    if i.full_tx is .None { i.full_tx = o.full_tx.clone() }
+    if i.utxo is .None { i.utxo = o.utxo.clone() }
+    for pair in o.sigs { place_sig(mut i.sigs, pair.0, pair.1) }
+    for pair in o.origins { place_origin(mut i.origins, pair.0, pair.1) }
+    for e in o.preimages { place(mut i.preimages, e.clone()) }
+    for e in o.musig { place(mut i.musig, e.clone()) }
+    for e in o.proprietary { place(mut i.proprietary, e.clone()) }
+    for e in o.unknown { place(mut i.unknown, e.clone()) }
+    for s in o.tap_sigs { place_tap_sig(mut i.tap_sigs, s.clone()) }
+    for l in o.tap_leaves { place_leaf(mut i.tap_leaves, l.clone()) }
+    for t in o.tap_keys { place_tap_key(mut i.tap_keys, t.clone()) }
+    if i.redeem_script.is_empty() { i.redeem_script = o.redeem_script.clone() }
+    if i.witness_script.is_empty() { i.witness_script = o.witness_script.clone() }
+    if i.final_sig.is_empty() { i.final_sig = o.final_sig.clone() }
+    if i.final_witness.is_empty() { i.final_witness = o.final_witness.clone() }
+    if i.tap_sig.is_empty() { i.tap_sig = o.tap_sig.clone() }
+    if i.tap_internal.is_empty() { i.tap_internal = o.tap_internal.clone() }
+    if i.tap_root.is_empty() { i.tap_root = o.tap_root.clone() }
+    if i.sighash is .None { i.sighash = o.sighash }
+    if i.sequence is .None { i.sequence = o.sequence }
+    if i.time_lock is .None { i.time_lock = o.time_lock }
+    if i.height_lock is .None { i.height_lock = o.height_lock }
+}
+
+priv fn merge_output(mut o: PsbtOutput, other: PsbtOutput) {
+    for pair in other.origins { place_origin(mut o.origins, pair.0, pair.1) }
+    for e in other.musig { place(mut o.musig, e.clone()) }
+    for e in other.proprietary { place(mut o.proprietary, e.clone()) }
+    for e in other.unknown { place(mut o.unknown, e.clone()) }
+    for t in other.tap_keys { place_tap_key(mut o.tap_keys, t.clone()) }
+    if o.redeem_script.is_empty() { o.redeem_script = other.redeem_script.clone() }
+    if o.witness_script.is_empty() { o.witness_script = other.witness_script.clone() }
+    if o.tap_internal.is_empty() { o.tap_internal = other.tap_internal.clone() }
+    if o.tap_tree.is_empty() { o.tap_tree = other.tap_tree.clone() }
+}

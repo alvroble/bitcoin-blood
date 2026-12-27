@@ -1,0 +1,152 @@
+/// What a wallet has to spend.
+namespace rpc
+
+/// Whether to leave out the coins at addresses that were spent from.
+priv fn wants_no_reuse(w: wallet.Wallet, a: Args, k: u64) -> bool fails { Problem } {
+    let on = a.flag_or(k, w.avoids_reuse)?
+    if on && !w.avoids_reuse { fail problem(WALLET_ERROR, "wallet does not have the \"avoid reuse\" feature enabled") }
+    on
+}
+
+priv fn getbalance(w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    if a.has(0) { if a.text(0)? != "*" { fail problem(METHOD_DEPRECATED, "dummy first argument must be excluded or set to \"*\".") } }
+    let min_depth = if a.has(1) { a.int(1)? } else { 0 }
+    amount(w.balance(min_depth, wants_no_reuse(w, a, 3)?, false).trusted)
+}
+
+priv fn getbalances(w: wallet.Wallet) -> Json {
+    let b = w.balance(0, true, true)
+    let mine = Json.object()
+    mine.set("trusted", amount(b.trusted))
+    mine.set("untrusted_pending", amount(b.pending))
+    mine.set("immature", amount(b.immature))
+    mine.set("nonmempool", amount(b.unsent))
+    if w.avoids_reuse { mine.set("used", amount(b.reused)) }
+    let out = Json.object()
+    out.set("mine", mine)
+    add_last_block(mut out, w)
+    out
+}
+
+priv fn lockunspent(mut w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    let frees = as_flag(a.at(0))?
+    let is_kept = a.flag_or(2, false)?
+    if !a.has(1) {
+        if frees {
+            w.locked = []
+            w.is_dirty = true
+        }
+        return flag(true)
+    }
+    let list: Vec<bitcoin.OutPoint> = []
+    for item in as_list(a.at(1))? {
+        if item is .Object(_) {} else { fail wrong_type(item, "object") }
+        check_field(item, "txid", "string", true)?
+        check_field(item, "vout", "number", true)?
+        let txid = as_hash(item.get("txid"), "txid")?
+        let index = as_i32(item.get("vout"))?
+        if index < 0 { fail problem(BAD_PARAMETER, "Invalid parameter, vout cannot be negative") }
+        let at = w.find_tx(txid) ?? fail problem(BAD_PARAMETER, "Invalid parameter, unknown transaction")
+        if index.to_u64() >= w.txs[at].tx.outputs.len() { fail problem(BAD_PARAMETER, "Invalid parameter, vout index out of bounds") }
+        let o = bitcoin.OutPoint { txid, index: index.to_u32() }
+        if w.is_spent(o) { fail problem(BAD_PARAMETER, "Invalid parameter, expected unspent output") }
+        let is_locked = w.is_coin_locked(o)
+        if frees && !is_locked { fail problem(BAD_PARAMETER, "Invalid parameter, expected locked output") }
+        if !frees && is_locked && !is_kept { fail problem(BAD_PARAMETER, "Invalid parameter, output already locked") }
+        list.push(o)
+    }
+    for o in list {
+        w.locked.retain { l => l.0 != o }
+        if !frees { w.locked.push((o, is_kept)) }
+    }
+    w.is_dirty = true
+    flag(true)
+}
+
+priv fn listlockunspent(w: wallet.Wallet) -> Json {
+    let list: Vec<Json> = []
+    for l in w.locked {
+        let one = Json.object()
+        one.set("txid", hash_text(l.0.txid))
+        one.set("vout", uint_of(l.0.index.to_u64()))
+        list.push(one)
+    }
+    .List(list)
+}
+
+priv fn listunspent(w: wallet.Wallet, n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let want = wallet.Wanted { min_depth: if a.has(0) { a.int(0)? } else { 1 }, min_amount: 0, with_unsafe: a.flag_or(3, true)? }
+    if a.has(1) { want.max_depth = a.int(1)? }
+    let only: Vec<Vec<u8>> = []
+    for item in if a.has(2) { as_list(a.at(2))? } else { [] } {
+        let given = as_text(item)?
+        let s = read_wallet_address(w, given, "Invalid Bitcoin address: $given")?
+        if only.contains(s) { fail problem(BAD_PARAMETER, "Invalid parameter, duplicated address: $given") }
+        only.push(s)
+    }
+    let max_count: i64 = 0
+    let max_sum = bitcoin.MAX_MONEY
+    if a.has(4) {
+        let given = a.at(4)
+        check_fields(given, [("minimumAmount", ""), ("maximumAmount", ""), ("minimumSumAmount", ""), ("maximumCount", "number"), ("include_immature_coinbase", "bool")], false)?
+        if !given.get("minimumAmount").is_null() { want.min_amount = as_amount(given.get("minimumAmount"))? }
+        if !given.get("maximumAmount").is_null() { want.max_amount = as_amount(given.get("maximumAmount"))? }
+        if !given.get("minimumSumAmount").is_null() { max_sum = as_amount(given.get("minimumSumAmount"))? }
+        if !given.get("maximumCount").is_null() { max_count = as_int(given.get("maximumCount"))? }
+        if !given.get("include_immature_coinbase").is_null() { want.with_immature = as_flag(given.get("include_immature_coinbase"))? }
+    }
+    let list: Vec<Json> = []
+    let sum: i64 = 0
+    let count: i64 = 0
+    for c in w.coins(n.pool, want) {
+        // These two stop the search, before looking at the addresses.
+        if sum >= max_sum || (max_count > 0 && count >= max_count) { break }
+        sum += c.output.value
+        count += 1
+        let s = c.output.script_pubkey
+        if !only.is_empty() && !only.contains(s) { continue }
+        list.push(describe_coin(w, n, c))
+    }
+    .List(list)
+}
+
+priv fn describe_coin(w: wallet.Wallet, n: p2p.Node, c: wallet.Coin) -> Json needs { secp.Native } {
+    let s = c.output.script_pubkey
+    let one = Json.object()
+    one.set("txid", hash_text(c.outpoint.txid))
+    one.set("vout", uint_of(c.outpoint.index.to_u64()))
+    let p = w.provider(s) ?? signer.Provider.new()
+    if address.address_of(s, w.network) is .Some(name) {
+        one.set("address", text(name))
+        if w.label_of(s) is .Some(l) { one.set("label", text(l.name)) }
+        let shape = signer.shape_of(s)
+        if inner_script(s, p) is .Some(inner) {
+            if shape is .WitnessScriptHash(_) {
+                one.set("witnessScript", hex_text(inner))
+            } else {
+                one.set("redeemScript", hex_text(inner))
+                if signer.shape_of(inner) is .WitnessScriptHash(_) { if inner_script(inner, p) is .Some(deep) { one.set("witnessScript", hex_text(deep)) } }
+            }
+        }
+    }
+    one.set("scriptPubKey", hex_text(s))
+    one.set("amount", amount(c.output.value))
+    one.set("confirmations", int(c.depth))
+    if c.depth == 0 {
+        if n.pool.find(c.outpoint.txid) is .Some(id) {
+            let (count, size, fees) = totals_of(n, n.pool.ancestors([id]))
+            one.set("ancestorcount", uint_of(count))
+            one.set("ancestorsize", int(size))
+            one.set("ancestorfees", int(fees))
+        }
+    }
+    let d = descriptor.infer(s, p, w.network)
+    let is_solvable = d.is_solvable() && c.size is .Some(_)
+    one.set("spendable", flag(true))
+    one.set("solvable", flag(is_solvable))
+    if is_solvable { one.set("desc", text(d.text(.Public, w.network) ?? "")) }
+    one.set("parent_descs", .List(if parent_text(w, s) is .Some(parent) { [text(parent)] } else { [] }))
+    if w.avoids_reuse { one.set("reused", flag(c.is_reused)) }
+    one.set("safe", flag(c.is_safe))
+    one
+}

@@ -1,0 +1,31 @@
+namespace wallet
+
+/// What went wrong, for whoever asked.
+@derive(Copy, Eq)
+pub enum Cause {
+    /// Nothing more precise.
+    Failed
+    /// The parameters don't make sense.
+    BadParameter
+    NotEnough
+    /// There are no new addresses left.
+    NoKeys
+    /// The secret keys are locked.
+    Locked
+    WrongPassphrase
+    /// It's encrypted already, or it isn't and has to be.
+    WrongState
+    BadAddress
+    /// It doesn't know how to spend a coin that it has to use.
+    Unsolvable
+}
+
+pub struct WalletError {
+    pub cause: Cause
+    /// In Bitcoin Core's words.
+    pub why: str
+}
+
+priv fn wrong(cause: Cause, move why: str) -> WalletError { WalletError { cause, why } }
+
+pub const LOCKED: str = "Error: Please enter the wallet passphrase with walletpassphrase first."

@@ -1,0 +1,71 @@
+/// Keeps the secret keys unreadable without the passphrase: scrypt makes a key from it that opens the main
+/// key, which opens the others. AES-GCM seals everything.
+namespace wallet
+
+// 2^15 blocks: about 32 MB and a tenth of a second for each try.
+priv const COST: u8 = 15
+
+@derive(Eq)
+pub struct Crypt {
+    salt: Vec<u8>
+    cost: u8
+    sealed_main: Vec<u8>
+}
+
+priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { WalletError } {
+    let bytes = std.sys.Random.bytes(count) catch { _ => fail wrong(.Failed, "The system has no random numbers") }
+    bytes[0..count].to_vec()
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { WalletError } { to_32(random_bytes(32)?) }
+
+priv fn to_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for k in 0..std.num.min(32, bytes.len()) { out[k] = bytes[k] }
+    out
+}
+
+/// Encrypts with a new nonce, which goes in front.
+priv fn seal(key: [u8; 32], plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { WalletError } {
+    let nonce = random_bytes(12)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    let k = std.crypto.AesGcmKey.new(key) catch { _ => fail wrong(.Failed, "Encryption failed") }
+    if k.rounds() != 14u8 { fail wrong(.Failed, "Encryption failed") }
+    k.seal(nonce, [], plain, mut out) catch { _ => fail wrong(.Failed, "Encryption failed") }
+    k.wipe()
+    out.into_vec()
+}
+
+/// The opposite of [[seal]]. `.None` if the key isn't the right one.
+priv fn unseal(key: [u8; 32], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 28 { return .None }
+    let .Ok(k) = try std.crypto.AesGcmKey.new(key) else { return .None }
+    let out = std.bytes.Bytes.new()
+    let done = try k.open(sealed[0..12], [], sealed[12..sealed.len()], mut out)
+    k.wipe()
+    if done is .Err(_) { return .None }
+    .Some(out.into_vec())
+}
+
+priv fn key_from(passphrase: str, salt: [u8], cost: u8) -> [u8; 32] fails { WalletError } {
+    if cost < 10 || cost > 22 { fail wrong(.Failed, "Encryption failed") }
+    let params = std.crypto.ScryptParams.new(cost, 8, 1) catch { _ => fail wrong(.Failed, "Encryption failed") }
+    // Alone, scrypt takes a text and the same text with zeros at the end as equal.
+    let fixed = std.crypto.sha256(std.bytes.of_str(passphrase))
+    let bytes = std.crypto.scrypt(fixed, salt, params, 32) catch { _ => fail wrong(.Failed, "Encryption failed") }
+    to_32(bytes)
+}
+
+pub fn Crypt.new(passphrase: str, main: [u8; 32]) -> Crypt needs { std.sys.Random } fails { WalletError } {
+    let salt = random_bytes(16)?
+    let key = key_from(passphrase, salt, COST)?
+    Crypt { salt, cost: COST, sealed_main: seal(key, main)? }
+}
+
+/// The main key, if the passphrase is right.
+pub fn Crypt.main_key(c: Crypt, passphrase: str) -> Option<[u8; 32]> fails { WalletError } {
+    let key = key_from(passphrase, c.salt, c.cost)?
+    let main = unseal(key, c.sealed_main)?
+    .Some(to_32(main))
+}

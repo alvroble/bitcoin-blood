@@ -123,6 +123,7 @@ priv fn run_node(
     loop {
         r.server.step(mut n, 250)?
         r.commands.step(mut r.service, mut n, mut r.server)?
+        r.service.tend_wallets(mut n, r.server.now())?
         for event in std.mem.replace(mut n.events, []) { log.say(event) }
         if settings.index_txs && r.service.indexed_tip != .Some(n.chain.tip()) {
             r.service.indexed_height = n.chain.index_txs(INDEX_STEP)?
@@ -183,7 +184,7 @@ priv fn open_commands(settings: Settings, mut s: p2p.Server) -> rpc.Server needs
 
 /// Opens everything that needs the network. The address book comes back if something fails.
 priv fn open_servers(settings: Settings, mut log: Log) -> Running needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
 } fails { Failure } {
     let options = p2p.ServerOptions { listen: settings.listen.clone(), connect: settings.peers.clone(), encrypt: settings.encrypt }
     let served = p2p.Server.open(options, settings.params.magic) catch { e => fail Failure { message: "can't listen for connections: $e" } }
@@ -196,6 +197,9 @@ priv fn open_servers(settings: Settings, mut log: Log) -> Running needs {
             encrypt: settings.encrypt
             deprecated: settings.deprecated.clone()
             index_txs: settings.index_txs
+            wallet_dir: settings.wallet_dir.clone()
+            startup_file: settings.startup_file.clone()
+            wallet: settings.wallet.clone()
         },
     )
     match move try open_commands(settings, mut served) {
@@ -265,7 +269,14 @@ priv fn start(settings: Settings, mut log: Log) needs {
     log.say("started on ${settings.params.network} in $dir: ${progress(n)}")
     load_mempool(mut n, settings, r.server.now(), mut log)
     r.service.is_loaded = true
-    let result = try run_node(mut n, mut r, mut log, settings, book_path, watcher)
+    let refused: Option<str> = .None
+    let result = Result<(), chain.ChainError>.Ok(())
+    match try open_wallets(mut n, mut r, mut log, settings) {
+        .Ok(.None) => { result = try run_node(mut n, mut r, mut log, settings, book_path, watcher) }
+        .Ok(why) => { refused = why }
+        .Err(e) => { result = .Err(e) }
+    }
+    for note in r.service.close_wallets() { log.say(note) }
     let _ = try watcher.close()
     r.commands.close(mut r.server)
     r.server.close()
@@ -283,6 +294,26 @@ priv fn start(settings: Settings, mut log: Log) needs {
         .Ok(_) => log.say("stopped"),
         .Err(e) => fail Failure { message: explain(e, dir) },
     }
+    if refused is .Some(why) { fail Failure { message: "Error: $why" } }
+}
+
+/// Opens the wallets that the settings name, and the ones that should be open from the last time.
+/// Returns why the node can't go on, if it can't.
+priv fn open_wallets(mut n: p2p.Node, mut r: Running, mut log: Log, settings: Settings) -> Option<str> needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, secp.Native
+} fails { chain.ChainError } {
+    if settings.wallet_dir is .None { return .None }
+    let names = settings.wallets.clone()
+    if settings.open_last { for name in r.service.startup_wallets() { if !names.contains(name) { names.push(name.clone()) } } }
+    let done = r.service.open_wallets(mut n, names, r.server.now())?
+    for note in done.notes { log.say(note) }
+    let warnings = done.warnings.clone()
+    if !done.notes.is_empty() { for one in settings.wallet_warnings { warnings.push(one.clone()) } }
+    for one in warnings {
+        log.say("Warning: $one")
+        if !log.to_console { std.sys.Stdio.eprintln("Warning: $one") }
+    }
+    done.error
 }
 
 /// Runs the node and removes the cookie at the end.
@@ -294,6 +325,9 @@ priv fn run(args: [str], home: str) needs {
     std.sys.Fs.make_dir_all(settings.dir) catch { e => fail Failure { message: "can't create ${settings.dir}: $e" } }
     let log = Log { path: "${settings.dir}/debug.log", to_console: settings.to_console }
     for note in settings.notes { log.say(note) }
+    if settings.wallet_dir is .Some(folder) {
+        std.sys.Fs.make_dir_all(folder) catch { e => fail Failure { message: "Error: Specified -walletdir \"$folder\" can't be created: $e" } }
+    }
     let result = try start(settings, mut log)
     if result is .Err(e) { log.say(e.message) }
     if (try std.sys.Fs.remove("${settings.dir}/$COOKIE_FILE")) is .Err(_) {}

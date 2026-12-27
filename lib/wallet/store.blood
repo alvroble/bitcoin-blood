@@ -1,0 +1,286 @@
+/// The wallet's file. It always has everything, and a new one takes the place of the old one at once, so a
+/// power cut leaves one or the other.
+namespace wallet
+
+priv const MAGIC: str = "bitcoin-blood wallet 1\n"
+
+/// Whether there's a file of ours at this path.
+pub fn is_wallet_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return false }
+    bytes.len() > MAGIC.len() && bytes[0..MAGIC.len()] == std.bytes.of_str(MAGIC)
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) { bitcoin.push_sized(mut out, std.bytes.of_str(text)) }
+
+priv fn push_flag(mut out: std.bytes.Bytes, on: bool) { out.push_byte(if on { 1 } else { 0 }) }
+
+priv fn push_ext(mut out: std.bytes.Bytes, k: Option<keys.ExtKey>) {
+    push_flag(mut out, k is .Some(_))
+    let .Some(e) = k else { return }
+    out.push_byte(e.depth)
+    out.push_bytes(e.parent)
+    out.push_u32_le(e.child)
+    out.push_bytes(e.chain_code)
+    bitcoin.push_sized(mut out, e.key)
+}
+
+priv fn push_slot(mut out: std.bytes.Bytes, w: Wallet, s: Slot) needs { secp.Native } {
+    push_text(mut out, id_of(s.desc, w.network))
+    out.push_u64_le(s.created.cast_unsigned())
+    for n in [s.start, s.end, s.next] { out.push_u32_le(n) }
+    match s.active {
+        .Some((t, is_change)) => {
+            push_text(mut out, t.to_text())
+            push_flag(mut out, is_change)
+        }
+        .None => push_text(mut out, ""),
+    }
+    // The secrets of an encrypted wallet never go out as they are, even while it's unlocked.
+    bitcoin.push_sized(mut out, if w.crypt is .Some(_) { s.sealed.clone() } else { write_secrets(s.desc.secrets()) })
+    let list = s.desc.key_list()
+    bitcoin.push_size(mut out, list.len())
+    for k in list {
+        out.push_u32_le(k.index)
+        for one in [k.parent.clone(), k.hardened.clone()] { push_ext(mut out, one) }
+        // While the secrets are there, these are missing. They're the ones that hardened places need.
+        let derived = k.derived.clone()
+        if derived.is_empty() && k.range == descriptor.Range.Hardened {
+            for place in s.start..s.end { if k.at(place) is .Some(known) { derived.push((place, known.key.clone())) } }
+        }
+        bitcoin.push_size(mut out, derived.len())
+        for d in derived {
+            out.push_u32_le(d.0)
+            bitcoin.push_sized(mut out, d.1)
+        }
+    }
+}
+
+priv fn push_tx(mut out: std.bytes.Bytes, t: WalletTx) {
+    bitcoin.push_sized(mut out, t.tx.encode(.Include))
+    match t.state {
+        .Confirmed { height, hash, place } => {
+            out.push_byte(0)
+            out.push_u32_le(height)
+            out.push_bytes(hash.bytes)
+            out.push_u32_le(place)
+        }
+        .Waiting => out.push_byte(1),
+        .Abandoned => out.push_byte(2),
+        .Conflicted { height, hash } => {
+            out.push_byte(3)
+            out.push_u32_le(height)
+            out.push_bytes(hash.bytes)
+        }
+    }
+    for n in [t.received, t.time, t.order] { out.push_u64_le(n.cast_unsigned()) }
+    push_text(mut out, t.comment)
+    push_text(mut out, t.comment_to)
+    // No transaction has an id of only zeros.
+    for h in [t.replaces, t.replaced_by] { out.push_bytes((h ?? bitcoin.Hash256.ZERO).bytes) }
+    bitcoin.push_size(mut out, t.others.len())
+    for other in t.others { bitcoin.push_sized(mut out, other.encode(.Include)) }
+}
+
+/// The bytes of the file.
+pub fn Wallet.encode(w: Wallet) -> std.bytes.Bytes needs { secp.Native } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(MAGIC))
+    push_text(mut out, "${w.network}")
+    for on in [w.is_watch_only, w.is_blank, w.avoids_reuse] { push_flag(mut out, on) }
+    out.push_bytes(w.tip.bytes)
+    out.push_u32_le(w.height)
+    out.push_u64_le(w.order.cast_unsigned())
+    push_flag(mut out, w.crypt is .Some(_))
+    if w.crypt is .Some(c) {
+        out.push_byte(c.cost)
+        bitcoin.push_sized(mut out, c.salt)
+        bitcoin.push_sized(mut out, c.sealed_main)
+    }
+    bitcoin.push_size(mut out, w.slots.len())
+    for s in w.slots { push_slot(mut out, w, s) }
+    bitcoin.push_size(mut out, w.txs.len())
+    for t in w.txs { push_tx(mut out, t) }
+    bitcoin.push_size(mut out, w.labels.len())
+    for l in w.labels {
+        bitcoin.push_sized(mut out, l.script)
+        push_text(mut out, l.name)
+        push_flag(mut out, l.is_ours)
+    }
+    let kept: Vec<bitcoin.OutPoint> = [l.0 for l in w.locked if l.1]
+    bitcoin.push_size(mut out, kept.len())
+    for o in kept {
+        out.push_bytes(o.txid.bytes)
+        out.push_u32_le(o.index)
+    }
+    bitcoin.push_size(mut out, w.spent_from.len())
+    for s in w.spent_from.items() { bitcoin.push_sized(mut out, s) }
+    let sum = std.crypto.sha256(out)
+    out.push_bytes(sum)
+    out
+}
+
+/// Writes a copy of the wallet that only its owner can read.
+pub fn Wallet.write_to(w: Wallet, path: str) needs { std.sys.Fs, secp.Native } fails { WalletError } {
+    let bytes = w.encode()
+    let f = std.sys.AtomicFile.create(path, 0o600) catch { e => fail failed("Can't write $path: $e") }
+    if (try f.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail failed("Can't write $path: $e")
+    }
+    std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Stable) catch { e => fail failed("Can't write $path: $e") }
+}
+
+/// Saves the wallet if something changed.
+pub fn Wallet.save(mut w: Wallet) needs { std.sys.Fs, secp.Native } fails { WalletError } {
+    if !w.is_dirty { return }
+    w.write_to(w.path)?
+    w.is_dirty = false
+}
+
+// Reading.
+
+priv fn read_text(mut d: bitcoin.Decoder) -> str fails { bitcoin.DecodeError } {
+    std.bytes.to_str(d.read_bytes()?) catch { _ => fail bitcoin.DecodeError.UnexpectedEnd }
+}
+
+priv fn read_flag(mut d: bitcoin.Decoder) -> bool fails { bitcoin.DecodeError } { d.read_u8()? != 0 }
+
+priv fn read_i64(mut d: bitcoin.Decoder) -> i64 fails { bitcoin.DecodeError } { d.read_u64()?.cast_signed() }
+
+priv fn read_ext(mut d: bitcoin.Decoder) -> Option<keys.ExtKey> fails { bitcoin.DecodeError } {
+    if !read_flag(mut d)? { return .None }
+    let depth = d.read_u8()?
+    let p = d.read_exact(4)?
+    let child = d.read_u32()?
+    let chain_code = d.read_hash()?.bytes
+    .Some(keys.ExtKey { depth, parent: [p[0], p[1], p[2], p[3]], child, chain_code, key: d.read_bytes()?, secret: .None })
+}
+
+priv fn read_slot(mut d: bitcoin.Decoder, mut w: Wallet) needs { secp.Native } fails { bitcoin.DecodeError, WalletError } {
+    let text = read_text(mut d)?
+    let list = descriptor.parse(text, w.network, false) catch { e => fail failed("Unrecognized descriptor found. Loading wallet ${w.path}: ${e.why}") }
+    let desc = list[0].clone()
+    let created = read_i64(mut d)?
+    let start = d.read_u32()?
+    let end = d.read_u32()?
+    let next = d.read_u32()?
+    let active: Option<(descriptor.OutputType, bool)> = .None
+    let t = read_text(mut d)?
+    if !t.is_empty() {
+        let is_change = read_flag(mut d)?
+        if descriptor.OutputType.parse(t) is .Some(kind) { active = .Some((kind, is_change)) }
+    }
+    let secrets = d.read_bytes()?
+    let saved: Vec<descriptor.KeyExpr> = []
+    let known = desc.key_list()
+    for _ in 0..d.read_size()? {
+        let index = d.read_u32()?
+        let parent = read_ext(mut d)?
+        let hardened = read_ext(mut d)?
+        let derived: Vec<(u32, Vec<u8>)> = []
+        for _ in 0..d.read_size()? {
+            let place = d.read_u32()?
+            derived.push((place, d.read_bytes()?))
+        }
+        for k in known {
+            if k.index != index { continue }
+            let one = k.clone()
+            one.parent = parent.clone()
+            one.hardened = hardened.clone()
+            one.derived = derived.clone()
+            saved.push(one)
+        }
+    }
+    desc.restore(saved)
+    if w.crypt is .None { desc.unlock(read_secrets(secrets) ?? fail failed("The secret keys are damaged")) }
+    w.slots.push(Slot { desc, created, start, end: start, next, active, sealed: if w.crypt is .Some(_) { secrets } else { [] } })
+    w.expand_to(w.slots.len() - 1, end)
+}
+
+priv fn read_tx(mut d: bitcoin.Decoder) -> WalletTx fails { bitcoin.DecodeError } {
+    let tx = bitcoin.Tx.decode(d.read_bytes()?)?
+    let state: State = match d.read_u8()? {
+        0 => {
+            let height = d.read_u32()?
+            let hash = d.read_hash()?
+            State.Confirmed { height, hash, place: d.read_u32()? }
+        }
+        2 => State.Abandoned,
+        3 => {
+            let height = d.read_u32()?
+            State.Conflicted { height, hash: d.read_hash()? }
+        }
+        _ => State.Waiting,
+    }
+    let received = read_i64(mut d)?
+    let time = read_i64(mut d)?
+    let order = read_i64(mut d)?
+    let comment = read_text(mut d)?
+    let comment_to = read_text(mut d)?
+    let before = d.read_hash()?
+    let after = d.read_hash()?
+    let others: Vec<bitcoin.Tx> = []
+    for _ in 0..d.read_size()? { others.push(bitcoin.Tx.decode(d.read_bytes()?)?) }
+    let txid = tx.txid()
+    WalletTx {
+        others
+        tx
+        txid
+        state
+        received
+        time
+        order
+        comment
+        comment_to
+        replaces: if before.is_zero() { .None } else { .Some(before) }
+        replaced_by: if after.is_zero() { .None } else { .Some(after) }
+        in_pool: false
+        pool_conflicts: []
+    }
+}
+
+priv fn read_all(mut d: bitcoin.Decoder, mut w: Wallet) needs { secp.Native } fails { bitcoin.DecodeError, WalletError } {
+    if read_text(mut d)? != "${w.network}" { fail failed("Wallet files should not be reused across chains. Restart bitcoind with -walletcrosschain to override.") }
+    w.is_watch_only = read_flag(mut d)?
+    w.is_blank = read_flag(mut d)?
+    w.avoids_reuse = read_flag(mut d)?
+    w.tip = d.read_hash()?
+    w.height = d.read_u32()?
+    w.order = read_i64(mut d)?
+    if read_flag(mut d)? {
+        let cost = d.read_u8()?
+        let salt = d.read_bytes()?
+        w.crypt = .Some(Crypt { cost, salt, sealed_main: d.read_bytes()? })
+    }
+    for _ in 0..d.read_size()? { read_slot(mut d, mut w)? }
+    for _ in 0..d.read_size()? { w.txs.push(read_tx(mut d)?) }
+    for _ in 0..d.read_size()? {
+        let s = d.read_bytes()?
+        let name = read_text(mut d)?
+        w.labels.push(Label { script: s, name, is_ours: read_flag(mut d)? })
+    }
+    for _ in 0..d.read_size()? {
+        let txid = d.read_hash()?
+        w.locked.push((bitcoin.OutPoint { txid, index: d.read_u32()? }, true))
+    }
+    for _ in 0..d.read_size()? { let _ = w.spent_from.insert(d.read_bytes()?) }
+    d.finish()?
+}
+
+/// Opens a wallet's file.
+pub fn Wallet.load(name: str, path: str, network: bitcoin.Network, options: Options) -> Wallet needs { std.sys.Fs, secp.Native } fails { WalletError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail failed("Can't read $path: $e") }
+    let size = bytes.len()
+    if size < MAGIC.len() + 32 || bytes[0..MAGIC.len()] != std.bytes.of_str(MAGIC) { fail failed("$path isn't a wallet of this node. Bitcoin Core's wallet files can't be opened here.") }
+    if std.crypto.sha256(bytes[0..size - 32]) != bytes[size - 32..size] { fail failed("Error reading $path! The file is damaged.") }
+    let w = empty_wallet(name, path, network, options)
+    let d = bitcoin.Decoder.new(bytes[MAGIC.len()..size - 32])
+    read_all(mut d, mut w) catch {
+        WalletError { cause, why } => fail wrong(cause, why.clone()),
+        _ => fail failed("Error reading $path! The file is damaged."),
+    }
+    w.find_coins()
+    for k in 0..w.slots.len() { w.top_up(k, .None) }
+    w.is_dirty = false
+    w
+}

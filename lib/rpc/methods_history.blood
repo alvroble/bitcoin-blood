@@ -1,0 +1,288 @@
+/// The transactions of a wallet.
+namespace rpc
+
+priv fn find_wallet_tx(w: wallet.Wallet, a: Args) -> u64 fails { Problem } {
+    w.find_tx(a.hash(0, "txid")?) ?? fail problem(BAD_ADDRESS_OR_KEY, "Invalid or non-wallet transaction id")
+}
+
+/// What the wallet knows of a transaction, besides what's in it.
+priv fn add_wallet_tx(mut out: Json, v: Service, w: wallet.Wallet, n: p2p.Node, at: u64) {
+    let t = w.txs[at]
+    let depth = w.depth(at)
+    out.set("confirmations", int(depth))
+    if t.is_coinbase() { out.set("generated", flag(true)) }
+    if t.state is .Confirmed { height, hash, place } {
+        out.set("blockhash", hash_text(hash))
+        out.set("blockheight", uint_of(height.to_u64()))
+        out.set("blockindex", uint_of(place.to_u64()))
+        if n.chain.index.find(hash) is .Some(k) { out.set("blocktime", uint_of(n.chain.index.entries[k.to_u64()].header.time.to_u64())) }
+    } else {
+        out.set("trusted", flag(w.is_trusted(at)))
+    }
+    out.set("txid", hash_text(t.txid))
+    out.set("wtxid", hash_text(t.tx.wtxid()))
+    out.set("alternate_wtxids", .List([hash_text(other.wtxid()) for other in t.others]))
+    out.set("walletconflicts", .List([hash_text(h) for h in w.conflicts(at)]))
+    out.set("mempoolconflicts", .List([hash_text(h) for h in t.pool_conflicts]))
+    out.set("time", int(t.time))
+    out.set("timereceived", int(t.received))
+    if v.options.deprecated.contains("bip125") {
+        let answer = "no"
+        if depth <= 0 {
+            if n.pool.find(t.txid) is .Some(id) {
+                if says_replaceable(n, id) { answer = "yes" }
+            } else {
+                answer = "unknown"
+                for i in t.tx.inputs { if i.sequence < 0xfffffffe { answer = "yes" } }
+            }
+        }
+        out.set("bip125-replaceable", text(answer))
+    }
+    if !t.comment.is_empty() { out.set("comment", text(t.comment)) }
+    if !t.comment_to.is_empty() { out.set("to", text(t.comment_to)) }
+    if t.replaces is .Some(h) { out.set("replaces_txid", hash_text(h)) }
+    if t.replaced_by is .Some(h) { out.set("replaced_by_txid", hash_text(h)) }
+}
+
+/// Reads a block that left the chain. It may not be there, and the node can go on without it.
+priv fn lost_block(c: chain.Chain, at: u32) -> bitcoin.Block needs { std.sys.Fs } fails { Problem } {
+    c.read_block(at) catch { _ => fail problem(INTERNAL_ERROR, "Can't read block from disk") }
+}
+
+/// Which transactions to list and what to tell of them.
+priv struct History {
+    priv label: Option<str> = .None
+    priv min_depth: i64 = 0
+    priv with_change: bool = false
+    priv with_details: bool = true
+}
+
+/// Lists what a transaction sent and what it brought, each output on its own.
+priv fn list_tx(mut list: Vec<Json>, v: Service, w: wallet.Wallet, n: p2p.Node, at: u64, how: History) {
+    let t = w.txs[at]
+    let debit = w.debit(t.tx)
+    let fee = 0 - debit
+    for o in t.tx.outputs { fee += o.value }
+    for is_send in [true, false] {
+        if is_send && (debit == 0 || how.label is .Some(_)) { continue }
+        if !is_send && w.depth(at) < how.min_depth { continue }
+        for k in 0..t.tx.outputs.len() {
+            let o = t.tx.outputs[k]
+            let is_ours = w.is_mine(o.script_pubkey)
+            if debit > 0 && !how.with_change && w.is_change(o.script_pubkey) { continue }
+            if !is_send && !is_ours { continue }
+            let label = w.label_of(o.script_pubkey)
+            if how.label is .Some(wanted) { if (if label is .Some(l) { l.name.clone() } else { "" }) != wanted { continue } }
+            let one = Json.object()
+            if address.address_of(o.script_pubkey, w.network) is .Some(name) { one.set("address", text(name)) }
+            if is_send {
+                one.set("category", text("send"))
+                one.set("amount", amount(0 - o.value))
+            } else {
+                one.set("parent_descs", .List(if parent_text(w, o.script_pubkey) is .Some(parent) { [text(parent)] } else { [] }))
+                let kind = if !t.is_coinbase() {
+                    "receive"
+                } else if w.depth(at) < 1 {
+                    "orphan"
+                } else if w.blocks_to_maturity(at) > 0 {
+                    "immature"
+                } else {
+                    "generate"
+                }
+                one.set("category", text(kind))
+                one.set("amount", amount(o.value))
+            }
+            if label is .Some(l) { one.set("label", text(l.name)) }
+            one.set("vout", uint_of(k))
+            if is_send { one.set("fee", amount(fee)) }
+            if how.with_details { add_wallet_tx(mut one, v, w, n, at) }
+            one.set("abandoned", flag(t.is_abandoned()))
+            list.push(one)
+        }
+    }
+}
+
+priv fn listtransactions(v: Service, w: wallet.Wallet, n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let how = History {}
+    if a.has(0) {
+        if a.text(0)? != "*" {
+            let label = read_label(a.at(0))?
+            if label.is_empty() { fail problem(BAD_PARAMETER, "Label argument must be a valid label name or \"*\".") }
+            how.label = .Some(label)
+        }
+    }
+    let count = if a.has(1) { a.int(1)? } else { 10 }
+    let skip = if a.has(2) { a.int(2)? } else { 0 }
+    if count < 0 { fail problem(BAD_PARAMETER, "Negative count") }
+    if skip < 0 { fail problem(BAD_PARAMETER, "Negative from") }
+    let order: Vec<(i64, u64)> = []
+    for k in 0..w.txs.len() { order.push((w.txs[k].order, k)) }
+    order.sort_by { x, y => y.0.cmp(x.0) }
+    // From the last one back.
+    let list: Vec<Json> = []
+    for o in order {
+        if list.len().to_i64() >= count + skip { break }
+        list_tx(mut list, v, w, n, o.1, how)
+    }
+    let end = std.num.min(list.len(), (skip + count).to_u64())
+    let out: Vec<Json> = []
+    for k in skip.to_u64()..end { out.push(list[k].clone()) }
+    out.reverse()
+    .List(out)
+}
+
+priv fn listsinceblock(v: Service, w: wallet.Wallet, n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let from: Option<u32> = .None
+    if a.has(0) {
+        if !a.text(0)?.is_empty() { from = .Some(n.chain.index.find(a.hash(0, "blockhash")?) ?? fail problem(BAD_ADDRESS_OR_KEY, "Block not found")) }
+    }
+    let target = if a.has(1) { a.int(1)? } else { 1 }
+    if target < 1 { fail problem(BAD_PARAMETER, "Invalid parameter") }
+    let with_removed = a.flag_or(3, true)?
+    let how = History { with_change: a.flag_or(4, false)? }
+    if a.has(5) { how.label = .Some(read_label(a.at(5))?) }
+    // The blocks after `from` that aren't in the best chain any more.
+    let removed: Vec<Json> = []
+    let depth: i64 = -1
+    if from is .Some(start) {
+        let at = start
+        let gone = how.clone()
+        gone.min_depth = -100_000_000
+        while !n.chain.is_active(at) {
+            if with_removed {
+                for tx in lost_block(n.chain, at)?.txs { if w.find_tx(tx.txid()) is .Some(k) { list_tx(mut removed, v, w, n, k, gone) } }
+            }
+            at = n.chain.index.ancestor(at, n.chain.index.entries[at.to_u64()].height - 1)
+        }
+        depth = w.height.to_i64() + 1 - n.chain.index.entries[at.to_u64()].height.to_i64()
+    }
+    let list: Vec<Json> = []
+    for k in 0..w.txs.len() {
+        let d = w.depth(k)
+        if depth == -1 || (if d < 0 { 0 - d } else { d }) < depth { list_tx(mut list, v, w, n, k, how) }
+    }
+    let out = Json.object()
+    out.set("transactions", .List(list))
+    if with_removed { out.set("removed", .List(removed)) }
+    let last = w.height + 1 - std.num.min(target, w.height.to_i64() + 1).to_u32()
+    out.set("lastblock", hash_text(n.chain.index.entries[n.chain.at_height(last).to_u64()].hash))
+    out
+}
+
+priv fn gettransaction(v: Service, w: wallet.Wallet, n: p2p.Node, a: Args) -> Json needs { secp.Native } fails { Problem } {
+    let at = find_wallet_tx(w, a)?
+    let t = w.txs[at]
+    let is_from_us = w.is_from_us(t.tx)
+    let debit = w.debit(t.tx)
+    let fee: i64 = 0
+    if is_from_us {
+        for o in t.tx.outputs { fee += o.value }
+        fee -= debit
+    }
+    let out = Json.object()
+    out.set("amount", amount(w.credit(t.tx) - debit - fee))
+    if is_from_us { out.set("fee", amount(fee)) }
+    add_wallet_tx(mut out, v, w, n, at)
+    let details: Vec<Json> = []
+    list_tx(mut details, v, w, n, at, History { with_details: false })
+    out.set("details", .List(details))
+    out.set("hex", hex_text(t.tx.encode(.Include)))
+    if a.flag_or(2, false)? {
+        let decoded = Json.object()
+        describe_tx(t.tx, TxView { network: w.network, with_hex: false }, mut decoded)
+        if decoded.get("vout") is .List(items) {
+            let marked: Vec<Json> = []
+            for k in 0..items.len() {
+                let one = items[k].clone()
+                if w.is_change(t.tx.outputs[k].script_pubkey) { one.set("ischange", flag(true)) }
+                marked.push(one)
+            }
+            decoded.set("vout", .List(marked))
+        }
+        out.set("decoded", decoded)
+    }
+    add_last_block(mut out, w)
+    out
+}
+
+priv fn rescan(mut w: wallet.Wallet, n: p2p.Node, from: u32, to: u32, now: p2p.Now) needs { std.sys.Fs, secp.Native } fails { Problem } {
+    w.rescan(n.chain, from, to, now.wall) catch { e => fail .Chain(e) }
+    w.rescan_pool(n.pool, now.wall)
+}
+
+priv fn rescanblockchain(mut w: wallet.Wallet, n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    need_keys(w)?
+    let start = if a.has(0) { a.int(0)? } else { 0 }
+    if start < 0 || start > w.height.to_i64() { fail problem(BAD_PARAMETER, "Invalid start_height") }
+    let stop = w.height.to_i64()
+    if a.has(1) {
+        stop = a.int(1)?
+        if stop < 0 || stop > w.height.to_i64() { fail problem(BAD_PARAMETER, "Invalid stop_height") }
+        if stop < start { fail problem(BAD_PARAMETER, "stop_height must be greater than start_height") }
+    }
+    rescan(mut w, n, start.to_u32(), stop.to_u32(), now)?
+    let out = Json.object()
+    out.set("start_height", int(start))
+    out.set("stop_height", int(stop))
+    out
+}
+
+/// What some transactions would do to the balance.
+priv fn simulaterawtransaction(mut n: p2p.Node, w: wallet.Wallet, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    if a.has(1) { check_fields(a.at(1), [("include_watchonly", "bool")], false)? }
+    let change: i64 = 0
+    let new: Map<bitcoin.OutPoint, i64> = Map.new()
+    let spent: Set<bitcoin.OutPoint> = Set.new()
+    for item in as_list(a.at(0))? {
+        let tx = read_new_tx(as_text(item)?, .None) ?? fail problem(BAD_ENCODING, "Transaction hex string decoding failure.")
+        for i in tx.inputs {
+            if spent.contains(i.prevout) { fail problem(BAD_PARAMETER, "Transaction(s) are spending the same output more than once") }
+            if new.get_cloned(i.prevout) is .Some(value) {
+                change -= value
+            } else {
+                if find_output(mut n, i.prevout)? is .None || n.pool.spender(i.prevout) is .Some(_) {
+                    fail problem(BAD_PARAMETER, "One or more transaction inputs are missing or have been spent already")
+                }
+                if w.our_output(i.prevout) is .Some(o) { change -= o.value }
+            }
+            let _ = spent.insert(i.prevout)
+        }
+        let txid = tx.txid()
+        for k in 0..tx.outputs.len() {
+            let value = if w.is_mine(tx.outputs[k].script_pubkey) { tx.outputs[k].value } else { 0 }
+            change += value
+            new.insert(bitcoin.OutPoint { txid, index: k.to_u32() }, value)
+        }
+    }
+    let out = Json.object()
+    out.set("balance_change", amount(change))
+    out
+}
+
+/// Adds a transaction that someone proves to be in a block, for a wallet that can't look for it.
+priv fn importprunedfunds(mut w: wallet.Wallet, n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { secp.Native } fails { Problem } {
+    let tx = read_tx_or_fail(a.at(0))?
+    let given = as_bytes(a.at(1), "proof")?
+    let shown = proven(given) catch { _ => fail problem(BAD_ENCODING, "SpanReader::read(): end of data: iostream error") }
+    let .Some(found) = shown else { fail problem(BAD_ADDRESS_OR_KEY, "Something wrong with merkleblock") }
+    let at = n.chain.index.find(found.0.hash()) ?? fail problem(BAD_ADDRESS_OR_KEY, "Block not found in chain")
+    if !n.chain.is_active(at) { fail problem(BAD_ADDRESS_OR_KEY, "Block not found in chain") }
+    let place: Option<u32> = .None
+    for f in found.1 { if f.0 == tx.txid() { place = .Some(f.1) } }
+    let .Some(k) = place else { fail problem(BAD_ADDRESS_OR_KEY, "Transaction given doesn't exist in proof") }
+    let e = n.chain.index.entries[at.to_u64()]
+    let is_ours = false
+    for o in tx.outputs { if w.is_mine(o.script_pubkey) { is_ours = true } }
+    if !is_ours { fail problem(BAD_ADDRESS_OR_KEY, "No addresses in wallet correspond to included transaction") }
+    let _ = w.add_tx(tx, .Confirmed { height: e.height, hash: e.hash, place: k }, now.wall, .Some(e.header.time.to_i64()), true)
+    .Null
+}
+
+priv fn removeprunedfunds(v: Service, mut w: wallet.Wallet, a: Args) -> Json fails { Problem } {
+    if !v.options.deprecated.contains("removeprunedfunds") {
+        fail problem(METHOD_DEPRECATED, "DEPRECATION WARNING: This feature will be removed in the next major release. Start bitcoind with the `-deprecatedrpc=removeprunedfunds` option in order to use this.")
+    }
+    let txid = a.hash(0, "txid")?
+    w.forget(w.find_tx(txid) ?? fail problem(WALLET_ERROR, "Transaction $txid does not belong to this wallet"))
+    .Null
+}
