@@ -1,0 +1,60 @@
+namespace verdict
+
+/// Reads the outputs that a transaction spends, each as `AMOUNT:SCRIPT` and a comma.
+priv fn read_outputs(text: str) -> Vec<bitcoin.TxOut> fails { std.Malformed, std.Overflow } {
+    let out: Vec<bitcoin.TxOut> = []
+    for item in text.split(",") {
+        if item.is_empty() { continue }
+        let sides = item.split(":")
+        out.push(bitcoin.TxOut { value: sides[0].parse_i64()?, script_pubkey: std.enc.hex_decode_vec(sides[1])? })
+    }
+    out
+}
+
+/// What a transaction is, if `row` only has that, or whether one of its inputs can spend its output.
+priv fn verdict_of(row: [str]) -> str needs { secp.Native } fails { std.Malformed, std.Overflow } {
+    let decoded = try bitcoin.Tx.decode(std.enc.hex_decode_vec(row[0])?)
+    let .Ok(tx) = decoded else { return "undecodable" }
+    if row.len() == 1 {
+        let sigops: u64 = 0
+        for i in tx.inputs { sigops += bitcoin.legacy_sigops(i.script_sig) }
+        for o in tx.outputs { sigops += bitcoin.legacy_sigops(o.script_pubkey) }
+        let why = match try bitcoin.check_tx(tx) {
+            .Ok(_) => "ok",
+            .Err(e) => e.reason(),
+        }
+        return "${tx.txid()} ${tx.wtxid()} ${tx.weight()} $sigops $why"
+    }
+    let input = row[1].parse_u64()?
+    let flags = script.Flags { bits: row[2].parse_u64()?.to_u32() }
+    let spent = read_outputs(row[3])?
+    let sigops = script.witness_sigops(tx, input, spent[input].script_pubkey)
+    let data = script.TxData.new(tx, spent)
+    let why = match try script.verify_input(tx, data, input, flags) {
+        .Ok(_) => "OK",
+        .Err(e) => e.reason(),
+    }
+    "$why $sigops"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { secp.Native } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: verdict FILE")
+            return 2
+        }
+        let read: Option<str> = try std.sys.Fs.read_text(args[0])
+        let .Some(text) = read else {
+            std.sys.Stdio.eprintln("can't read ${args[0]}")
+            return 1
+        }
+        let out = ""
+        for line in text.lines() {
+            out.push(verdict_of(line.split("\t")) catch { _ => "bad line" })
+            out.push("\n")
+        }
+        if (try std.sys.Stdio.write_out(out)) is .Err(_) { return 1 }
+        0
+    }
+}

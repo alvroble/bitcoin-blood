@@ -141,7 +141,7 @@ priv fn parent_text(w: wallet.Wallet, s: [u8]) -> Option<str> {
 }
 
 priv fn getaddressinfo(w: wallet.Wallet, a: Args) -> Json needs { secp.Native } fails { Problem } {
-    let s = read_wallet_address(w, a.text(0)?, "Invalid or unsupported Segwit (Bech32) or Base58 encoding.")?
+    let s = read_wallet_address(w, a.text(0)?, address.why_not_address(a.text(0)?, w.network))?
     let out = Json.object()
     out.set("address", text(show_address(w, s)))
     out.set("scriptPubKey", hex_text(s))

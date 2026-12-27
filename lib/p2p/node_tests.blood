@@ -60,7 +60,7 @@ priv fn headers_of(blocks: [bitcoin.Block]) -> Vec<bitcoin.BlockHeader> {
 /// A little after the time of the last block that the tests mine, so that nothing looks old.
 priv fn at(ms: i64) -> Now { Now { wall: genesis().time.to_i64() + 10_000, ms } }
 
-priv fn open_node(name: str, min_work: uint.U256) -> Node needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn open_node(name: str, min_work: uint.U256) -> Node needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let params = bitcoin.Params.of(.Regtest)
     params.min_chain_work = min_work
     let c = chain.Chain.open("/$name", params, chain.Options {})?
@@ -117,7 +117,7 @@ priv fn hear(mut n: Node) -> Said {
 }
 
 /// Moves messages between two nodes, each of which knows the other as `id`, until both are quiet.
-priv fn talk(mut a: Node, mut b: Node, id: u64, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn talk(mut a: Node, mut b: Node, id: u64, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let quiet: u64 = 0
     while quiet < 2 {
         quiet += 1
@@ -152,7 +152,7 @@ priv fn give_headers(mut n: Node, id: u64, headers: [bitcoin.BlockHeader], now: 
     n.receive(id, Envelope { command: "headers", payload: encode_headers(headers) }, now)?
 }
 
-priv fn give_block(mut n: Node, id: u64, block: bitcoin.Block, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn give_block(mut n: Node, id: u64, block: bitcoin.Block, now: Now) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     n.receive(id, Envelope { command: "block", payload: block.encode(.Include) }, now)?
     while n.has_work { n.connect_blocks(100, now)? }
 }
@@ -165,7 +165,7 @@ priv fn work_of_blocks(count: u32) -> uint.U256 {
 
 priv fn check(mut bad: Vec<str>, ok: bool, what: str) { if !ok { bad.push(what.clone()) } }
 
-priv fn follows(mut a: Node, mut b: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn follows(mut a: Node, mut b: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let bad: Vec<str> = []
     let blocks = mine_chain(genesis(), 0, 60, 1)
     greet(mut a, 9, .Inbound, at(0))?
@@ -207,7 +207,7 @@ priv fn follows(mut a: Node, mut b: Node) -> Vec<str> needs { std.sys.Fs, std.sy
 }
 
 test "a node gets the chain from another, follows it and reorganizes with it" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let a = open_node("a", uint.U256.ZERO)?
         let opened = try open_node("b", uint.U256.ZERO)
         let .Ok(b) = move opened else {
@@ -285,7 +285,7 @@ priv fn long_headers(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random
 }
 
 test "headers are only stored once their chain is known to have enough work" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", work_of_blocks(8500))?
         let bad = try long_headers(mut n)
         n.abandon()
@@ -293,7 +293,7 @@ test "headers are only stored once their chain is known to have enough work" {
     }
 }
 
-priv fn broken_data(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn broken_data(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let bad: Vec<str> = []
     let good = mine_chain(genesis(), 0, 5, 1)
     let kinds = ["loose headers", "no work", "greedy block", "changed block", "too many headers"]
@@ -332,7 +332,7 @@ priv fn broken_data(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random,
 }
 
 test "peers with broken headers or blocks are dropped, and the good chain goes on" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", uint.U256.ZERO)?
         let bad = try broken_data(mut n)
         n.abandon()
@@ -340,7 +340,7 @@ test "peers with broken headers or blocks are dropped, and the good chain goes o
     }
 }
 
-priv fn slow_peer(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn slow_peer(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let bad: Vec<str> = []
     let blocks = mine_chain(genesis(), 0, 1200, 1)
     let headers = headers_of(blocks)
@@ -374,7 +374,7 @@ priv fn slow_peer(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, s
 }
 
 test "a peer that holds up the download loses its place" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", uint.U256.ZERO)?
         let bad = try slow_peer(mut n)
         n.abandon()
@@ -398,7 +398,7 @@ priv fn silent_peers(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random
 }
 
 test "silent peers are dropped in time" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", uint.U256.ZERO)?
         let bad = try silent_peers(mut n)
         n.abandon()
@@ -425,7 +425,7 @@ priv fn flood(mut n: Node) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.
 }
 
 test "a flood of connections can't push everyone out" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", uint.U256.ZERO)?
         let bad = try flood(mut n)
         n.abandon()
@@ -456,7 +456,7 @@ priv fn dials(mut n: Node) -> Vec<str> {
 }
 
 test "outgoing connections go to different networks" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let n = open_node("n", uint.U256.ZERO)?
         let bad = dials(mut n)
         n.abandon()

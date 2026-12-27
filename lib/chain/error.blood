@@ -34,6 +34,8 @@ pub enum ChainError {
     Io
     /// What's on disk isn't what this program wrote.
     Corrupt
+    /// It needs an old block that was deleted to save space.
+    Pruned
     /// Another process has the chain open.
     Locked
     /// The directory holds another network's chain.

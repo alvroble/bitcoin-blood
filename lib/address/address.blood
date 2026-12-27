@@ -52,3 +52,11 @@ pub fn script_of(address: str, network: bitcoin.Network) -> Option<Vec<u8>> {
     script.push(0x87)
     .Some(script)
 }
+
+/// Why a text isn't an address of this network, in Bitcoin Core's words.
+pub fn why_not_address(address: str, network: bitcoin.Network) -> str {
+    let raw = base58check_decode(address) ?? return "Invalid or unsupported Segwit (Bech32) or Base58 encoding."
+    let versions = versions_of(network)
+    if raw.len() > 0 && (raw[0] == versions.0 || raw[0] == versions.1) { return "Invalid length for Base58 address (P2PKH or P2SH)" }
+    "Invalid or unsupported Base58-encoded address."
+}

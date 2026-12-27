@@ -27,11 +27,14 @@ pub struct Entry {
     pub tx_count: u32 = 0
     /// This block or one before it breaks a rule.
     pub failed: bool = false
-    /// This block and every one before it have data.
+    /// The data of this block and of every one before it has arrived, though some may have been deleted since.
     pub linked: bool = false
     /// Which block became ready first, to choose between equal chains.
     pub order: u64 = 0
 }
+
+/// Whether the block's data arrived and was deleted later to save space.
+pub fn Entry.is_pruned(e: Entry) -> bool { e.data is .None && e.tx_count > 0 }
 
 /// Every known header, as a tree. A block's position never changes while the program runs, and it's
 /// always higher than its parent's.

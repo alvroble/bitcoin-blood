@@ -11,6 +11,12 @@ priv const USAGE: str = """
       -conf=FILE             read this file instead of DIR/bitcoin.conf
       -printtoconsole=0      write the log to debug.log only
       -dbcache=MIB           memory for unspent outputs (default: 256)
+      -prune=MIB             delete the oldest blocks when all of them take more than this, at least 550; 1 only
+                             deletes them with the command pruneblockchain
+      -reindex=1             make everything again from the stored blocks, if the files are damaged
+      -reindex-chainstate=1  make only the list of unspent outputs again
+      -par=N                 threads that check scripts (default: 0, one in each core)
+      -assumevalid=HASH      don't check the scripts of the blocks before this one, or 0 to check them all
       -minimumchainwork=HEX  ignore chains with less work than this
       -maxtipage=SECONDS     how old the last block can be before we're catching up (default: 86400)
       -stopatheight=N        stop at this height
@@ -20,6 +26,7 @@ priv const USAGE: str = """
       -listen=0              don't accept connections
       -bind=ADDRESS          accept connections here instead of everywhere; can be repeated
       -port=N                the port to accept connections on
+      -networkactive=0       no connections until the command setnetworkactive allows them
       -v2transport=0         don't encrypt connections (BIP324)
       -whitelist=ADDRESS     never drop these peers; can be repeated, and can end in /BITS
       -uacomment=TEXT        add this to the name that others see; can be repeated
@@ -59,6 +66,8 @@ priv const USAGE: str = """
       -walletrbf=0           don't say that transactions can be replaced
       -avoidpartialspends=1  spend all the coins of an address together
       -walletrejectlongchains=0  allow chains of transactions that the pool may not take
+      -limitancestorcount=N, -limitdescendantcount=N   avoid spending coins with this many
+                             unconfirmed relatives (default: 25)
       -walletbroadcast=0     don't send the transactions that the wallets make
 
       -blockmaxweight=N      the most weight of the blocks that we make (default: 4000000)
@@ -72,7 +81,7 @@ priv const USAGE: str = """
 /// The fees that are worth a warning, in satoshis for each 1000 bytes.
 priv const HIGH_FEE: i64 = 1_000_000
 
-priv const IGNORED: str = " asmap assumevalid blockfilterindex blockreconstructionextratxn blocksdir capturemessages checkaddrman checkblockindex checkblocks checklevel checkmempool coinstatsindex daemon debug debugexclude debuglogfile discover dns dnsseed externalip fastprune prevoutfetchthreads printpriority fixedseeds forcednsseed help-debug i2pacceptincoming inboundrelaypercent limitancestorcount limitancestorsize limitdescendantcount limitdescendantsize listenonion logips loglevel logratelimit logsourcelocations logthreadnames logtimemicros logtimestamps maxreceivebuffer maxsendbuffer maxuploadtarget natpmp networkactive par peerblockfilters peerbloomfilters pid rest rpcallowip rpcdoccheck shrinkdebugfile timeout txospenderindex txreconciliation unsafesqlitesync upnp walletcrosschain "
+priv const IGNORED: str = " asmap blockfilterindex blockreconstructionextratxn blocksdir capturemessages checkaddrman checkblockindex checkblocks checklevel checkmempool coinstatsindex daemon debug debugexclude debuglogfile discover dns dnsseed externalip prevoutfetchthreads printpriority fixedseeds forcednsseed help-debug i2pacceptincoming inboundrelaypercent limitancestorsize limitdescendantsize listenonion logips loglevel logratelimit logsourcelocations logthreadnames logtimemicros logtimestamps maxreceivebuffer maxsendbuffer maxuploadtarget natpmp peerblockfilters peerbloomfilters pid rest rpcallowip rpcdoccheck shrinkdebugfile timeout txospenderindex txreconciliation unsafesqlitesync upnp walletcrosschain "
 
 /// What the command line and the file ask for.
 pub struct Settings {
@@ -82,6 +91,7 @@ pub struct Settings {
     /// Nodes to stay connected to.
     pub peers: Vec<p2p.Address>
     pub find_peers: bool
+    pub is_online: bool
     pub listen: Vec<p2p.Address>
     pub trusted: Vec<p2p.Trust>
     /// How long a new peer has to introduce itself, in milliseconds.
@@ -89,6 +99,10 @@ pub struct Settings {
     pub user_agent: str
     pub encrypt: bool
     pub cache_limit: u64
+    pub threads: u64
+    pub prune_target: u64
+    pub block_file_limit: u32
+    pub reindex: Reindex
     pub relay_txs: bool
     pub max_mempool: u64
     pub keep_mempool: bool
@@ -118,6 +132,33 @@ pub struct Settings {
     pub wallet_warnings: Vec<str>
     /// What to say in the log about the options.
     pub notes: Vec<str>
+}
+
+/// What to make again before starting.
+pub enum Reindex {
+    Nothing
+    /// The list of unspent outputs.
+    Coins
+    All
+}
+
+priv const MIB: i64 = 1024 * 1024
+priv const MAX_PRUNE: i64 = 1 << 30
+
+/// How many bytes the blocks can take.
+priv fn read_prune(g: config.Given) -> u64 fails { Failure } {
+    let .Some(value) = g.find("prune") else { return 0 }
+    let size = value.parse_i64() catch { _ => fail Failure { message: "-prune needs a number, not '$value'" } }
+    if size < 0 { fail Failure { message: "Error: Prune cannot be configured with a negative value." } }
+    if size == 0 { return 0 }
+    if switch_of(g, "txindex", false)? { fail Failure { message: "Error: Prune mode is incompatible with -txindex." } }
+    if switch_of(g, "reindex-chainstate", false)? && !switch_of(g, "reindex", false)? {
+        fail Failure { message: "Error: Prune mode is incompatible with -reindex-chainstate. Use full -reindex instead." }
+    }
+    if size == 1 { return chain.PRUNE_BY_HAND }
+    if size < 550 { fail Failure { message: "Error: Prune configured below the minimum of 550 MiB.  Please use a higher number." } }
+    if size > MAX_PRUNE { fail Failure { message: "-prune can't be over $MAX_PRUNE" } }
+    (size * MIB).to_u64()
 }
 
 priv fn whole(name: str, value: str, max: u64) -> u64 fails { Failure } {
@@ -169,6 +210,7 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
     let params = bitcoin.Params.of(network)
     let is_test = network != bitcoin.Network.Mainnet
     if g.find("minimumchainwork") is .Some(value) { params.min_chain_work = read_work(value)? }
+    if g.find("assumevalid") is .Some(value) { params.assumed_valid = read_hash("assumevalid", value)? }
     for value in g.all("vbparams") { set_signal(mut params, value)? }
     for value in g.all("testactivationheight") { set_height(mut params, value)? }
     for value in g.all("test") { if value == "bip94" { params.bip94 = true } }
@@ -280,7 +322,9 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
         users.push(rpc.User.parse(line) ?? fail Failure { message: "Error: Unable to start HTTP server. See debug log for details." })
     }
     if g.find("rpcpassword") is .Some(password) { users.push(.Plain { name: g.find("rpcuser") ?? "", password }) }
-    if (g.find("prune") ?? "0") != "0" { fail Failure { message: "Error: -prune isn't supported" } }
+    let prune_target = read_prune(g)?
+    let is_small = switch_of(g, "fastprune", false)?
+    if is_small { params.prune_after = 100 }
     let time = number_of(g, "mocktime", 0, 0xffffffff)?.to_i64()
     let wallet_options = read_wallet_options(g, policy)?
     Settings {
@@ -289,6 +333,7 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
         deprecated: g.all("deprecatedrpc")
         index_txs: switch_of(g, "txindex", false)?
         max_inbound: std.num.max(number_of(g, "maxconnections", 125, 1 << 20)?, 11) - 11
+        is_online: switch_of(g, "networkactive", true)?
         find_peers: connect.is_empty() && network != bitcoin.Network.Regtest
         params
         dir: "$base/$folder"
@@ -299,6 +344,10 @@ priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network
         handshake_time: number_of(g, "peertimeout", 60, 1 << 30)?.to_i64() * 1000
         user_agent: "$agent/"
         encrypt: switch_of(g, "v2transport", true)?
+        prune_target
+        block_file_limit: if is_small { 0x10000 } else { chain.FILE_LIMIT }
+        reindex: if switch_of(g, "reindex", false)? { .All } else if switch_of(g, "reindex-chainstate", false)? { .Coins } else { .Nothing }
+        threads: number_of(g, "par", 0, 1024)?
         cache_limit: number_of(g, "dbcache", 256, 1 << 20)? * 1024 * 1024
         relay_txs: !switch_of(g, "blocksonly", false)?
         max_mempool: max_mempool * 1_000_000
@@ -356,6 +405,8 @@ priv fn read_wallet_options(g: config.Given, policy: mempool.Policy) -> wallet.O
     }
     // -1 never groups.
     o.max_group_extra = if g.find("maxapsfee") == .Some("-1") { -1 } else { rate_of(g, "maxapsfee", o.max_group_extra)? }
+    o.max_ancestors = std.num.max(number_of(g, "limitancestorcount", o.max_ancestors, 1 << 20)?, 1)
+    o.max_descendants = std.num.max(number_of(g, "limitdescendantcount", o.max_descendants, 1 << 20)?, 1)
     o.target = number_of(g, "txconfirmtarget", o.target, 1008)?
     o.spend_unconfirmed = switch_of(g, "spendzeroconfchange", o.spend_unconfirmed)?
     o.replaceable = switch_of(g, "walletrbf", o.replaceable)?
@@ -387,7 +438,8 @@ priv fn set_height(mut params: bitcoin.Params, value: str) fails { Failure } {
     if params.network != bitcoin.Network.Regtest { fail Failure { message: "-testactivationheight is only for regtest" } }
     let parts = value.split("@")
     if parts.len() != 2 { fail Failure { message: "Error: Invalid format ($value) for -testactivationheight=name@height." } }
-    let height = whole("testactivationheight", parts[1], 0x7fffffff)?.to_u32()
+    let bad_height = Failure { message: "Error: Invalid height value ($value) for -testactivationheight=name@height." }
+    let height = (whole("testactivationheight", parts[1], 0x7ffffffe) catch { _ => fail bad_height }).to_u32()
     match parts[0] {
         "bip34" => { params.bip34_height = height }
         "dersig" => { params.bip66_height = height }
@@ -419,15 +471,21 @@ priv fn set_signal(mut params: bitcoin.Params, value: str) fails { Failure } {
 }
 
 priv fn read_work(value: str) -> uint.U256 fails { Failure } {
+    let hash = read_hash("minimumchainwork", value) catch { _ => fail Failure { message: "Error: Invalid minimum work specified ($value), must be up to 64 hex digits" } }
+    hash.to_number()
+}
+
+/// Reads a hash that can come without its first zeros.
+priv fn read_hash(name: str, value: str) -> bitcoin.Hash256 fails { Failure } {
     let digits = value.replace("0x", "")
-    if digits.len() > 64 { fail Failure { message: "Error: Invalid minimum work specified ($value), must be up to 64 hex digits" } }
+    let bad = "Error: Invalid -$name hash specified ($value), must be up to 64 hex digits"
+    if digits.len() > 64 { fail Failure { message: bad } }
     let padded = ""
     for _ in digits.len()..64 { padded.push("0") }
     padded.push(digits)
-    let parsed = bitcoin.Hash256.parse(padded) catch { _ => fail Failure { message: "Error: Invalid minimum work specified ($value), must be up to 64 hex digits" } }
-    parsed.to_number()
+    bitcoin.Hash256.parse(padded) catch { _ => fail Failure { message: bad } }
 }
 
-priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf printtoconsole dbcache minimumchainwork maxtipage stopatheight connect addnode listen bind port v2transport whitelist maxconnections peertimeout uacomment blocksonly maxmempool mempoolexpiry persistmempool minrelaytxfee incrementalrelayfee dustrelayfee datacarrier datacarriersize permitbaremultisig bytespersigop acceptnonstdtxn limitclustercount limitclustersize server rpcport rpcbind rpcuser rpcpassword rpcauth rpcservertimeout rpcthreads rpcworkqueue deprecatedrpc prune txindex blockmaxweight blockreservedweight blockmintxfee blockversion mocktime testactivationheight vbparams signetchallenge disablewallet settings wallet walletdir addresstype changetype keypool fallbackfee mintxfee discardfee consolidatefeerate maxtxfee maxapsfee txconfirmtarget spendzeroconfchange walletrbf avoidpartialspends walletrejectlongchains walletbroadcast "
+priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf printtoconsole dbcache par assumevalid minimumchainwork maxtipage stopatheight connect addnode listen bind port networkactive v2transport whitelist maxconnections peertimeout uacomment blocksonly maxmempool mempoolexpiry persistmempool minrelaytxfee incrementalrelayfee dustrelayfee datacarrier datacarriersize permitbaremultisig bytespersigop acceptnonstdtxn limitclustercount limitclustersize limitancestorcount limitdescendantcount server rpcport rpcbind rpcuser rpcpassword rpcauth rpcservertimeout rpcthreads rpcworkqueue deprecatedrpc prune fastprune reindex reindex-chainstate txindex blockmaxweight blockreservedweight blockmintxfee blockversion mocktime testactivationheight vbparams signetchallenge disablewallet settings wallet walletdir addresstype changetype keypool fallbackfee mintxfee discardfee consolidatefeerate maxtxfee maxapsfee txconfirmtarget spendzeroconfchange walletrbf avoidpartialspends walletrejectlongchains walletbroadcast "
 
 priv fn is_known(name: str) -> bool { !name.is_empty() && (NAMES.contains(" $name ") || IGNORED.contains(" $name ")) }

@@ -9,7 +9,7 @@ priv linear struct World {
     now: i64
 }
 
-priv fn open_world() -> World needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError, std.sys.IoError } {
+priv fn open_world() -> World needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError, std.sys.IoError } {
     let p = mempool.Pool.new(300_000_000)?
     World { c: chain.Chain.open("/node", bitcoin.Params.of(.Regtest), chain.Options {})?, p, now: 1_700_000_000 }
 }
@@ -20,7 +20,7 @@ priv fn World.end(move x: World) needs { std.sys.Fs } {
 }
 
 /// Mines blocks that pay to a script, with what the pool has.
-priv fn World.try_mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+priv fn World.try_mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     for _ in 0..count {
         x.now += 600
         let block = mining.new_template(x.c, x.p, true, script, mining.Options {}, x.now).block
@@ -39,7 +39,7 @@ priv fn World.try_follow(x: World, mut w: Wallet) needs { std.sys.Fs, secp.Nativ
     w.check_pool(x.p)
 }
 
-priv fn World.mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, std.sys.Random, secp.Native } { assert (try x.try_mine(count, script)).is_ok() }
+priv fn World.mine(mut x: World, count: u64, script: [u8]) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } { assert (try x.try_mine(count, script)).is_ok() }
 
 priv fn World.follow(x: World, mut w: Wallet) needs { std.sys.Fs, secp.Native } { assert (try x.try_follow(mut w)).is_ok() }
 
@@ -70,7 +70,7 @@ priv const TYPES: [descriptor.OutputType; 4] = [.Legacy, .P2shSegwit, .Bech32, .
 /// A script of someone else.
 priv const OTHER: [u8; 22] = [0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
-priv fn check_payments(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+priv fn check_payments(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { WalletError } {
     let w = Wallet.new("a", "/a", x.c, test_options())
     w.make_keys(x.now)?
     for t in TYPES { x.mine(3, w.new_script(t, false)?) }
@@ -113,7 +113,7 @@ priv fn check_payments(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Na
 }
 
 test "what the wallet makes gets into the pool and pays the fee that was asked" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let x = open_world()?
         let done = try check_payments(mut x)
         x.end()
@@ -125,7 +125,7 @@ test "what the wallet makes gets into the pool and pays the fee that was asked" 
     }
 }
 
-priv fn check_files(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+priv fn check_files(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { WalletError } {
     let w = Wallet.new("a", "/wallet.dat", x.c, test_options())
     w.make_keys(x.now)?
     x.mine(1, w.new_script(.Bech32, false)?)
@@ -169,7 +169,7 @@ priv fn check_files(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Nativ
 }
 
 test "a saved wallet comes back the same, and an encrypted one keeps its keys closed" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let x = open_world()?
         let done = try check_files(mut x)
         x.end()
@@ -181,7 +181,7 @@ test "a saved wallet comes back the same, and an encrypted one keeps its keys cl
     }
 }
 
-priv fn check_bump(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { WalletError } {
+priv fn check_bump(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { WalletError } {
     let w = Wallet.new("a", "/a", x.c, test_options())
     w.make_keys(x.now)?
     x.mine(2, w.new_script(.Bech32, false)?)
@@ -214,7 +214,7 @@ priv fn check_bump(mut x: World) needs { std.sys.Fs, std.sys.Random, secp.Native
 }
 
 test "a replacement pays more and takes the place of the first in the pool" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let x = open_world()?
         let done = try check_bump(mut x)
         x.end()

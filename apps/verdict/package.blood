@@ -1,0 +1,13 @@
+/// `verdict`: says what this project thinks of each transaction or script in a file, for comparing it with
+/// Bitcoin Core. See tools/fuzz-scripts.py.
+Package {
+    name: "verdict"
+    src: "."
+    entry: "verdict.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+    ]
+}

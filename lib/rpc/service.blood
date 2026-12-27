@@ -91,7 +91,7 @@ pub fn Service.call(
     arrival: Arrival,
     wallet_name: Option<str>,
 ) -> Json needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets, std.tasks.Tasks
 } fails { Problem } {
     let method: Option<Method> = .None
     for m in methods() { if m.name == name { method = .Some(m.clone()) } }
@@ -117,6 +117,7 @@ pub fn Service.call(
         "gettxout" => gettxout(mut n, a)?,
         "gettxoutproof" => gettxoutproof(v, mut n, a)?,
         "gettxoutsetinfo" => gettxoutsetinfo(mut n, a)?,
+        "pruneblockchain" => pruneblockchain(mut n, a)?,
         "scantxoutset" => scantxoutset(mut n, a)?,
         "verifychain" => verifychain(mut n, a, now)?,
         "verifytxoutproof" => verifytxoutproof(n, a)?,
@@ -170,6 +171,7 @@ pub fn Service.call(
         "addconnection" => addconnection(v, mut n, mut s, a)?,
         "addnode" => addnode(v, mut n, mut s, a)?,
         "addpeeraddress" => addpeeraddress(mut n, a, now)?,
+        "setnetworkactive" => setnetworkactive(mut n, a, now)?,
         "disconnectnode" => disconnectnode(mut n, a, now)?,
         "getaddednodeinfo" => getaddednodeinfo(n, s, a)?,
         "getconnectioncount" => uint_of(n.peers.len()),

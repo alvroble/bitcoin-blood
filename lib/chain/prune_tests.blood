@@ -1,0 +1,206 @@
+namespace chain
+
+/// Files that hold a few blocks each.
+priv const SMALL: u32 = 2000
+
+priv fn small_files(target: u64) -> Options { Options { prune_target: target, file_limit: SMALL } }
+
+/// Regtest, but old blocks can go away sooner.
+priv fn prunable() -> bitcoin.Params { bitcoin.Params { prune_after: 300, ..regtest() } }
+
+priv fn grow(mut c: Chain, to: u32) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } {
+    while c.height() < to {
+        let header = c.index.entries[c.tip().to_u64()].header
+        assert submit(mut c, mine(header, c.height() + 1, 1, [])) == "ok"
+    }
+    // As if someone had read them.
+    let _ = c.take_steps()
+}
+
+priv fn has_file(name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/node/blocks/$name") ?? false }
+
+/// How many of the first blocks aren't here.
+priv fn missing(c: Chain) -> u32 {
+    let h: u32 = 1
+    while c.index.entries[c.at_height(h).to_u64()].is_pruned() { h += 1 }
+    h - 1
+}
+
+test "old blocks go away when asked, and the last 288 stay" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        grow(mut c, 299)
+        assert (try c.prune(200)).is_ok()
+        // The chain is too short.
+        assert c.pruned_height() is .None
+        grow(mut c, 400)
+        let before = c.size_on_disk()
+        assert (try c.prune(50)).is_ok()
+        let first = missing(c)
+        assert first > 30 && first <= 50
+        assert c.pruned_height() == .Some(first)
+        assert !has_file("blk00000.dat") && !has_file("rev00000.dat")
+        assert c.size_on_disk() < before
+        assert (try c.read_block(c.at_height(first))).err() == .Some(ChainError.Pruned)
+        assert (try c.read_block(c.at_height(first + 1))).is_ok()
+        assert !c.has_blocks_since(first) && c.has_blocks_since(first + 1)
+
+        c.keep_from = 80
+        assert (try c.prune(400)).is_ok()
+        assert missing(c) < 80
+        c.keep_from = std.u32.MAX
+        assert (try c.prune(400)).is_ok()
+        let last = missing(c)
+        assert last > 100 && last <= 400 - MIN_KEPT
+        // There's nothing to undo a longer reorganization with, so the chain stays as it is.
+        assert (try c.invalidate(c.at_height(last))).err() == .Some(ChainError.Pruned)
+        assert c.height() == 400
+        c.close()?
+
+        let again = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        assert again.has_pruned && again.height() == 400 && missing(again) == last
+        assert (try all_coins(mut again)) is .Ok(coins) && coins.len() == 400
+        assert (try again.invalidate(again.at_height(390))).is_ok()
+        assert again.height() == 389
+        let header = again.index.entries[again.tip().to_u64()].header
+        assert submit(mut again, mine(header, 390, 2, [])) == "ok"
+        again.close()?
+    }
+}
+
+test "blocks go away on their own when they take too much" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", prunable(), small_files(PRUNE_MARGIN + 100_000))?
+        while c.height() < 700 { grow(mut c, c.height() + 1) }
+        assert missing(c) > 100 && missing(c) <= 700 - MIN_KEPT
+        // Either there's enough space or everything that's left has to stay.
+        assert c.size_on_disk() <= 100_000 || missing(c) + 20 > 700 - MIN_KEPT
+        c.close()?
+    }
+}
+
+test "a file that a crash left behind goes away" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        grow(mut c, 400)
+                assert (try c.prune(100)).is_ok()
+        c.close()?
+        assert !has_file("blk00001.dat")
+        std.sys.Fs.write("/node/blocks/blk00001.dat", b"old")?
+        let again = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        assert !has_file("blk00001.dat")
+        again.close()?
+    }
+}
+
+test "a pruned branch can win once its blocks come again" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        // A block that loses to another two at once. We want it in an older file than the ones that beat it.
+        let loser = bitcoin.genesis_block(.Regtest)
+        let height: u32 = 0
+        let found = false
+        while !found {
+            assert c.height() < 200
+            let header = c.index.entries[c.tip().to_u64()].header
+            height = c.height() + 1
+            loser = mine(header, height, 7, [])
+            let winner = mine(header, height, 1, [])
+            let next = mine(winner.header, height + 1, 1, [])
+            for block in [loser.clone(), winner, next] { assert submit(mut c, block) == "ok" }
+            let old = c.index.entries[(c.index.find(loser.header.hash()) ?? 0).to_u64()]
+            let new = c.index.entries[c.at_height(height).to_u64()]
+            // Not always the same number of blocks, or it could miss the ends of the files forever.
+            grow(mut c, c.height() + height / 7 % 2)
+            found = old.data is .Some(a) && new.data is .Some(b) && a.file < b.file
+        }
+        grow(mut c, height + 330)
+        assert (try c.prune(height)).is_ok()
+        assert missing(c) == height - 1
+        let at = c.index.find(loser.header.hash()) ?? 0
+        assert c.index.entries[at.to_u64()].is_pruned()
+
+        // It should win now, but it isn't here.
+        assert (try c.invalidate(c.at_height(height))).is_ok()
+        assert c.height() == height - 1
+        assert submit(mut c, loser) == "ok"
+        assert c.tip() == at
+        c.abandon()
+    }
+}
+
+/// Reads all the stored blocks again and connects them.
+priv fn import_all(mut c: Chain) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
+    while c.is_importing() { let _ = c.import_file(NOW)? }
+    while c.advance(50)? {}
+}
+
+test "the database can be made again from the blocks" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let blocks = branches()
+        let c = Chain.open("/node", regtest(), small_files(0))?
+        for block in blocks { assert (try c.submit_header(block.header, NOW)).is_ok() }
+        // Some come before their parents.
+        for i in [6u64, 5, 0, 3, 4, 1, 2] { assert submit(mut c, blocks[i]) == "ok" }
+        grow(mut c, 150)
+        let tip = c.tip_hash()
+        let count = c.index.entries.len()
+        c.close()?
+
+        std.sys.Fs.remove_tree("/node/state")?
+        assert open_error("/node", regtest()) == .Some(ChainError.Corrupt)
+
+        start_reindex("/node")?
+        assert !has_file("rev00000.dat")
+        c = Chain.open("/node", regtest(), small_files(0))?
+        // It stops after some files, and starts again.
+        assert (try c.import_file(NOW)).ok() == .Some(1)
+        assert (try c.import_file(NOW)).ok() == .Some(2)
+        c.abandon()
+        c = Chain.open("/node", regtest(), small_files(0))?
+        assert c.is_importing()
+        assert (try import_all(mut c)).is_ok()
+        assert c.tip_hash() == tip && c.index.entries.len() == count
+        assert is_sound(mut c)
+        grow(mut c, 160)
+        c.close()?
+
+        c = Chain.open("/node", regtest(), small_files(0))?
+        assert !c.is_importing() && c.height() == 160
+        assert (try c.invalidate(c.at_height(1))).is_ok()
+        assert is_sound(mut c)
+        c.close()?
+    }
+}
+
+test "the unspent outputs can be made again" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", regtest(), small_files(0))?
+        for block in branches() { assert submit(mut c, block) == "ok" }
+        grow(mut c, 200)
+        let tip = c.tip_hash()
+        c.close()?
+        reset_coins("/node", regtest())?
+        c = Chain.open("/node", regtest(), small_files(0))?
+        assert c.is_behind && c.height() < 200
+        assert (try import_all(mut c)).is_ok()
+        assert c.tip_hash() == tip && is_sound(mut c)
+        c.close()?
+    }
+}
+
+test "after deleting blocks, making everything again starts from nothing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let c = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        grow(mut c, 400)
+        assert (try c.prune(100)).is_ok()
+        c.close()?
+        assert (try reset_coins("/node", prunable())).err() == .Some(ChainError.Pruned)
+        start_reindex("/node")?
+        c = Chain.open("/node", prunable(), small_files(PRUNE_BY_HAND))?
+        assert (try import_all(mut c)).is_ok()
+        assert c.height() == 0 && !c.has_pruned
+        grow(mut c, 20)
+        c.close()?
+    }
+}

@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     src: "."
     caps: [.Fs, .Random]
-    test_caps: [.Env]
+    test_caps: [.Env, .Scheduler]
     deps: [
         Dep { name: "bitcoin" }
         Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }

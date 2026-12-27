@@ -240,13 +240,12 @@ priv fn smart_time(w: Wallet, now: i64, block_time: Option<i64>, is_old: bool) -
     std.num.max(earlier, std.num.min(time, latest))
 }
 
-priv fn Wallet.add_block(mut w: Wallet, c: chain.Chain, at: u32, now: i64) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+priv fn Wallet.add_block(mut w: Wallet, c: chain.Chain, at: u32, birth: Option<i64>, now: i64) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let e = c.index.entries[at.to_u64()]
     let hash = e.hash
     let height = e.height
     let time = e.header.time.to_i64()
     // As in Bitcoin Core, times can be two hours off.
-    let birth = w.birth()
     if birth is .Some(b) { if time >= b - 7200 { w.scan_block(c.read_block(at)?, hash, height, now, time, false) } }
 }
 
@@ -303,6 +302,18 @@ priv fn Wallet.forget_lost_blocks(mut w: Wallet, c: chain.Chain) {
     for hash in lost.items() { w.remove_block(hash, 0) }
 }
 
+/// Whether the wallet has to see blocks that were deleted to save space.
+pub fn Wallet.misses_blocks(w: Wallet, c: chain.Chain) -> bool {
+    let .Some(birth) = w.birth() else { return false }
+    let at = c.index.find(w.tip) ?? c.at_height(0)
+    while !c.is_active(at) { at = c.index.entries[at.to_u64()].parent }
+    for h in c.index.entries[at.to_u64()].height + 1..c.height() + 1 {
+        let e = c.index.entries[c.at_height(h).to_u64()]
+        if e.data is .None && e.header.time.to_i64() >= birth - 7200 { return true }
+    }
+    false
+}
+
 /// Follows the chain for up to `max` blocks. Returns whether it got to the end.
 pub fn Wallet.follow(mut w: Wallet, c: chain.Chain, now: i64, max: u32) -> bool needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     if w.tip == c.tip_hash() { return true }
@@ -316,7 +327,8 @@ pub fn Wallet.follow(mut w: Wallet, c: chain.Chain, now: i64, max: u32) -> bool 
     }
     let height = c.index.entries[at.to_u64()].height
     let end = std.num.min(c.height(), height + max)
-    for h in height + 1..end + 1 { w.add_block(c, c.at_height(h), now)? }
+    let birth = w.birth()
+    for h in height + 1..end + 1 { w.add_block(c, c.at_height(h), birth, now)? }
     w.height = end
     w.tip = c.index.entries[c.at_height(end).to_u64()].hash
     end == c.height()

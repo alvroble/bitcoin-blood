@@ -39,6 +39,9 @@ pub struct Options {
     pub max_fee: i64 = 10_000_000
     pub target: u64 = 6
     pub spend_unconfirmed: bool = true
+    /// How many unconfirmed relatives a coin can have, or others may not take what spends it.
+    pub max_ancestors: u64 = 25
+    pub max_descendants: u64 = 25
     pub replaceable: bool = true
     pub avoid_partial: bool = false
     /// How much more an address-grouped choice can cost and still be used.
@@ -328,6 +331,12 @@ pub fn Wallet.ready_count(w: Wallet, is_change: bool) -> u64 {
 pub fn Wallet.birth(w: Wallet) -> Option<i64> {
     let out: Option<i64> = .None
     for s in w.slots { out = .Some(std.num.min(out ?? s.created, s.created)) }
+    // Someone may have given a later time than the right one.
+    if out is .Some(first) {
+        let created = first
+        for t in w.txs { if t.state is .Confirmed { height: _, hash: _, place: _ } { created = std.num.min(created, t.time) } }
+        return .Some(created)
+    }
     out
 }
 

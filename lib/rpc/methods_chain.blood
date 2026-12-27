@@ -64,10 +64,35 @@ priv fn getblockchaininfo(n: p2p.Node, now: p2p.Now) -> Json {
     out.set("initialblockdownload", flag(n.is_syncing))
     out.set("chainwork", number_text(e.work))
     out.set("size_on_disk", uint_of(n.chain.size_on_disk()))
-    out.set("pruned", flag(false))
+    out.set("pruned", flag(n.chain.is_pruning()))
+    if n.chain.is_pruning() {
+        out.set("pruneheight", uint_of(if n.chain.pruned_height() is .Some(height) { height.to_u64() + 1 } else { 0 }))
+        let target = n.chain.prune_target()
+        out.set("automatic_pruning", flag(target is .Some(_)))
+        if target is .Some(size) { out.set("prune_target_size", uint_of(size)) }
+    }
     if !n.chain.params.signet_challenge.is_empty() { out.set("signet_challenge", hex_text(n.chain.params.signet_challenge)) }
     out.set("warnings", .List([]))
     out
+}
+
+priv fn pruneblockchain(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    if !n.chain.is_pruning() { fail problem(MISC_ERROR, "Cannot prune blocks because node is not in prune mode.") }
+    let height = a.int(0)?
+    if height < 0 { fail problem(BAD_PARAMETER, "Negative block height.") }
+    // A bigger number is a time.
+    if height > 1_000_000_000 {
+        let time = height - TIME_WINDOW
+        let h: u32 = 0
+        while h <= n.chain.height() && n.chain.index.entries[n.chain.at_height(h).to_u64()].header.time.to_i64() < time { h += 1 }
+        if h > n.chain.height() { fail problem(BAD_PARAMETER, "Could not find block with at least the specified timestamp.") }
+        height = h.to_i64()
+    }
+    let tip = n.chain.height().to_i64()
+    if tip < n.chain.params.prune_after.to_i64() { fail problem(MISC_ERROR, "Blockchain is too short for pruning.") }
+    if height > tip { fail problem(BAD_PARAMETER, "Blockchain is shorter than the attempted prune height.") }
+    n.chain.prune(height.to_u32()) catch { e => fail .Chain(e) }
+    if n.chain.pruned_height() is .Some(last) { uint_of(last.to_u64()) } else { int(-1) }
 }
 
 priv fn getchainstates(n: p2p.Node, now: p2p.Now) -> Json {
@@ -255,7 +280,7 @@ priv fn getblockfrompeer(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails {
     Json.object()
 }
 
-priv fn change_chain(mut n: p2p.Node, a: Args, name: str, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+priv fn change_chain(mut n: p2p.Node, a: Args, name: str, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let at = find_block(n.chain, a.hash(0, "blockhash")?)?
     let done = match name {
         "preciousblock" => try n.chain.prefer(at),
@@ -423,6 +448,8 @@ priv fn verifychain(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.
     let _ = now
     for k in 0..depth {
         let at = n.chain.at_height((height - k).to_u32())
+        // What was deleted can't be checked.
+        if n.chain.index.entries[at.to_u64()].is_pruned() { return flag(false) }
         let block = read_block(n.chain, at)?
         if level >= 1 { if (try bitcoin.check_block(block, n.chain.params)) is .Err(_) { return flag(false) } }
         if level >= 2 {

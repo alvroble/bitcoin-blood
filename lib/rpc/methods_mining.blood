@@ -89,7 +89,7 @@ priv fn decode_block(digits: str) -> bitcoin.Block fails { Problem } {
     bitcoin.Block.decode(bytes) catch { _ => fail problem(BAD_ENCODING, "Block decode failed") }
 }
 
-priv fn submitblock(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+priv fn submitblock(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let block = decode_block(a.text(0)?)?
     // Miners can leave out the only witness that the coinbase can have.
     if n.chain.index.find(block.header.prev_block) is .Some(parent) {
@@ -141,7 +141,7 @@ priv fn find_unfunded(mut n: p2p.Node, block: bitcoin.Block) -> Option<bitcoin.H
 }
 
 priv fn mine(mut n: p2p.Node, mut block: bitcoin.Block, mut tries: u64, submit: bool, now: p2p.Now) -> bool needs {
-    std.sys.Fs, secp.Native
+    std.sys.Fs, secp.Native, std.tasks.Tasks
 } fails { Problem } {
     if !mining.solve(mut block, n.chain.params, mut tries) { return false }
     if !submit { return true }
@@ -160,7 +160,7 @@ priv fn generate(
     count: i64,
     max_tries: i64,
     now: p2p.Now,
-) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let hashes: Vec<Json> = []
     let tries = std.num.max(0, max_tries).to_u64()
     for _ in 0..std.num.max(0, count) {
@@ -171,7 +171,7 @@ priv fn generate(
     .List(hashes)
 }
 
-priv fn generateblock(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+priv fn generateblock(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let to = a.text(0)?
     let script: Vec<u8> = if address.script_of(to, n.chain.params.network) is .Some(s) {
         s
@@ -220,7 +220,7 @@ priv fn generateblock(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) ->
 }
 
 /// Whether a block that someone wants to mine would be fine.
-priv fn check_proposal(mut n: p2p.Node, request: Json, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+priv fn check_proposal(mut n: p2p.Node, request: Json, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let .Text(digits) = request.get("data") else { fail problem(TYPE_ERROR, "Missing data String key for proposal") }
     let block = decode_block(digits)?
     if n.chain.index.find(block.header.hash()) is .Some(at) {
@@ -262,7 +262,7 @@ priv fn getblocktemplate(
     arrival: Arrival,
     now_ms: i64,
     now: p2p.Now,
-) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+) -> Json needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { Problem } {
     let request = a.at(0)
     let mode = match request.get("mode") {
         .Text(s) => s.clone(),

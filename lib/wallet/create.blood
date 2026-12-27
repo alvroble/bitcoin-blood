@@ -3,8 +3,6 @@ namespace wallet
 
 priv const MAX_TX_WEIGHT: i64 = 400_000
 priv const MIN_TX_WEIGHT: i64 = 260
-/// The default limits on what an unconfirmed coin can depend on.
-priv const MAX_ANCESTORS: u64 = 25
 priv const GROUP_MAX: u64 = 100
 priv const DUST_RATE: i64 = 3000
 
@@ -226,11 +224,13 @@ priv fn Wallet.pick_coins(w: Wallet, coins: [Coin], t: Task, plan: Plan, avoid_p
         Filter { ours: 1, theirs: 1, ancestors: 0, cluster: 0, with_partial: false, mixed: true },
     ]
     if w.options.spend_unconfirmed {
+        let most = w.options.max_ancestors
+        let most_cluster = w.options.max_descendants
         filters.push(Filter { ours: 0, theirs: 1, ancestors: 2, cluster: 2, with_partial: false, mixed: true })
-        filters.push(Filter { ours: 0, theirs: 1, ancestors: 4, cluster: 4, with_partial: false, mixed: true })
-        filters.push(Filter { ours: 0, theirs: 1, ancestors: MAX_ANCESTORS / 2, cluster: MAX_ANCESTORS / 2, with_partial: false, mixed: true })
-        filters.push(Filter { ours: 0, theirs: 1, ancestors: MAX_ANCESTORS - 1, cluster: MAX_ANCESTORS - 1, with_partial: true, mixed: true })
-        if plan.with_unsafe { filters.push(Filter { ours: 0, theirs: 0, ancestors: MAX_ANCESTORS - 1, cluster: MAX_ANCESTORS - 1, with_partial: true, mixed: true }) }
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: std.num.min(4, most / 3), cluster: std.num.min(4, most_cluster / 3), with_partial: false, mixed: true })
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: most / 2, cluster: most_cluster / 2, with_partial: false, mixed: true })
+        filters.push(Filter { ours: 0, theirs: 1, ancestors: most - 1, cluster: most_cluster - 1, with_partial: true, mixed: true })
+        if plan.with_unsafe { filters.push(Filter { ours: 0, theirs: 0, ancestors: most - 1, cluster: most_cluster - 1, with_partial: true, mixed: true }) }
         if !w.options.reject_long_chains { filters.push(Filter { ours: 0, theirs: 1, ancestors: 1 << 40, cluster: 1 << 40, with_partial: true, mixed: true }) }
     }
     let why = ""
@@ -241,7 +241,7 @@ priv fn Wallet.pick_coins(w: Wallet, coins: [Coin], t: Task, plan: Plan, avoid_p
         for f in filters { if fits(s, f) { fits_any = true } }
         if fits_any {
             usable += s.group.amount
-        } else if s.ancestors >= MAX_ANCESTORS || s.cluster >= MAX_ANCESTORS {
+        } else if s.ancestors >= w.options.max_ancestors || s.cluster >= w.options.max_descendants {
             in_long_chains += s.group.amount
         }
     }
@@ -540,7 +540,7 @@ priv fn fits_cluster(p: mempool.Pool, tx: bitcoin.Tx, vsize: i64) -> bool {
             weight += p.entry(member).weight
         }
     }
-    count <= mempool.MAX_CLUSTER && weight <= mempool.MAX_CLUSTER_WEIGHT
+    count <= p.policy.max_cluster && weight <= p.policy.max_cluster_weight
 }
 
 /// A coin with what it costs at a rate.

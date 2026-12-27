@@ -2,7 +2,7 @@
 namespace p2p
 
 /// A chain whose first coinbases anyone can spend.
-priv fn funded(name: str) -> (Node, Vec<bitcoin.Block>) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn funded(name: str) -> (Node, Vec<bitcoin.Block>) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let n = open_node(name, uint.U256.ZERO)?
     let blocks = mine_chain(genesis(), 0, 110, 1)
     let added = try add_all(mut n, blocks)
@@ -13,7 +13,7 @@ priv fn funded(name: str) -> (Node, Vec<bitcoin.Block>) needs { std.sys.Fs, std.
     (n, blocks)
 }
 
-priv fn add_all(mut n: Node, blocks: [bitcoin.Block]) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn add_all(mut n: Node, blocks: [bitcoin.Block]) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     greet(mut n, 9, .Inbound, at(0))?
     for block in blocks { give_block(mut n, 9, block, at(0))? }
     n.disconnected(9, at(0))
@@ -98,7 +98,7 @@ priv fn heard(mut n: Node, want: str) -> Vec<(u64, u32, bitcoin.Hash256)> {
 
 priv fn inv_of(kind: u32, hash: bitcoin.Hash256) -> std.bytes.Bytes { encode_inventory([Inventory { kind, hash }]) }
 
-priv fn transactions(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn transactions(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let bad: Vec<str> = []
     for id in 1..4u64 { meet(mut n, id, .Inbound, at(0))? }
     meet(mut n, 4, .Manual, at(0))?
@@ -181,7 +181,7 @@ priv fn transactions(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { s
 }
 
 test "transactions are asked for once, wait for their parents and go on to others" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let (n, blocks) = funded("a")?
         let bad = try transactions(mut n, blocks)
         n.abandon()
@@ -207,7 +207,7 @@ priv fn mine_with(parent: bitcoin.BlockHeader, height: u32, txs: [bitcoin.Tx]) -
     block
 }
 
-priv fn compact_blocks(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn compact_blocks(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let bad: Vec<str> = []
     for id in 1..4u64 { meet(mut n, id, .Inbound, at(0))? }
     // Only peers that gave us a new block can send compact ones without being asked.
@@ -266,7 +266,7 @@ priv fn compact_blocks(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs {
 }
 
 test "compact blocks are completed from the pool, from the peer, or asked for whole" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, secp.Native } {
         let (n, blocks) = funded("a")?
         let bad = try compact_blocks(mut n, blocks)
         n.abandon()

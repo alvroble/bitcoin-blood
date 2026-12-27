@@ -1,7 +1,7 @@
 namespace mining
 
 test "a chain accepts the blocks made from its templates, before and after SegWit" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let params = bitcoin.Params.of(.Regtest)
         params.segwit_height = 3
         let pool = mempool.Pool.new(1_000_000)?

@@ -94,7 +94,7 @@ priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.S
     }
 }
 
-priv const FROM_THE_FUTURE: str = "The block database contains a block which appears to be from the future. This may be due to your computer's date and time being set incorrectly. Only rebuild the block database if you are sure that your computer's date and time are correct."
+priv const FROM_THE_FUTURE: str = "The block database contains a block which appears to be from the future. This may be due to your computer's date and time being set incorrectly. Only rebuild the block database if you are sure that your computer's date and time are correct.\nPlease restart with -reindex or -reindex-chainstate to recover."
 
 /// What `run_node` keeps going.
 priv struct Running {
@@ -112,7 +112,7 @@ priv fn run_node(
     book_path: str,
     watcher: std.sys.SignalWatcher,
 ) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     secp.Native, p2p.Sockets
 } fails { chain.ChainError } {
     let start = r.server.now().ms
@@ -122,6 +122,12 @@ priv fn run_node(
     let last_line = ""
     loop {
         r.server.step(mut n, 250)?
+        // Until the stored blocks are in the chain, there's no telling which transactions are good.
+        if !r.service.is_loaded && !n.has_work {
+            load_mempool(mut n, settings, r.server.now(), mut log)
+            r.service.is_loaded = true
+        }
+        let _ = n.chain.tidy()?
         r.commands.step(mut r.service, mut n, mut r.server)?
         r.service.tend_wallets(mut n, r.server.now())?
         for event in std.mem.replace(mut n.events, []) { log.say(event) }
@@ -159,6 +165,7 @@ priv fn explain(e: chain.ChainError, dir: str) -> str {
         .Locked => "Error: Cannot obtain a lock on directory $dir. Bitcoin Blood is probably already running.",
         .WrongNetwork => "$dir has the chain of another network",
         .Corrupt => "the files in $dir are damaged",
+        .Pruned => "it needs a block that was deleted to save space. Use -reindex to download everything again",
         .Io => "can't read or write $dir",
         .Invalid(why) => why.reason(),
     }
@@ -211,18 +218,70 @@ priv fn open_servers(settings: Settings, mut log: Log) -> Running needs {
     }
 }
 
+priv const NEEDS_PRUNE: str = "Error: You need to rebuild the database using -reindex to go back to unpruned mode.  This will redownload the entire blockchain"
+
+/// Opens the chain, after deleting what the settings say to make again.
+priv fn open_chain(settings: Settings, options: chain.Options) -> chain.Chain needs {
+    std.sys.Fs, std.sys.Random, std.tasks.Tasks, secp.Native
+} fails { chain.ChainError } {
+    match settings.reindex {
+        .All => chain.start_reindex(settings.dir)?,
+        .Coins => chain.reset_coins(settings.dir, settings.params)?,
+        .Nothing => {}
+    }
+    chain.Chain.open(settings.dir, settings.params.clone(), options)?
+}
+
+/// Goes through the files with blocks if the database is being made again. Returns false if someone asked to
+/// stop before the end; the next start goes on.
+priv fn import_blocks(mut c: chain.Chain, mut log: Log) -> bool needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, secp.Native
+} fails { chain.ChainError } {
+    if !c.is_importing() { return true }
+    let opened = try std.sys.Signals.open([.Int, .Term])
+    let .Ok(watcher) = opened else { fail .Io }
+    defer { let _ = try watcher.close() }
+    log.say("reading the stored blocks again")
+    while c.is_importing() {
+        if stop_requested(watcher) { return false }
+        let files = c.import_file(std.sys.Clock.wall().ns / 1_000_000_000)?
+        log.say("read $files files with blocks, ${c.index.entries.len()} headers")
+    }
+    true
+}
+
 priv fn start(settings: Settings, mut log: Log) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     secp.Native, p2p.Sockets
 } fails { Failure } {
     let dir = settings.dir
-    let c = chain.Chain.open(dir, settings.params.clone(), chain.Options { cache_limit: settings.cache_limit }) catch {
-        e => fail Failure { message: explain(e, dir) }
+    let options = chain.Options {
+        cache_limit: settings.cache_limit
+        threads: settings.threads
+        prune_target: settings.prune_target
+        file_limit: settings.block_file_limit
+    }
+    let c = open_chain(settings, options) catch { e => fail Failure { message: explain(e, dir) } }
+    if c.has_pruned && !c.is_pruning() {
+        c.abandon()
+        fail Failure { message: NEEDS_PRUNE.clone() }
     }
     let tip = c.index.entries[c.tip().to_u64()].header.time.to_i64()
     if tip > (settings.mock_time ?? std.sys.Clock.wall().ns / 1_000_000_000) + chain.MAX_FUTURE_TIME {
         c.abandon()
         fail Failure { message: FROM_THE_FUTURE.clone() }
+    }
+    match try import_blocks(mut c, mut log) {
+        .Ok(true) => {}
+        .Ok(false) => {
+            c.close() catch { e => fail Failure { message: explain(e, dir) } }
+            log.say("stopped")
+            return
+        }
+        .Err(e) => {
+            c.abandon()
+            fail Failure { message: explain(e, dir) }
+        }
     }
     let book_path = "$dir/peers.dat"
     let opened = try open_book(book_path)
@@ -257,6 +316,7 @@ priv fn start(settings: Settings, mut log: Log) needs {
         }
     }
     n.pool.policy = settings.policy
+    n.is_online = settings.is_online
     let watcher = match move try std.sys.Signals.open([.Int, .Term]) {
         .Ok(w) => w,
         .Err(e) => {
@@ -267,8 +327,10 @@ priv fn start(settings: Settings, mut log: Log) needs {
         }
     }
     log.say("started on ${settings.params.network} in $dir: ${progress(n)}")
-    load_mempool(mut n, settings, r.server.now(), mut log)
-    r.service.is_loaded = true
+    if !n.has_work {
+        load_mempool(mut n, settings, r.server.now(), mut log)
+        r.service.is_loaded = true
+    }
     let refused: Option<str> = .None
     let result = Result<(), chain.ChainError>.Ok(())
     match try open_wallets(mut n, mut r, mut log, settings) {
@@ -289,7 +351,7 @@ priv fn start(settings: Settings, mut log: Log) needs {
     log.say("block $shown is ${n.chain.index.entries[n.chain.at_height(shown).to_u64()].hash}")
     log.say("saving")
     save_book(n.book, book_path, mut log)
-    save_mempool(mut n, settings, settings.keep_mempool, mut log)
+    if r.service.is_loaded { save_mempool(mut n, settings, settings.keep_mempool, mut log) }
     match try n.close() {
         .Ok(_) => log.say("stopped"),
         .Err(e) => fail Failure { message: explain(e, dir) },
@@ -318,7 +380,7 @@ priv fn open_wallets(mut n: p2p.Node, mut r: Running, mut log: Log, settings: Se
 
 /// Runs the node and removes the cookie at the end.
 priv fn run(args: [str], home: str) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
     secp.Native, p2p.Sockets
 } fails { Failure } {
     let settings = read_settings(args, home)?
@@ -335,7 +397,7 @@ priv fn run(args: [str], home: str) needs {
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals } {
-    provide { secp.Native, p2p.Sockets } {
+    provide { std.tasks.PoolTasks, secp.Native, p2p.Sockets } {
         match try run(std.os.args(), std.sys.Env.var("HOME") ?? ".") {
             .Ok(_) => 0,
             .Err(e) => {

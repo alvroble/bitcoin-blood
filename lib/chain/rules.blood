@@ -57,7 +57,7 @@ pub fn check_header(
     if (header.version < 2 && height >= params.bip34_height)
         || (header.version < 3 && height >= params.bip66_height)
         || (header.version < 4 && height >= params.bip65_height) {
-        fail .BadVersion
+        fail .BadVersion(header.version)
     }
 }
 

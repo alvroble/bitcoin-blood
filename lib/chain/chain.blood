@@ -7,6 +7,13 @@ priv const DEFAULT_CACHE: u64 = 256 * 1024 * 1024
 pub struct Options {
     /// Save and empty the cache of unspent outputs when it takes about this many bytes.
     pub cache_limit: u64 = DEFAULT_CACHE
+    /// How many threads check scripts, or 0 for one in each core.
+    pub threads: u64 = 0
+    /// Delete the oldest blocks when all of them take more than this many bytes, or never if it's 0. With
+    /// [[PRUNE_BY_HAND]], only when someone calls [[Chain.prune]].
+    pub prune_target: u64 = 0
+    /// How long a file with blocks can be.
+    pub file_limit: u32 = FILE_LIMIT
 }
 
 /// A change of the best chain, by the position of the block.
@@ -34,6 +41,8 @@ pub linear struct Chain {
     pub index: Index
     // The best chain's blocks by height.
     priv active: Vec<u32>
+    // The header with the most work that isn't known to be invalid.
+    priv best_header: u32
     // Ready blocks with at least as much work as the tip.
     priv candidates: Vec<u32>
     // Blocks with data that wait for the one before them, by that block's position.
@@ -48,17 +57,31 @@ pub linear struct Chain {
     priv coins: Coins
     priv blocks: Files
     priv undos: Files
+    /// There are stored blocks to connect, so [[Chain.advance]] has work.
+    pub is_behind: bool
+    /// Some blocks were deleted to save space.
+    pub has_pruned: bool
+    /// Blocks from this height on stay, because a wallet hasn't seen them.
+    pub keep_from: u32
     priv options: Options
     priv dir: str
+    // The next file to look for blocks in, if the database is being made again from them.
+    priv importing: Option<u32>
+    // Blocks found there before their parents, by that one's hash.
+    priv orphans: Map<bitcoin.Hash256, Vec<Place>>
     priv db: kv.KvDb
 }
 
 priv const FIRST_ORDER: u64 = 1 << 40
+// Two weeks, in seconds.
+priv const ASSUMED_VALID_DEPTH: u64 = 1_209_600
+// How many blocks to connect when the chain opens.
+priv const FIRST_STEPS: u64 = 100
 priv const NO_FILE: u32 = 0xffffffff
 priv const KEY_TIP: [u8; 1] = [0x54]
 priv const KEY_GENESIS: [u8; 1] = [0x47]
 priv const KEY_BLOCKS_END: [u8; 1] = [0x46]
-priv const KEY_UNDOS_END: [u8; 1] = [0x55]
+priv const KEY_PRUNED: [u8; 1] = [0x50]
 
 priv fn write_place(mut out: std.bytes.Bytes, place: Option<Place>) {
     let p = place ?? Place { file: NO_FILE, offset: 0, size: 0 }
@@ -97,6 +120,13 @@ priv fn write_entry(e: Entry) -> std.bytes.Bytes {
     out
 }
 
+priv fn entry_key(hash: bitcoin.Hash256) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(33)
+    key.push_byte(KEY_ENTRY)
+    key.push_bytes(hash.bytes)
+    key
+}
+
 priv fn read_entry(bytes: [u8]) -> Saved fails { bitcoin.DecodeError } {
     let d = bitcoin.Decoder.new(bytes)
     let height = d.read_u32()?
@@ -126,7 +156,7 @@ priv struct Loaded {
     priv tip: Option<u32>
     priv next_order: u64
     priv blocks_end: (u32, u32)
-    priv undos_end: (u32, u32)
+    priv has_pruned: bool
     priv coins: Coins
 }
 
@@ -134,9 +164,9 @@ priv fn load(mut db: kv.KvDb, params: bitcoin.Params) -> Loaded needs { std.sys.
     let index = Index.new()
     let coins = new_coins()?
     let blocks_end = read_end(mut db, KEY_BLOCKS_END)?
-    let undos_end = read_end(mut db, KEY_UNDOS_END)?
+    let has_pruned = get(mut db, KEY_PRUNED)? is .Some(_)
     let .Some(genesis) = get(mut db, KEY_GENESIS)? else {
-        return Loaded { index, tip: .None, next_order: 0, blocks_end, undos_end, coins }
+        return Loaded { index, tip: .None, next_order: 0, blocks_end, has_pruned, coins }
     }
     if !std.bytes.eq(genesis, params.genesis_hash.bytes) { fail .WrongNetwork }
 
@@ -165,7 +195,7 @@ priv fn load(mut db: kv.KvDb, params: bitcoin.Params) -> Loaded needs { std.sys.
         index.entries[at].failed = entry.failed
         index.entries[at].order = entry.order
         index.entries[at].tx_count = entry.tx_count
-        index.entries[at].linked = entry.data is .Some(_)
+        index.entries[at].linked = entry.tx_count > 0
             && (entry.height == 0 || index.entries[parent.to_u64()].linked)
         if entry.order >= next_order { next_order = entry.order + 1 }
     }
@@ -174,7 +204,7 @@ priv fn load(mut db: kv.KvDb, params: bitcoin.Params) -> Loaded needs { std.sys.
     let hash = bitcoin.Hash256.ZERO
     for i in 0..32u64 { hash.bytes[i] = raw[i] }
     let .Some(tip) = index.find(hash) else { fail .Corrupt }
-    Loaded { index, tip: .Some(tip), next_order, blocks_end, undos_end, coins }
+    Loaded { index, tip: .Some(tip), next_order, blocks_end, has_pruned, coins }
 }
 
 priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -188,8 +218,9 @@ pub fn Chain.open(
     dir: str,
     move params: bitcoin.Params,
     options: Options,
-) -> Chain needs { std.sys.Fs, std.sys.Random, secp.Native } fails { ChainError } {
+) -> Chain needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { ChainError } {
     make_dirs(dir) catch { _ => fail .Io }
+    let importing: Option<u32> = if is_importing(dir)? { .Some(0) } else { .None }
     let db = open_state(dir)?
     let loaded = match try load(mut db, params) {
         .Ok(value) => value,
@@ -203,6 +234,7 @@ pub fn Chain.open(
     let c = Chain {
         index: loaded.index
         active: []
+        best_header: tip ?? 0
         candidates: []
         waiting: Map.new()
         dirty: Set.new()
@@ -211,13 +243,19 @@ pub fn Chain.open(
         failures: []
         steps: []
         coins: loaded.coins
-        blocks: open_files(files, "blk", params.magic, loaded.blocks_end)
-        undos: open_files(files, "rev", params.magic, loaded.undos_end)
+        blocks: open_files(files, "blk", params.magic, loaded.blocks_end, options.file_limit)
+        undos: open_files(files, "rev", params.magic, (0, 0), options.file_limit)
+        is_behind: false
+        has_pruned: loaded.has_pruned
+        keep_from: std.u32.MAX
         params
         options
         dir: dir.clone()
+        importing
+        orphans: Map.new()
         db
     }
+    c.note_files()
     match try start(mut c, tip) {
         .Ok(_) => c,
         .Err(e) => {
@@ -227,7 +265,7 @@ pub fn Chain.open(
     }
 }
 
-priv fn start(mut c: Chain, tip: Option<u32>) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+priv fn start(mut c: Chain, tip: Option<u32>) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     if tip is .Some(at) {
         let height = c.index.entries[at.to_u64()].height.to_u64()
         c.active = Vec.filled(height + 1, 0u32)
@@ -243,14 +281,18 @@ priv fn start(mut c: Chain, tip: Option<u32>) needs { std.sys.Fs, secp.Native } 
             }
         }
         c.find_candidates()
-        // A crash can leave a better chain that was stored but not applied.
-        c.activate()?
+        c.find_best_header()
+        // A crash can leave a better chain that was stored but not applied. It can also be all of it, if the
+        // database was made again, and then whoever opened the chain goes on with [[Chain.advance]].
+        c.is_behind = c.connect_up_to(FIRST_STEPS)?
         return
     }
+    // Without the database, the files with blocks have to be read again. Writing over them would lose them.
+    if c.importing is .None && has_old_files(c.dir) { fail .Corrupt }
     // The genesis block's coinbase can't be spent, so it isn't among the unspent outputs.
     let genesis = bitcoin.genesis_block(c.params.network)
     let at = c.index.add(genesis.header, 0)
-    c.store(at, genesis)?
+    if c.importing is .None { c.store(at, genesis)? }
     c.active.push(at)
     c.save()?
 }
@@ -280,13 +322,10 @@ pub fn Chain.save(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
     let batch = kv.WriteBatch.new()
     save_coins(c.coins, mut batch)
     for at in c.dirty.items_view() {
-        let key = std.bytes.Bytes.with_capacity(33)
-        key.push_byte(KEY_ENTRY)
-        key.push_bytes(c.index.entries[at.to_u64()].hash.bytes)
-        batch.put(key, write_entry(c.index.entries[at.to_u64()]))
+        batch.put(entry_key(c.index.entries[at.to_u64()].hash), write_entry(c.index.entries[at.to_u64()]))
     }
     write_end(mut batch, KEY_BLOCKS_END, files_end(c.blocks))
-    write_end(mut batch, KEY_UNDOS_END, files_end(c.undos))
+    if c.has_pruned { batch.put(KEY_PRUNED, [1]) }
     batch.put(KEY_TIP, c.index.entries[c.tip().to_u64()].hash.bytes)
     batch.put(KEY_GENESIS, c.params.genesis_hash.bytes)
     write_state(c.dir, mut c.db, batch)?
@@ -332,7 +371,7 @@ pub fn Chain.has_recent_coin(c: Chain, outpoint: bitcoin.OutPoint) -> bool {
 
 /// The bytes of a block that has data, as nodes send them.
 pub fn Chain.read_raw_block(c: Chain, at: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { ChainError } {
-    let .Some(place) = c.index.entries[at.to_u64()].data else { fail .Corrupt }
+    let .Some(place) = c.index.entries[at.to_u64()].data else { fail .Pruned }
     let raw = files_read(c.blocks, place)?
     let d = bitcoin.Decoder.new(raw)
     let header = bitcoin.BlockHeader.read(mut d) catch { _ => fail .Corrupt }
@@ -342,7 +381,7 @@ pub fn Chain.read_raw_block(c: Chain, at: u32) -> std.bytes.Bytes needs { std.sy
 
 /// Reads a block that has data.
 pub fn Chain.read_block(c: Chain, at: u32) -> bitcoin.Block needs { std.sys.Fs } fails { ChainError } {
-    let .Some(place) = c.index.entries[at.to_u64()].data else { fail .Corrupt }
+    let .Some(place) = c.index.entries[at.to_u64()].data else { fail .Pruned }
     let raw = files_read(c.blocks, place)?
     let block = bitcoin.Block.decode(raw) catch { _ => fail .Corrupt }
     if block.header != c.index.entries[at.to_u64()].header { fail .Corrupt }
@@ -350,7 +389,7 @@ pub fn Chain.read_block(c: Chain, at: u32) -> bitcoin.Block needs { std.sys.Fs }
 }
 
 priv fn read_undo(c: Chain, at: u32) -> Undo needs { std.sys.Fs } fails { ChainError } {
-    let .Some(place) = c.index.entries[at.to_u64()].undo else { fail .Corrupt }
+    let .Some(place) = c.index.entries[at.to_u64()].undo else { fail .Pruned }
     let raw = files_read(c.undos, place)?
     let bytes: [u8] = raw
     if bytes.len() < 32 { fail .Corrupt }
@@ -371,6 +410,7 @@ pub fn Chain.submit_header(mut c: Chain, header: bitcoin.BlockHeader, now: i64) 
     if c.index.entries[parent.to_u64()].failed { fail .Invalid(.BadParent) }
     check_header(c.index, parent, header, now, c.params) catch { e => fail rule(e) }
     let at = c.index.add(header, parent)
+    if c.index.entries[at.to_u64()].work > c.index.entries[c.best_header.to_u64()].work { c.best_header = at }
     c.dirty.insert(at)
     at
 }
@@ -378,6 +418,13 @@ pub fn Chain.submit_header(mut c: Chain, header: bitcoin.BlockHeader, now: i64) 
 /// Stores a block without moving to the best chain: [[Chain.advance]] does that. `now` is the current Unix
 /// time. Fails with `.Invalid` if the block breaks a rule that needs no unspent outputs.
 pub fn Chain.store_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let at = c.check_new_block(block, now)?
+    if c.index.entries[at.to_u64()].data is .None { c.store(at, block)? }
+    at
+}
+
+/// Checks what [[Chain.store_block]] says, and returns the block's position. If it has data, it was here already.
+pub fn Chain.check_new_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { secp.Native } fails { ChainError } {
     // These rules don't mark the block as failed: the header may be good and someone may have changed
     // the transactions on the way.
     bitcoin.check_block(block, c.params) catch { e => fail rule(e) }
@@ -394,7 +441,6 @@ pub fn Chain.store_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 ne
         if !about_witness { c.mark_failed(at) }
         fail rule(e)
     }
-    c.store(at, block)?
     at
 }
 
@@ -403,7 +449,7 @@ pub fn Chain.store_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 ne
 ///
 /// Fails with `.Invalid` if this block turns out to break a rule. The chain is still usable then. An
 /// earlier block may be the one at fault: see [[Chain.take_failures]].
-pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
+pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let had_data = c.index.find(block.header.hash()) is .Some(old) && c.index.entries[old.to_u64()].data is .Some(_)
     let at = c.store_block(block, now)?
     if had_data { return at }
@@ -418,7 +464,7 @@ pub fn Chain.submit_block(mut c: Chain, block: bitcoin.Block, now: i64) -> u32 n
 
 /// Moves towards the best chain, but connects at most `max` blocks. Returns whether there are more to
 /// connect. In between, the tip can have less work than before.
-pub fn Chain.advance(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native } fails { ChainError } {
+pub fn Chain.advance(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     c.connect_up_to(max)?
 }
 
@@ -428,11 +474,18 @@ pub fn Chain.take_failures(mut c: Chain) -> Vec<Failure> { std.mem.replace(mut c
 /// The blocks that joined and left the best chain since the last call, in the order it happened.
 pub fn Chain.take_steps(mut c: Chain) -> Vec<Step> { std.mem.replace(mut c.steps, []) }
 
-/// Writes the block's data, and makes it and the blocks that waited for it candidates.
-priv fn Chain.store(mut c: Chain, at: u32, block: bitcoin.Block) needs { std.sys.Fs } fails { ChainError } {
-    let place = files_append(mut c.blocks, block.encode(.Include))?
+/// Writes the block's data.
+pub fn Chain.store(mut c: Chain, at: u32, block: bitcoin.Block) needs { std.sys.Fs } fails { ChainError } {
+    let bytes = block.encode(.Include)
+    let file = next_file(mut c.blocks, bytes.len().to_u32())
+    let place = files_append(mut c.blocks, file, bytes, c.index.entries[at.to_u64()].height)?
+    c.attach(at, place, block.txs.len().to_u32())
+}
+
+/// Notes where the block's data is, and makes it and the blocks that waited for it candidates.
+pub fn Chain.attach(mut c: Chain, at: u32, place: Place, tx_count: u32) {
     c.index.entries[at.to_u64()].data = .Some(place)
-    c.index.entries[at.to_u64()].tx_count = block.txs.len().to_u32()
+    c.index.entries[at.to_u64()].tx_count = tx_count
     c.dirty.insert(at)
     let parent = c.index.entries[at.to_u64()].parent
     if parent != at && !c.index.entries[parent.to_u64()].linked {
@@ -444,10 +497,13 @@ priv fn Chain.store(mut c: Chain, at: u32, block: bitcoin.Block) needs { std.sys
     while done < ready.len() {
         let next = ready[done]
         done += 1
-        c.index.entries[next.to_u64()].linked = true
-        c.index.entries[next.to_u64()].order = c.next_order
-        c.next_order += 1
-        c.dirty.insert(next)
+        // One that was here before keeps its order.
+        if !c.index.entries[next.to_u64()].linked {
+            c.index.entries[next.to_u64()].linked = true
+            c.index.entries[next.to_u64()].order = c.next_order
+            c.next_order += 1
+            c.dirty.insert(next)
+        }
         if !c.index.entries[next.to_u64()].failed { c.candidates.push(next) }
         if c.waiting.remove(next) is .Some(children) { ready.append_copy(children) }
     }
@@ -465,6 +521,27 @@ priv fn Chain.mark_failed(mut c: Chain, at: u32) {
             c.dirty.insert(i.to_u32())
         }
     }
+    if c.index.entries[c.best_header.to_u64()].failed { c.find_best_header() }
+}
+
+priv fn Chain.find_best_header(mut c: Chain) {
+    c.best_header = c.tip()
+    for i in 0..c.index.entries.len() {
+        let is_more = c.index.entries[i].work > c.index.entries[c.best_header.to_u64()].work
+        if is_more && !c.index.entries[i].failed { c.best_header = i.to_u32() }
+    }
+}
+
+/// Whether the scripts of a block can go unchecked: it comes before one that many people checked, and it's
+/// deep in the best chain that we know of. All the other rules are checked anyway.
+priv fn Chain.is_assumed_valid(c: Chain, at: u32) -> bool {
+    let .Some(known) = c.index.find(c.params.assumed_valid) else { return false }
+    let best = c.index.entries[c.best_header.to_u64()]
+    if !c.index.has(known, at) || !c.index.has(c.best_header, at) || best.work < c.params.min_chain_work { return false }
+    // Whoever lies to us about that block has to have done two weeks of work on top of this one.
+    let above = best.work.wrapping_sub(c.index.entries[at.to_u64()].work)
+    let time = above.wrapping_mul_u64(c.params.pow_spacing.to_u64()).div(bitcoin.block_work(best.header.bits)) ?? uint.U256.ZERO
+    time > uint.U256.from_u64(ASSUMED_VALID_DEPTH)
 }
 
 /// Whether the block at `a` should be the tip rather than the one at `b`: more work wins, then the one
@@ -487,11 +564,11 @@ priv fn Chain.find_candidates(mut c: Chain) {
 }
 
 /// Moves to the best chain. Blocks that turn out to be invalid go in `failures`.
-priv fn Chain.activate(mut c: Chain) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+priv fn Chain.activate(mut c: Chain) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let _ = c.connect_up_to(std.u64.MAX)?
 }
 
-priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native } fails { ChainError } {
+priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let left = max
     loop {
         // The tip may be halfway to a chain that failed, so it's only a candidate if it's in the list.
@@ -508,9 +585,17 @@ priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, 
 
         let path: Vec<u32> = []
         let next = target
+        let missing: Option<u32> = .None
         while !c.is_active(next) {
             path.push(next)
+            if c.index.entries[next.to_u64()].data is .None { missing = .Some(next) }
             next = c.index.entries[next.to_u64()].parent
+        }
+        if missing is .Some(at) {
+            // It was deleted to save space, so it has to come again.
+            c.waiting.push_entry(at, target)
+            c.candidates.retain { k => k != target }
+            continue
         }
         while c.tip() != next { c.disconnect_tip(true)? }
         while !path.is_empty() {
@@ -539,19 +624,25 @@ priv fn Chain.connect_up_to(mut c: Chain, max: u64) -> bool needs { std.sys.Fs, 
 }
 
 /// Applies the block after the tip.
-priv fn Chain.connect(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+priv fn Chain.connect(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let block = c.read_block(at)?
-    let undo = connect_block(mut c.coins, mut c.db, c.index, at, block, c.params)?
+    let with_scripts = !c.is_assumed_valid(at)
+    let undo = connect_block(mut c.coins, mut c.db, c.index, at, block, c.params, c.options.threads, with_scripts)?
     if c.index.entries[at.to_u64()].undo is .None {
         let bytes = undo.encode()
         let checksum = bitcoin.sha256d(bytes)
         bytes.push_bytes(checksum.bytes)
-        c.index.entries[at.to_u64()].undo = .Some(files_append(mut c.undos, bytes)?)
+        // The two files with the same number go away together.
+        let file = if c.index.entries[at.to_u64()].data is .Some(place) { place.file } else { 0 }
+        c.index.entries[at.to_u64()].undo = .Some(files_append(mut c.undos, file, bytes, c.index.entries[at.to_u64()].height)?)
         c.dirty.insert(at)
     }
     c.active.push(at)
     c.steps.push(.Connected(at))
     c.save_if_full()?
+    c.prune_if_full()?
+    // One step for each block is enough to keep up with what they add.
+    let _ = tidy_state(mut c.db)?
 }
 
 priv fn Chain.disconnect_tip(mut c: Chain, goes_back: bool) needs { std.sys.Fs } fails { ChainError } {
@@ -575,9 +666,15 @@ priv fn Chain.save_if_full(mut c: Chain) needs { std.sys.Fs } fails { ChainError
 priv const MAX_GOING_BACK: u64 = 10
 
 /// Treats a block as invalid from now on, and moves to the best chain without it.
-pub fn Chain.invalidate(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+pub fn Chain.invalidate(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     // Nothing can replace the genesis block.
     assert at != 0
+    if c.is_active(at) {
+        for h in c.index.entries[at.to_u64()].height..c.height() + 1 {
+            let e = c.index.entries[c.at_height(h).to_u64()]
+            if e.data is .None || e.undo is .None { fail .Pruned }
+        }
+    }
     c.mark_failed(at)
     if c.is_active(at) {
         let count: u64 = 0
@@ -591,7 +688,7 @@ pub fn Chain.invalidate(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native }
 }
 
 /// Forgets that a block was invalid, and the ones before and after it too, and moves to the best chain.
-pub fn Chain.reconsider(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+pub fn Chain.reconsider(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     for i in 0..c.index.entries.len() {
         let k = i.to_u32()
         if c.index.entries[i].failed && (c.index.has(at, k) || c.index.has(k, at)) {
@@ -600,11 +697,12 @@ pub fn Chain.reconsider(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native }
         }
     }
     c.find_candidates()
+    c.find_best_header()
     c.activate()?
 }
 
 /// Prefers a block over others with the same work, as if it had come first.
-pub fn Chain.prefer(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+pub fn Chain.prefer(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     if c.index.entries[at.to_u64()].work < c.index.entries[c.tip().to_u64()].work { return }
     c.index.entries[at.to_u64()].order = c.next_precious
     c.next_precious -= 1
@@ -619,7 +717,7 @@ pub fn Chain.test_block(
     block: bitcoin.Block,
     now: i64,
     has_root: bool,
-) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let parent = c.tip()
     if block.header.prev_block != c.tip_hash() { fail .Invalid(.UnknownParent) }
     if has_root { bitcoin.check_merkle_root(block) catch { e => fail rule(e) } }
@@ -628,7 +726,7 @@ pub fn Chain.test_block(
     check_block_context(c.index, parent, block, c.params) catch { e => fail rule(e) }
     // The rules look at the block's place in the tree.
     let at = c.index.add(block.header, parent)
-    let result = try connect_block(mut c.coins, mut c.db, c.index, at, block, c.params)
+    let result = try connect_block(mut c.coins, mut c.db, c.index, at, block, c.params, c.options.threads, true)
     let height = c.index.entries[at.to_u64()].height
     remove_last(mut c.index)
     let undo = result?
@@ -659,4 +757,15 @@ pub fn Chain.each_coin(mut c: Chain, each: |bitcoin.OutPoint, Coin| -> ()) needs
 /// About how many bytes the files with blocks take.
 pub fn Chain.size_on_disk(c: Chain) -> u64 {
     files_size(c.blocks) + files_size(c.undos)
+}
+
+/// Merges some tables of the database, when there is nothing more urgent. Returns whether there may be more
+/// to do.
+pub fn Chain.tidy(mut c: Chain) -> bool needs { std.sys.Fs } fails { ChainError } { tidy_state(mut c.db)? }
+
+/// The height that the chain will have once every stored block is connected, if they are all good.
+pub fn Chain.goal_height(c: Chain) -> u32 {
+    let height = c.height()
+    for at in c.candidates { height = std.num.max(height, c.index.entries[at.to_u64()].height) }
+    height
 }

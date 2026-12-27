@@ -114,7 +114,7 @@ test "old block versions stop at each soft fork" {
         let oldest: i32 = if height >= 9 { 4 } else if height >= 7 { 3 } else if height >= 5 { 2 } else { 1 }
         let time = ix.entries[(height - 1).to_u64()].header.time + 1
         assert verdict(ix, height - 1, oldest, time, time.to_i64(), params) == "ok"
-        if oldest > 1 { assert verdict(ix, height - 1, oldest - 1, time, time.to_i64(), params) == "bad-version" }
+        if oldest > 1 { assert verdict(ix, height - 1, oldest - 1, time, time.to_i64(), params) == "bad-version(0x0000000${oldest - 1})" }
     }
 }
 

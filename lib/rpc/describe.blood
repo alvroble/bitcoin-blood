@@ -220,6 +220,7 @@ priv fn read_spent(c: chain.Chain, at: u32) -> Vec<Vec<chain.Coin>> needs { std.
 }
 
 priv fn read_block(c: chain.Chain, at: u32) -> bitcoin.Block needs { std.sys.Fs } fails { Problem } {
+    if c.index.entries[at.to_u64()].is_pruned() { fail problem(MISC_ERROR, "Block not available (pruned data)") }
     if c.index.entries[at.to_u64()].data is .None { fail problem(MISC_ERROR, "Block not available (not fully downloaded)") }
     c.read_block(at) catch { e => fail .Chain(e) }
 }

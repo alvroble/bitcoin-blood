@@ -7,7 +7,7 @@ Package {
     version: "0.1.0"
     src: "."
     caps: [.Fs, .Net, .Random, .Clock, .Process]
-    test_caps: [.Env]
+    test_caps: [.Env, .Scheduler]
     deps: [
         Dep { name: "bitcoin" }
         Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }

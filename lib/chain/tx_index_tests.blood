@@ -11,7 +11,7 @@ priv fn finds_coinbase(mut c: Chain, height: u32) -> bool needs { std.sys.Fs } {
 }
 
 test "the index finds transactions, follows reorganizations and survives a restart" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let blocks = branches()
         let c = Chain.open("/node", regtest(), Options {})?
         for k in 0..3u64 { assert submit(mut c, blocks[k]) == "ok" }

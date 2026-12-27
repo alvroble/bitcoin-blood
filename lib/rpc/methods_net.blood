@@ -134,7 +134,7 @@ priv const VERSION: u64 = 10_000
 priv fn getnetworkinfo(v: Service, n: p2p.Node) -> Json {
     let inbound: u64 = 0
     for p in n.peers { if p.kind == p2p.Kind.Inbound { inbound += 1 } }
-    let services = p2p.our_services(v.options.encrypt)
+    let services = p2p.our_services(v.options.encrypt, n.chain.is_pruning())
     let networks: Vec<Json> = []
     for name in ["ipv4", "ipv6", "onion", "i2p", "cjdns"] {
         let reachable = name == "ipv4" || name == "ipv6"
@@ -154,7 +154,7 @@ priv fn getnetworkinfo(v: Service, n: p2p.Node) -> Json {
     out.set("localservicesnames", service_names(services))
     out.set("localrelay", flag(n.config.relay_txs))
     out.set("timeoffset", uint_of(0))
-    out.set("networkactive", flag(true))
+    out.set("networkactive", flag(n.is_online))
     out.set("connections", uint_of(n.peers.len()))
     out.set("connections_in", uint_of(inbound))
     out.set("connections_out", uint_of(n.peers.len() - inbound))
@@ -229,12 +229,17 @@ priv fn addpeeraddress(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { P
     let found = p2p.Address.parse(a.text(0)?, port.to_u16())
     let done = false
     if found is .Some(at) {
-        let services = p2p.our_services(false)
+        let services = p2p.our_services(false, false)
         done = n.book.add(p2p.PeerAddress { address: at, services, time: now.wall.to_u32() }, at, now.wall)
         if done && a.flag_or(2, false)? { n.book.good(at, services, now.wall) }
     }
     out.set("success", flag(done))
     out
+}
+
+priv fn setnetworkactive(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    n.set_online(a.flag_or(0, true)?, now)
+    flag(n.is_online)
 }
 
 priv fn disconnectnode(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {

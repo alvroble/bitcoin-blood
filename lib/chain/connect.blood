@@ -119,7 +119,9 @@ priv fn connect_txs(
     mut undo: Undo,
     mut pending: Vec<Pending>,
     mut applied: u64,
-) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    threads: u64,
+    with_scripts: bool,
+) needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let height = ix.entries[at.to_u64()].height
     let parent = ix.entries[at.to_u64()].parent
     let flags = script_flags(ix.entries[at.to_u64()].hash, height, params)
@@ -164,15 +166,41 @@ priv fn connect_txs(
     for output in block.txs[0].outputs { paid += output.value }
     if paid > fees + bitcoin.block_subsidy(height, params) { fail rule(.CoinbaseAmount) }
 
-    for item in pending {
-        for i in 0..block.txs[item.tx].inputs.len() {
-            script.verify_input(block.txs[item.tx], item.data, i, flags) catch { e => fail .Invalid(.Script(e)) }
-        }
+    if with_scripts { check_scripts(block, pending, flags, threads)? }
+}
+
+/// One input whose script is to be checked: its transaction in the list of pending ones, and its number.
+@derive(Copy)
+priv struct Check {
+    priv item: u64
+    priv input: u64
+}
+
+// How many inputs a thread takes at a time, at least.
+priv const CHECKS_AT_ONCE: u64 = 16
+
+/// Checks the scripts of a block, in up to `threads` threads or, if it's 0, as many as the computer has cores. This is most of the work of
+/// a block, and no input depends on another. If several fail, the first one is the reason, as with one thread.
+priv fn check_scripts(block: bitcoin.Block, pending: [Pending], flags: script.Flags, threads: u64) needs { secp.Native, std.tasks.Tasks } fails { ChainError } {
+    let checks: Vec<Check> = []
+    for k in 0..pending.len() {
+        for i in 0..block.txs[pending[k].tx].inputs.len() { checks.push(Check { item: k, input: i }) }
     }
+    // With as many parts as threads, no more than those have something to do.
+    let part = if threads == 0 { CHECKS_AT_ONCE } else { std.num.max(CHECKS_AT_ONCE, (checks.len() + threads - 1) / threads) }
+    let found = std.tasks.par_map_dynamic(checks.view_of(), part, |c: Check| -> Option<script.ScriptError> {
+        let item = pending[c.item]
+        match try script.verify_input(block.txs[item.tx], item.data, c.input, flags) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e),
+        }
+    })
+    for f in found { if f is .Some(e) { fail .Invalid(.Script(e)) } }
 }
 
 /// Applies a block to the unspent outputs, and returns what undoes it (Bitcoin Core's
-/// `ConnectBlock`). If the block breaks a rule, the outputs stay as they were.
+/// `ConnectBlock`). If the block breaks a rule, the outputs stay as they were. `with_scripts` is whether to
+/// check the scripts too.
 priv fn connect_block(
     mut coins: Coins,
     mut db: kv.KvDb,
@@ -180,11 +208,13 @@ priv fn connect_block(
     at: u32,
     block: bitcoin.Block,
     params: bitcoin.Params,
-) -> Undo needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    threads: u64,
+    with_scripts: bool,
+) -> Undo needs { std.sys.Fs, secp.Native, std.tasks.Tasks } fails { ChainError } {
     let undo = Undo { spent: [] }
     let pending: Vec<Pending> = []
     let applied: u64 = 0
-    let result = try connect_txs(mut coins, mut db, ix, at, block, params, mut undo, mut pending, mut applied)
+    let result = try connect_txs(mut coins, mut db, ix, at, block, params, mut undo, mut pending, mut applied, threads, with_scripts)
     if result is .Err(error) {
         let _ = undo_txs(mut coins, mut db, block, undo, applied, ix.entries[at.to_u64()].height)?
         fail error

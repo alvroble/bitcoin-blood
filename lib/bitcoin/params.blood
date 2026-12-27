@@ -51,6 +51,11 @@ pub struct Params {
     /// The real chain has at least this much work. A node ignores blocks from chains with less, so nobody
     /// can fill its disk with easy ones.
     pub min_chain_work: uint.U256 = uint.U256.ZERO
+    /// A block of the real chain that many people checked. The scripts of the ones before it can go unchecked
+    /// to save time. Zero to check them all.
+    pub assumed_valid: Hash256 = Hash256.ZERO
+    /// Old blocks can only be deleted when the chain is at least this high.
+    pub prune_after: u32 = 1000
     /// Host names that give the addresses of some nodes.
     pub dns_seeds: Vec<str> = []
     /// While a header chain hasn't shown enough work, remember one bit of every this many headers.
@@ -112,7 +117,9 @@ pub fn Params.of(network: Network) -> Params {
             p2sh_exception: known_hash("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22")
             taproot_exception: known_hash("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad")
             min_chain_work: known_work("000000000000000000000000000000000000000145ec036acc5ba740052af1a0")
+            assumed_valid: known_hash("00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3")
             header_commitment_period: 649
+            prune_after: 100_000
             header_buffer: 15400
             dns_seeds: [
                 "dnsseed.bluematt.me",
@@ -139,6 +146,7 @@ pub fn Params.of(network: Network) -> Params {
             segwit_height: 834_624
             p2sh_exception: known_hash("00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105")
             min_chain_work: known_work("0000000000000000000000000000000000000000000017f49f702147f10c0eb6")
+            assumed_valid: known_hash("00000000b318a3703d14a844c55ef507f4c2fc8f8766e24271fd43c180c51637")
             header_commitment_period: 682
             header_buffer: 14613
             dns_seeds: [
@@ -157,6 +165,7 @@ pub fn Params.of(network: Network) -> Params {
             min_difficulty_blocks: true
             bip94: true
             min_chain_work: known_work("000000000000000000000000000000000000000000000e346a558455ade8eca9")
+            assumed_valid: known_hash("0000000021df65b91665a342e26ceb05e54826ad7d8fcd40316230058fa3b865")
             header_commitment_period: 616
             header_buffer: 16199
             dns_seeds: [
@@ -172,6 +181,7 @@ pub fn Params.of(network: Network) -> Params {
             pow_limit: uint.U256 { limbs: [0, 0, 0, 0x00000377ae000000] }
             signet_challenge: std.enc.hex_decode_vec(SIGNET_CHALLENGE) ?? []
             min_chain_work: known_work("00000000000000000000000000000000000000000000000000001090e9dc1520")
+            assumed_valid: known_hash("00000002a5e0ba0498f1e9f4591af0b66b63c654665efe65206fd0ae7bbaf923")
             header_commitment_period: 629
             header_buffer: 15885
             dns_seeds: [

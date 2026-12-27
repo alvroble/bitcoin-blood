@@ -205,7 +205,14 @@ priv fn gettransaction(v: Service, w: wallet.Wallet, n: p2p.Node, a: Args) -> Js
     out
 }
 
+/// Blocks that were deleted can't be looked at again.
+priv fn need_blocks_since(n: p2p.Node, height: u32) fails { Problem } {
+    if n.chain.has_blocks_since(height) { return }
+    fail problem(MISC_ERROR, "Can't rescan beyond pruned data. Use RPC call getblockchaininfo to determine your pruned height.")
+}
+
 priv fn rescan(mut w: wallet.Wallet, n: p2p.Node, from: u32, to: u32, now: p2p.Now) needs { std.sys.Fs, secp.Native } fails { Problem } {
+    need_blocks_since(n, from)?
     w.rescan(n.chain, from, to, now.wall) catch { e => fail .Chain(e) }
     w.rescan_pool(n.pool, now.wall)
 }

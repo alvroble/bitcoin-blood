@@ -3,7 +3,7 @@ namespace chain
 priv fn regtest() -> bitcoin.Params { bitcoin.Params.of(.Regtest) }
 
 /// Submits a block and returns "ok" or why not.
-priv fn submit(mut c: Chain, block: bitcoin.Block) -> str needs { std.sys.Fs, secp.Native } {
+priv fn submit(mut c: Chain, block: bitcoin.Block) -> str needs { std.sys.Fs, secp.Native, std.tasks.Tasks } {
     match try c.submit_block(block, NOW) {
         .Ok(_) => "ok",
         .Err(.Invalid(why)) => why.reason(),
@@ -14,7 +14,7 @@ priv fn submit(mut c: Chain, block: bitcoin.Block) -> str needs { std.sys.Fs, se
 priv fn open_error(
     dir: str,
     params: bitcoin.Params,
-) -> Option<ChainError> needs { std.sys.Fs, std.sys.Random, secp.Native } {
+) -> Option<ChainError> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } {
     match try Chain.open(dir, params.clone(), Options {}) {
         .Ok(c) => {
             c.abandon()
@@ -27,7 +27,7 @@ priv fn open_error(
 priv fn is_sound(mut c: Chain) -> bool needs { std.sys.Fs } { holds_its_coinbases(mut c) ?? false }
 
 test "a chain on the real disk is still there after closing it" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, secp.Native } {
         let temp = std.r#test.TempDir.new()?
         defer { let _ = try temp.close() }
         let dir = temp.path()
@@ -50,7 +50,7 @@ test "a chain on the real disk is still there after closing it" {
 }
 
 test "blocks can arrive in any order after their headers" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let blocks = branches()
         let c = Chain.open("/node", regtest(), Options {})?
         assert submit(mut c, blocks[1]) == "prev-blk-not-found"
@@ -70,7 +70,7 @@ test "blocks can arrive in any order after their headers" {
 }
 
 test "after a bad block the chain goes back to the best good one, and remembers the bad one" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let blocks = branches()
         let genesis = bitcoin.genesis_block(.Regtest).header
         // A branch whose second block claims too much, with two more blocks on top.
@@ -106,7 +106,7 @@ test "after a bad block the chain goes back to the best good one, and remembers 
 }
 
 test "damage in the block files doesn't pass for a block" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
         let blocks = branches()
         let c = Chain.open("/node", regtest(), Options {})?
         for i in 0..3u64 { assert submit(mut c, blocks[i]) == "ok" }

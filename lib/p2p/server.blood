@@ -311,7 +311,7 @@ priv fn Server.accept_all(
             .Ok(fd) => {
                 let raw = std.os.into_raw(move fd)
                 let address = remote_address(raw)
-                if !n.make_room(address, now) {
+                if !n.is_online || !n.make_room(address, now) {
                     close_raw(raw)
                     continue
                 }
@@ -331,6 +331,7 @@ priv fn Server.dial(
     encrypt: bool,
     now: Now,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native } {
+    if !n.is_online { return }
     let transport: Option<Transport> = if encrypt { (try Transport.encrypted(s.magic)).ok() } else { .Some(Transport.plain(s.magic)) }
     match move try std.sys.Net.connect_start(dial.address.to_socket()) {
         .Ok(.Connected { fd }) => {
@@ -528,6 +529,10 @@ priv fn Server.dial_more(
             if !open { s.dial(mut n, Dial { address, kind: .Manual }, s.options.encrypt, now) }
         }
     }
+    if !n.is_online {
+        for k in 0..s.connections.len() { if s.connections[k].is_dialing { s.connections[k].is_dead = true } }
+        return
+    }
     if n.needs_seeds() && now.ms >= s.next_seeds {
         s.next_seeds = now.ms + SEEDS_INTERVAL
         ask_seeds(mut n, now)
@@ -567,7 +572,7 @@ pub fn Server.step(
     mut s: Server,
     mut n: Node,
     max_wait: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, secp.Native, Sockets } fails { chain.ChainError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, secp.Native, Sockets, std.tasks.Tasks } fails { chain.ChainError } {
     let is_busy = n.has_work
     for c in s.connections {
         if c.has_input && !n.is_busy(c.id) && c.transport.output.len() <= MAX_OUTPUT { is_busy = true }

@@ -29,6 +29,7 @@ priv const TABLE: str = """
     Blockchain gettxoutsetinfo hash_type:s? hash_or_height:*? use_index:b?
     Blockchain gettxspendingprevout outputs:a mempool_only:b+ return_spending_tx:b+ options:o?
     Blockchain preciousblock blockhash:s
+    Blockchain pruneblockchain height:n
     Blockchain importmempool filepath:s options:o?
     Blockchain savemempool
     Blockchain scantxoutset action:s scanobjects:a?
@@ -57,6 +58,7 @@ priv const TABLE: str = """
     Network getconnectioncount
     Network getnettotals
     Network getnetworkinfo
+    Network setnetworkactive state:b
     Network getpeerinfo
     Network listbanned
     Network ping

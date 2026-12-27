@@ -96,6 +96,9 @@ priv fn importdescriptors(mut n: p2p.Node, mut w: wallet.Wallet, a: Args, now: p
     let since = n.chain.index.entries[tip.to_u64()].header.time.to_i64()
     let is_new = false
     let list: Vec<Json> = []
+    let oldest = since
+    for item in as_list(a.at(0))? { oldest = std.num.min(oldest, std.num.max(import_time(item, n.chain.index.median_time(tip))?, 1)) }
+    need_blocks_since(n, first_since(n.chain, oldest))?
     for item in as_list(a.at(0))? {
         let time = std.num.max(import_time(item, n.chain.index.median_time(tip))?, 1)
         let warnings: Vec<str> = []

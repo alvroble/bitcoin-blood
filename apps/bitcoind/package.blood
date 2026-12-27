@@ -3,7 +3,7 @@ Package {
     name: "bitcoind"
     src: "."
     entry: "bitcoind.main"
-    caps: [.Fs, .Env, .Stdio, .Net, .Random, .Clock, .Process]
+    caps: [.Fs, .Env, .Stdio, .Net, .Random, .Clock, .Process, .Scheduler]
     deps: [
         Dep { name: "bitcoin" }
         Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }

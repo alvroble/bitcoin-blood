@@ -290,7 +290,7 @@ priv fn run_work(
     mut n: p2p.Node,
     mut s: p2p.Server,
     warmup: Option<str>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets } fails { chain.ChainError } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets, std.tasks.Tasks } fails { chain.ChainError } {
     // The next call is at the end.
     while !w.calls.is_empty() {
         let call: Json = w.calls[w.calls.len() - 1].clone()
@@ -322,7 +322,7 @@ priv fn run_work(
 
 /// Reads requests, answers them and sends the answers. Call it after each step of the p2p server.
 pub fn Server.step(mut r: Server, mut v: Service, mut n: p2p.Node, mut s: p2p.Server) needs {
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets, std.tasks.Tasks
 } fails { chain.ChainError } {
     let now = real_ms()
     for k in 0..r.listeners.len() {

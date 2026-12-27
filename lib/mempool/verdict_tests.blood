@@ -73,7 +73,7 @@ priv fn play(
     mut c: chain.Chain,
     f: [str],
     mut now: i64,
-) -> (str, str) needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+) -> (str, str) needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     match f[0] {
         "time" => { now = f[1].parse_i64() ?? 0 }
         "block" => {
@@ -189,7 +189,7 @@ priv fn play(
 }
 
 /// Repeats what a file says, and returns the first line where we differ from Bitcoin Core.
-priv fn replay(text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn replay(text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let c = chain.Chain.open("/node", bitcoin.Params.of(.Regtest), chain.Options {})?
     let bad: Vec<str> = []
     match try replay_on(mut c, text) {
@@ -200,7 +200,7 @@ priv fn replay(text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.N
     bad
 }
 
-priv fn replay_on(mut c: chain.Chain, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
+priv fn replay_on(mut c: chain.Chain, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native, std.tasks.Tasks } fails { chain.ChainError } {
     let p = Pool.new(300_000_000) catch { _ => fail .Io }
     let e = Estimator.new() catch { _ => fail .Io }
     let bad: Vec<str> = []
@@ -222,7 +222,7 @@ priv fn replay_on(mut c: chain.Chain, text: str) -> Vec<str> needs { std.sys.Fs,
 
 test "Bitcoin Core gives the same verdicts and keeps the same transactions" {
     let path = "lib/mempool/testdata/verdicts.tsv"
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
         if std.sys.Env.var("MEMPOOL_VERDICTS") is .Some(given) { path = given }
         let text = std.sys.Fs.read_text(path)?
         provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {

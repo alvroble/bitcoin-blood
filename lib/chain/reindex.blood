@@ -1,0 +1,169 @@
+/// Makes the database again from the files with blocks, for when it's damaged. It takes long, so it goes file
+/// by file, and a note in the directory says that it isn't over. After a stop it starts again from the first
+/// file, but it goes fast over the blocks that it had.
+namespace chain
+
+priv fn import_note(dir: str) -> str { "$dir/reindexing" }
+
+priv fn is_importing(dir: str) -> bool needs { std.sys.Fs } fails { ChainError } {
+    std.sys.Fs.exists(import_note(dir)) catch { _ => fail .Io }
+}
+
+// More than what the genesis block takes, which a crash can leave behind.
+priv const FIRST_RECORD: u64 = 1000
+
+/// Whether there are blocks that some database knew about.
+priv fn has_old_files(dir: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat("$dir/blocks/blk00000.dat") {
+        .Ok(found) => found.len > FIRST_RECORD,
+        .Err(_) => false,
+    }
+}
+
+/// Forgets everything but the blocks. The next [[Chain.open]] starts to read them, and [[Chain.import_file]]
+/// goes on. Files that come after a missing one go away, because nothing could join their blocks.
+pub fn start_reindex(dir: str) needs { std.sys.Fs, std.sys.Random } fails { ChainError } {
+    make_dirs(dir) catch { _ => fail .Io }
+    // Another process may be using them. Any other problem is why we're here.
+    match move try open_state(dir) {
+        .Ok(db) => db.close_quiet(),
+        .Err(.Locked) => fail .Locked,
+        .Err(_) => {}
+    }
+    try { wipe_all_but_blocks(dir)? } catch { _ => fail .Io }
+}
+
+priv fn wipe_all_but_blocks(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blocks = "$dir/blocks"
+    std.sys.Fs.make_dir_all(blocks)?
+    std.sys.Fs.write_durable(import_note(dir), b"1", .Stable)?
+    wipe_state(dir)?
+    let probe = open_files(blocks, "blk", [0; 4], (0, 0), FILE_LIMIT)
+    let count: u32 = 0
+    while std.sys.Fs.exists(file_path(probe, count))? { count += 1 }
+    for entry in std.sys.Fs.list(blocks)? {
+        let is_undo = entry.name.starts_with("rev") && entry.name.ends_with(".dat")
+        let is_block = entry.name.starts_with("blk") && entry.name.ends_with(".dat")
+        let number = entry.name.replace("blk", "").replace(".dat", "").parse_u64() catch { _ => std.u64.MAX }
+        if is_undo || (is_block && number >= count.to_u64()) { std.sys.Fs.remove("$blocks/${entry.name}")? }
+    }
+}
+
+priv fn wipe_state(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(state_path(dir))? { std.sys.Fs.remove_tree(state_path(dir))? }
+    if std.sys.Fs.exists(note_path(dir))? { std.sys.Fs.remove(note_path(dir))? }
+}
+
+/// Forgets which outputs are unspent, but not which blocks are where. The next [[Chain.open]] is at the genesis
+/// block and [[Chain.advance]] connects the rest again. It can't work if some blocks were deleted.
+pub fn reset_coins(dir: str, params: bitcoin.Params) needs { std.sys.Fs, std.sys.Random } fails { ChainError } {
+    make_dirs(dir) catch { _ => fail .Io }
+    let db = open_state(dir)?
+    let loaded = try load(mut db, params)
+    db.close_quiet()
+    let old = loaded?
+    if old.has_pruned { fail .Pruned }
+    if old.tip is .None { return }
+    let batch = kv.WriteBatch.new()
+    for e in old.index.entries {
+        let kept = Entry { undo: .None, ..e.clone() }
+        batch.put(entry_key(e.hash), write_entry(kept))
+    }
+    write_end(mut batch, KEY_BLOCKS_END, old.blocks_end)
+    batch.put(KEY_TIP, params.genesis_hash.bytes)
+    batch.put(KEY_GENESIS, params.genesis_hash.bytes)
+    // If something fails from here on, the files with blocks are still there for a full reindex.
+    wipe_state(dir) catch { _ => fail .Io }
+    make_dirs(dir) catch { _ => fail .Io }
+    let fresh = open_state(dir)?
+    let written = try write_state(dir, mut fresh, batch)
+    fresh.close_quiet()
+    written?
+}
+
+/// Whether [[Chain.import_file]] has more to do.
+pub fn Chain.is_importing(c: Chain) -> bool { c.importing is .Some(_) }
+
+/// Adds the blocks of the next file to a database that is being made again. Returns how many files it has read.
+pub fn Chain.import_file(mut c: Chain, now: i64) -> u32 needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let .Some(file) = c.importing else { return 0 }
+    let path = file_path(c.blocks, file)
+    if !(std.sys.Fs.exists(path) catch { _ => fail .Io }) {
+        c.end_import()?
+        return file
+    }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .Io }
+    let at: u64 = 0
+    while at + RECORD_HEADER.to_u64() + 80 <= bytes.len() {
+        if !std.bytes.starts_with(bytes[at..bytes.len()], c.blocks.magic) {
+            at += 1
+            continue
+        }
+        let size = std.bytes.load_u32_le(bytes, at + 4)
+        let start = at + RECORD_HEADER.to_u64()
+        // What isn't a whole block was cut off by a crash. Another one may come later.
+        if size < 80 || start + size.to_u64() > bytes.len() {
+            at += 1
+            continue
+        }
+        let place = Place { file, offset: start.to_u32(), size }
+        if c.import_block(place, bytes[start..start + size.to_u64()], now)? { at = start + size.to_u64() } else { at += 1 }
+    }
+    c.importing = .Some(file + 1)
+    c.save()?
+    file + 1
+}
+
+/// Adds the block at `place`, and the ones that waited for it. Returns whether there's a block there.
+priv fn Chain.import_block(mut c: Chain, place: Place, raw: [u8], now: i64) -> bool needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let d = bitcoin.Decoder.new(raw)
+    let header = bitcoin.BlockHeader.read(mut d) catch { _ => return false }
+    let hash = header.hash()
+    if c.index.find(hash) is .Some(old) { if c.index.entries[old.to_u64()].data is .Some(_) { return true } }
+    if hash != c.params.genesis_hash && c.index.find(header.prev_block) is .None {
+        if !bitcoin.check_pow(hash, header.bits, c.params) { return false }
+        c.orphans.push_entry(header.prev_block, place)
+        return true
+    }
+    if c.import_joined(place, raw, now)? is .None { return false }
+    let ready: Vec<bitcoin.Hash256> = [hash]
+    let done: u64 = 0
+    while done < ready.len() {
+        let parent = ready[done]
+        done += 1
+        let .Some(places) = c.orphans.remove(parent) else { continue }
+        for p in places {
+            let bytes = files_read(c.blocks, p)?
+            if c.import_joined(p, bytes, now)? is .Some(child) { ready.push(child) }
+        }
+    }
+    true
+}
+
+/// Adds a block whose parent we know, and returns its hash. One that breaks a rule stays out.
+priv fn Chain.import_joined(mut c: Chain, place: Place, raw: [u8], now: i64) -> Option<bitcoin.Hash256> needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let block = bitcoin.Block.decode(raw) catch { _ => return .None }
+    let hash = block.header.hash()
+    let at: u32 = 0
+    if hash != c.params.genesis_hash {
+        match try c.check_new_block(block, now) {
+            .Ok(found) => { at = found }
+            .Err(.Invalid(_)) => return .Some(hash),
+            .Err(e) => fail e,
+        }
+    }
+    if c.index.entries[at.to_u64()].data is .Some(_) { return .Some(hash) }
+    c.attach(at, place, block.txs.len().to_u32())
+    files_note(mut c.blocks, place, c.index.entries[at.to_u64()].height)
+    .Some(hash)
+}
+
+priv fn Chain.end_import(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
+    if c.index.entries[0].data is .None { c.store(0, bitcoin.genesis_block(c.params.network))? }
+    c.orphans = Map.new()
+    c.save()?
+    std.sys.Fs.remove(import_note(c.dir)) catch { _ => fail .Io }
+    c.importing = .None
+    // From here on, whoever has the chain connects them.
+    c.is_behind = c.candidates.len() > 1
+}

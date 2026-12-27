@@ -37,7 +37,7 @@ pub enum Reject {
     TimeTooOld
     TimeWarp
     TimeTooNew
-    BadVersion
+    BadVersion(i32)
     NotFinal
     CoinbaseHeight
     BlockWeight
@@ -48,6 +48,12 @@ pub enum Reject {
     InputsBelowOutputs
     FeesOutOfRange
     CoinbaseAmount
+}
+
+priv fn hex_u32(n: i32) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(n.to_u32())
+    std.enc.hex_str(bytes)
 }
 
 /// Bitcoin Core's name for the rule, as its logs and RPC show it.
@@ -77,7 +83,7 @@ pub fn Reject.reason(r: Reject) -> str {
         .TimeTooOld => "time-too-old",
         .TimeWarp => "time-timewarp-attack",
         .TimeTooNew => "time-too-new",
-        .BadVersion => "bad-version",
+        .BadVersion(version) => "bad-version(0x${hex_u32(version)})",
         .NotFinal => "bad-txns-nonfinal",
         .CoinbaseHeight => "bad-cb-height",
         .BlockWeight => "bad-blk-weight",

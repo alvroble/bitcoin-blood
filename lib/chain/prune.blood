@@ -1,0 +1,125 @@
+/// Deletes the oldest blocks, for whoever doesn't have space for all. The unspent outputs and the headers
+/// stay, and so do enough blocks to undo a long reorganization.
+namespace chain
+
+/// The blocks closest to the tip always stay. Other nodes can count on them, too (BIP159).
+pub const MIN_KEPT: u32 = 288
+
+/// A target that no chain reaches, so that nothing is deleted without asking.
+pub const PRUNE_BY_HAND: u64 = std.u64.MAX
+
+// Room for what can come before the next look, as in Bitcoin Core.
+priv const PRUNE_MARGIN: u64 = 17 * 1024 * 1024
+
+/// Notes how far each file goes, and deletes the ones that should be gone already.
+pub fn Chain.note_files(mut c: Chain) needs { std.sys.Fs } {
+    for e in c.index.entries {
+        if e.data is .Some(place) { files_note(mut c.blocks, place, e.height) }
+        if e.undo is .Some(place) { files_note(mut c.undos, place, e.height) }
+    }
+    if !c.has_pruned { return }
+    let (last, _) = files_end(c.blocks)
+    for file in 0..last {
+        if c.blocks.infos[file.to_u64()].size > 0 { continue }
+        files_remove(mut c.blocks, file)
+        files_remove(mut c.undos, file)
+    }
+}
+
+/// How many bytes the blocks in a file and what undoes them take, if no one needs any of them.
+priv fn Chain.spare_file(c: Chain, file: u64, limit: u32) -> Option<u64> {
+    let info = c.blocks.infos[file]
+    if info.size == 0 || file + 1 == c.blocks.infos.len() || info.top > limit { return .None }
+    if file >= c.undos.infos.len() { return .Some(info.size.to_u64()) }
+    .Some(info.size.to_u64() + c.undos.infos[file].size.to_u64())
+}
+
+/// The highest block that can be deleted, if any.
+priv fn Chain.prune_limit(c: Chain) -> Option<u32> {
+    if c.height() < std.num.max(c.params.prune_after, MIN_KEPT) || c.keep_from == 0 { return .None }
+    let limit = std.num.min(c.height() - MIN_KEPT, c.keep_from - 1)
+    // Whoever takes the steps reads their blocks.
+    for step in c.steps {
+        let at = match step {
+            .Connected(at) => at,
+            .Disconnected(at) => at,
+            .Forgotten(at) => at,
+        }
+        let height = c.index.entries[at.to_u64()].height
+        if height == 0 { return .None }
+        limit = std.num.min(limit, height - 1)
+    }
+    .Some(limit)
+}
+
+/// Whether old blocks can go away.
+pub fn Chain.is_pruning(c: Chain) -> bool { c.options.prune_target > 0 }
+
+/// How many bytes the blocks can take, if there's a limit.
+pub fn Chain.prune_target(c: Chain) -> Option<u64> {
+    if c.options.prune_target == 0 || c.options.prune_target == PRUNE_BY_HAND { .None } else { .Some(c.options.prune_target) }
+}
+
+/// Deletes the files where every block is at `height` or lower, except the blocks that have to stay.
+pub fn Chain.prune(mut c: Chain, height: u32) needs { std.sys.Fs } fails { ChainError } {
+    let .Some(limit) = c.prune_limit() else { return }
+    let list: Vec<u32> = []
+    for file in 0..c.blocks.infos.len() {
+        if c.spare_file(file, std.num.min(limit, height)) is .Some(_) { list.push(file.to_u32()) }
+    }
+    c.drop_files(list)?
+}
+
+/// Deletes the oldest files if the blocks take more space than they should.
+pub fn Chain.prune_if_full(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
+    if c.options.prune_target == 0 { return }
+    let size = c.size_on_disk() + PRUNE_MARGIN
+    if size <= c.options.prune_target { return }
+    let .Some(limit) = c.prune_limit() else { return }
+    let list: Vec<u32> = []
+    for file in 0..c.blocks.infos.len() {
+        if size <= c.options.prune_target { break }
+        let .Some(freed) = c.spare_file(file, limit) else { continue }
+        size -= std.num.min(size, freed)
+        list.push(file.to_u32())
+    }
+    c.drop_files(list)?
+}
+
+priv fn Chain.drop_files(mut c: Chain, list: Vec<u32>) needs { std.sys.Fs } fails { ChainError } {
+    if list.is_empty() { return }
+    for i in 0..c.index.entries.len() {
+        let e = c.index.entries[i]
+        let has_data = e.data is .Some(place) && list.contains(place.file)
+        let has_undo = e.undo is .Some(place) && list.contains(place.file)
+        if has_data { c.index.entries[i].data = .None }
+        if has_undo { c.index.entries[i].undo = .None }
+        if has_data || has_undo { c.dirty.insert(i.to_u32()) }
+    }
+    c.has_pruned = true
+    // The database has to forget them first. If a crash comes in between, [[Chain.note_files]] ends the job.
+    c.save()?
+    for file in list {
+        files_remove(mut c.blocks, file)
+        files_remove(mut c.undos, file)
+    }
+}
+
+/// The highest block of the best chain that isn't here any more, or whose undo data isn't.
+pub fn Chain.pruned_height(c: Chain) -> Option<u32> {
+    if !c.has_pruned { return .None }
+    let height = c.height()
+    while height > 0 {
+        let e = c.index.entries[c.at_height(height).to_u64()]
+        if e.data is .None || e.undo is .None { return .Some(height) }
+        height -= 1
+    }
+    .None
+}
+
+/// Whether every block of the best chain from `height` on is here.
+pub fn Chain.has_blocks_since(c: Chain, height: u32) -> bool {
+    if !c.has_pruned { return true }
+    for h in height..c.height() + 1 { if c.index.entries[c.at_height(h).to_u64()].data is .None { return false } }
+    true
+}

@@ -67,6 +67,9 @@ pub struct Peer {
     // The best header that we've sent.
     priv best_sent: Option<u32> = .None
 
+    // Pings to answer once the blocks that came before them are connected.
+    priv owed_pongs: Vec<u64> = []
+
     // Blocks.
     pub in_flight: Vec<u32> = []
     priv downloading_since: i64 = 0
