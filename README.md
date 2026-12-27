@@ -1,30 +1,30 @@
 # bitcoin-blood
 
-Un port de Bitcoin a [Blood](https://github.com/anomalyco/blood). El objetivo es un nodo que valide la
-cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitcoin Core v32.2.
+A port of Bitcoin to [Blood](https://github.com/anomalyco/blood). The goal is a node that validates the
+Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core v32.2.
 
-> **No lo uses con dinero real.** Blood está en pre-alpha, su criptografía no está auditada y este
-> proyecto todavía no ha sincronizado ninguna red pública.
+> **Don't use it with real money.** Blood is in pre-alpha, its cryptography isn't audited, and this project
+> hasn't synced any public network yet.
 
-## Estado
+## Status
 
-| Fase | Contenido | Estado |
+| Phase | Contents | Status |
 |---|---|---|
-| 1 | Formatos, hashes, Merkle, prueba de trabajo y reglas que no dependen de la cadena | Hecha |
-| 2 | Script y firmas (ECDSA, Schnorr, SegWit y Taproot) | Hecha |
-| 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Hecha |
-| 4 | Red P2P y sincronización inicial | Código hecho. Falta sincronizar signet y testnet4 |
-| 5 | Mempool y retransmisión | Hecha |
-| 6 | RPC y minería | Hecha |
-| 7 | Cartera: claves, descriptores, PSBT, elección de monedas y firma | Hecha, sin miniscript ni MuSig2 |
-| 8 | Mainnet: rendimiento, poda, reindexación y fuzzing contra Bitcoin Core | Código hecho. Falta sincronizar mainnet |
+| 1 | Formats, hashes, Merkle trees, proof of work and the rules that don't depend on the chain | Done |
+| 2 | Script and signatures (ECDSA, Schnorr, SegWit and Taproot) | Done |
+| 3 | Chain state: headers, UTXO set, reorganizations and disk | Done |
+| 4 | P2P network and initial sync | Code done. Signet and testnet4 still have to be synced |
+| 5 | Mempool and relay | Done |
+| 6 | RPC and mining | Done |
+| 7 | Wallet: keys, descriptors, PSBT, coin selection and signing | Done, without miniscript or MuSig2 |
+| 8 | Mainnet: performance, pruning, reindexing and fuzzing against Bitcoin Core | Code done. Mainnet still has to be synced |
 
-Las firmas se comprueban con `libsecp256k1`, la misma biblioteca en C que usa Bitcoin Core. Su código
-está en `lib/secp/vendor`, así que no hay que instalar nada. Todo lo demás está escrito en Blood.
+Signatures are checked with `libsecp256k1`, the same C library that Bitcoin Core uses. Its code is in
+`lib/secp/vendor`, so there's nothing to install. Everything else is written in Blood.
 
-## Uso
+## Usage
 
-Necesitas Blood 0.0.24 y Clang 16 o posterior.
+You need Blood 0.0.24 and Clang 16 or later.
 
 ```sh
 blood test
@@ -33,28 +33,28 @@ blood build btc_inspect.main -o btc-inspect
 ./btc-inspect block lib/bitcoin/testdata/block413567.raw
 ```
 
-### Arrancar el nodo
+### Start the node
 
 ```sh
 blood build bitcoind.main --release -o bitcoind
 ./bitcoind -chain=signet
 ```
 
-`./bitcoind -help` muestra las opciones, que se llaman como las de Bitcoin Core. Los datos se guardan en
-`~/.bitcoin-blood`. Para pararlo, Ctrl+C.
+`./bitcoind -help` shows the options, which have the same names as in Bitcoin Core. The data goes in
+`~/.bitcoin-blood`. Press Ctrl+C to stop it.
 
-El nodo busca pares, descarga la cadena, la valida entera y la sirve a otros nodos. Cuando está al día,
-también guarda y retransmite transacciones.
+The node finds peers, downloads the chain, validates it and serves it to other nodes. Once it's up to date,
+it also keeps and relays transactions.
 
-Comprueba los scripts en todos los núcleos (`-par` los limita). Como Bitcoin Core, se salta los de los bloques
-muy enterrados bajo uno que esa versión da por bueno; con `-assumevalid=0` los comprueba todos.
+It checks scripts on every core (`-par` limits them). Like Bitcoin Core, it skips the scripts of blocks that
+are buried deep under one that this version takes as good. `-assumevalid=0` checks them all.
 
-- `-prune=MIB` borra los bloques más antiguos cuando ocupan más de ese tamaño, con un mínimo de 550.
-- `-reindex` rehace la base de datos a partir de los bloques guardados, por si se daña. Si había bloques
-  borrados, los descarga otra vez. `-reindex-chainstate` rehace solo la lista de monedas sin gastar.
-- `-txindex` guarda dónde está cada transacción. No se puede usar junto con la poda.
+- `-prune=MIB` deletes the oldest blocks when they take more than that size, which is at least 550.
+- `-reindex` rebuilds the database from the stored blocks, in case it gets damaged. If some blocks were
+  deleted, it downloads them again. `-reindex-chainstate` only rebuilds the set of unspent outputs.
+- `-txindex` stores where each transaction is. It can't be used with pruning.
 
-### Darle órdenes
+### Give it commands
 
 ```sh
 blood build cli.main --release -o bitcoin-cli
@@ -62,101 +62,100 @@ blood build cli.main --release -o bitcoin-cli
 ./bitcoin-cli -chain=signet help
 ```
 
-El nodo atiende las órdenes con el mismo JSON-RPC que Bitcoin Core, solo desde el propio ordenador
-mientras no se le diga otra cosa con `-rpcbind`. Con ellas se consultan bloques, transacciones, mempool y
-red, se envían transacciones y se minan bloques (`getblocktemplate`, `submitblock` y, en regtest,
-`generatetoaddress`).
+The node takes commands through the same JSON-RPC as Bitcoin Core, only from the same computer unless
+`-rpcbind` says otherwise. They look up blocks, transactions, the mempool and the network, send transactions
+and mine blocks (`getblocktemplate`, `submitblock` and, on regtest, `generatetoaddress`).
 
-No están los filtros de bloque, `muhash`, la lista de pares vetados, la interfaz REST, los proxies ni ZMQ.
+There are no block filters, `muhash`, ban list, REST interface, proxies or ZMQ.
 
-### La cartera
+### The wallet
 
 ```sh
-./bitcoin-cli -chain=signet createwallet mia
+./bitcoin-cli -chain=signet createwallet mine
 ./bitcoin-cli -chain=signet getnewaddress
-./bitcoin-cli -chain=signet sendtoaddress DIRECCION 0.01
+./bitcoin-cli -chain=signet sendtoaddress ADDRESS 0.01
 ```
 
-Funciona con descriptores, como las de Bitcoin Core: direcciones de los cuatro tipos, multifirma, PSBT,
-aumento de comisión, carteras cifradas y copias de seguridad. Se guarda en `wallets/` con un formato propio.
+It works with descriptors, like Bitcoin Core's wallets: the four types of address, multisig, PSBT, fee
+bumping, encrypted wallets and backups. It's stored in `wallets/` in a format of its own.
 
-Lo que no hace o hace de otra forma:
+What it doesn't do, or does differently:
 
-- No entiende miniscript ni MuSig2.
-- No abre los archivos de cartera de Bitcoin Core, ni Bitcoin Core los suyos. Para pasar de una a otra sirven
-  `listdescriptors` e `importdescriptors`.
-- Volver a recorrer la cadena para buscar pagos antiguos detiene el nodo hasta que acaba.
-- El cifrado usa scrypt y AES-GCM de la biblioteca estándar de Blood, que no están auditados.
+- It doesn't understand miniscript or MuSig2.
+- It can't open Bitcoin Core's wallet files, and Bitcoin Core can't open its own. To move from one to the
+  other, use `listdescriptors` and `importdescriptors`.
+- Rescanning the chain for old payments stops the node until it's done.
+- Encryption uses scrypt and AES-GCM from Blood's standard library, which aren't audited.
 
-### Sincronizar una red pública
+### Sync a public network
 
-La prueba que cierra la fase 4 es descargar y validar signet y testnet4 desde el primer bloque, y la que
-cierra la fase 8, mainnet. Están preparadas, pero **aún no se han ejecutado**: necesitan un ordenador con
-salida a la red de Bitcoin.
+The test that closes phase 4 is to download and validate signet and testnet4 from the first block. The one
+that closes phase 8 is mainnet. They are ready but **haven't finished yet**: they need a computer that can
+reach the Bitcoin network.
 
 ```sh
-tools/sync-test.sh signet /ruta/con/espacio
-tools/sync-test.sh testnet4 /ruta/con/espacio
-tools/sync-test.sh main /ruta/con/espacio -dbcache=4000
+tools/sync-test.sh signet /path/with/space
+tools/sync-test.sh testnet4 /path/with/space
+tools/sync-test.sh main /path/with/space -dbcache=4000
 ```
 
-| Red | Altura final | Espacio, según las previsiones de Bitcoin Core | Puerto de salida |
+| Network | Final height | Space, from Bitcoin Core's estimates | Outgoing port |
 |---|---|---|---|
-| signet | 320000 | unos 30 GB | 38333 |
-| testnet4 | 150000 | unos 33 GB | 48333 |
-| mainnet | 965000 | unos 910 GB | 8333 |
+| signet | 320000 | about 30 GB | 38333 |
+| testnet4 | 150000 | about 33 GB | 48333 |
+| mainnet | 965000 | about 910 GB | 8333 |
 
-Al llegar compara con Bitcoin Core el hash del último bloque y el de todas las monedas sin gastar, y escribe
-`OK` si coinciden. Se puede parar y volver a lanzar: sigue donde estaba. Con `-prune=550` al final de la orden
-ocupa mucho menos.
+At the end it compares the hash of the last block and the hash of all the unspent outputs with Bitcoin
+Core's, and prints `OK` for each one that matches. You can stop it and start it again: it goes on from where
+it was. With `-prune=550` at the end of the command it takes much less space.
 
-### Probar contra Bitcoin Core
-
-```sh
-tools/interop-regtest.py ./bitcoind /ruta/a/bitcoin-32.2/bin
-```
-
-Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que los bloques y las
-transacciones pasan de uno a otro. Después paga con la cartera desde cada tipo de dirección y comprueba que
-Bitcoin Core acepta lo que firma.
+### Test against Bitcoin Core
 
 ```sh
-tools/functional.py /ruta/al/codigo/de/bitcoin ./bitcoind ./bitcoin-cli
+tools/interop-regtest.py ./bitcoind /path/to/bitcoin-32.2/bin
 ```
 
-Ejecuta las pruebas funcionales de Bitcoin Core contra este nodo, sin cambiarlas. Sin más argumentos lanza
-las que pasan, que están en la lista `PASSING`. Lo que esas pruebas buscan en el registro de Bitcoin Core no
-se comprueba, y la herramienta dice cuántas veces ocurre en cada una.
+Puts this node between two Bitcoin Core nodes on regtest and checks that blocks and transactions go from one
+to the other. Then it pays with the wallet from each type of address and checks that Bitcoin Core accepts
+what it signs.
 
 ```sh
-tools/fuzz-scripts.py /ruta/al/codigo/de/bitcoin /ruta/a/su/build
-tools/fuzz-blocks.py /ruta/al/codigo/de/bitcoin ./bitcoind /ruta/a/bitcoin-32.2/bin/bitcoind
+tools/functional.py /path/to/bitcoin/source ./bitcoind ./bitcoin-cli
 ```
 
-Inventan casos al azar y comparan lo que dicen este proyecto y Bitcoin Core. El primero prueba scripts y
-transacciones, y exige el mismo error en cada uno. El segundo da a dos nodos los mismos bloques, buenos y
-malos, con reorganizaciones y cierres forzados del nuestro. Con `--prune`, además borra bloques antiguos.
+Runs Bitcoin Core's functional tests against this node, without changing the tests. With no other arguments
+it runs the ones that pass, which are in the list `PASSING`. What those tests look for in Bitcoin Core's log
+isn't checked, and the tool says how many times that happens in each one.
 
-## Estructura
+```sh
+tools/fuzz-scripts.py /path/to/bitcoin/source /path/to/its/build
+tools/fuzz-blocks.py /path/to/bitcoin/source ./bitcoind /path/to/bitcoin-32.2/bin/bitcoind
+```
 
-| Ruta | Contenido |
+They make up random cases and compare what this project and Bitcoin Core say. The first one tries scripts and
+transactions, and expects the same error for each. The second one gives two nodes the same blocks, good and
+bad, with reorganizations and forced stops of ours. With `--prune` it also deletes old blocks.
+
+## Structure
+
+| Path | Contents |
 |---|---|
-| `lib/bitcoin` | Tipos y reglas de consenso. Código puro, sin acceso a archivos ni a la red |
-| `lib/secp` | Firmas con `libsecp256k1` |
-| `lib/script` | Intérprete de scripts, hashes de firma, SegWit, Taproot y firma de bloque de signet |
-| `lib/chain` | Árbol de bloques, mejor cadena y salidas sin gastar, guardados en disco |
-| `lib/mempool` | Transacciones sin confirmar: política, reemplazo, paquetes, orden y estimación de comisiones |
-| `lib/p2p` | Protocolo de red, cifrado BIP324, libreta de direcciones, bloques, transacciones y conexiones |
-| `lib/address` | Direcciones: base58 y bech32 |
-| `lib/keys` | Derivación de claves (BIP32) y claves WIF |
-| `lib/descriptor` | Descriptores de salida |
-| `lib/signer` | Firma de transacciones y PSBT |
-| `lib/wallet` | Cartera: monedas, historial, elección de monedas, cifrado y archivo |
-| `lib/mining` | Plantillas de bloque |
-| `lib/config` | Opciones de la línea de órdenes y del archivo de configuración |
-| `lib/rpc` | Servidor HTTP y JSON-RPC, y sus métodos |
-| `apps/bitcoind` | El nodo |
-| `apps/bitcoin-cli` | Da órdenes al nodo |
-| `apps/btc-inspect` | Decodifica y comprueba un bloque o una transacción |
-| `apps/verdict` | Da su veredicto sobre los casos de `tools/fuzz-scripts.py` |
-| `tools/` | Genera los datos de prueba a partir de Bitcoin Core |
+| `lib/bitcoin` | Types and consensus rules. Pure code, with no access to files or the network |
+| `lib/secp` | Signatures with `libsecp256k1` |
+| `lib/script` | Script interpreter, signature hashes, SegWit, Taproot and signet block signatures |
+| `lib/chain` | Block tree, best chain and unspent outputs, stored on disk |
+| `lib/mempool` | Unconfirmed transactions: policy, replacement, packages, ordering and fee estimation |
+| `lib/p2p` | Network protocol, BIP324 encryption, address book, blocks, transactions and connections |
+| `lib/address` | Addresses: base58 and bech32 |
+| `lib/keys` | Key derivation (BIP32) and WIF keys |
+| `lib/descriptor` | Output descriptors |
+| `lib/signer` | Transaction signing and PSBT |
+| `lib/wallet` | Wallet: coins, history, coin selection, encryption and file |
+| `lib/mining` | Block templates |
+| `lib/config` | Options from the command line and the configuration file |
+| `lib/rpc` | HTTP and JSON-RPC server, and its methods |
+| `apps/bitcoind` | The node |
+| `apps/bitcoin-cli` | Gives commands to the node |
+| `apps/btc-inspect` | Decodes and checks a block or a transaction |
+| `apps/verdict` | Gives its verdict on the cases of `tools/fuzz-scripts.py` |
+| `tools/` | Makes the test data from Bitcoin Core and compares the two |

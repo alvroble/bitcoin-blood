@@ -1,25 +1,25 @@
-# Datos de prueba de `mempool`
+# `mempool` test data
 
-`verdicts.tsv` es lo que respondió un Bitcoin Core v32.2 real, en regtest, a transacciones al azar. Se
-genera con `tools/gen-mempool-vectors.py` (semilla 21, 260 pasos). Cada línea es un paso, con columnas
-separadas por tabuladores:
+`verdicts.tsv` is what a real Bitcoin Core v32.2 answered, on regtest, to random transactions.
+`tools/gen-mempool-vectors.py` makes it (seed 21, 260 steps). Each line is a step, with its columns separated
+by tabs:
 
-| Paso | Columnas |
+| Step | Columns |
 | --- | --- |
-| `time` | la hora, en segundos |
-| `block` | el bloque en hexadecimal y la punta que queda |
-| `invalid` | el bloque que se declara inválido |
-| `tx` | la transacción, y `ok comisión tamaño` o el motivo del rechazo |
-| `test` | varias transacciones que se prueban juntas, y el resultado de cada una |
-| `package` | un paquete, su resultado y el de cada transacción |
-| `delta` | una transacción y lo que se suma a su comisión |
-| `pool` | cuántas transacciones hay y un hash de sus identificadores con la comisión y el peso de su grupo |
-| `fee` | un plazo y las comisiones estimadas para él |
-| `estimates` | el hash del archivo de estimaciones al cerrar |
+| `time` | the time, in seconds |
+| `block` | the block in hexadecimal and the tip after it |
+| `invalid` | the block that is declared invalid |
+| `tx` | the transaction, and `ok fee size` or why it was rejected |
+| `test` | several transactions that are tested together, and the result of each one |
+| `package` | a package, its result and the result of each transaction |
+| `delta` | a transaction and what is added to its fee |
+| `pool` | how many transactions there are, and a hash of their ids with the fee and weight of their chunk |
+| `fee` | a target and the fees estimated for it |
+| `estimates` | the hash of the file of estimates when closing |
 
-Para probar con otras: `MEMPOOL_VERDICTS=/ruta/otros.tsv blood test lib/mempool`. Con `FULL=1`, el
-generador escribe además la lista completa en cada `pool`.
+To test with others: `MEMPOOL_VERDICTS=/path/others.tsv blood test lib/mempool`. With `FULL=1`, the generator
+also writes the whole list in each `pool`.
 
-Dos cosas pueden diferir sin que haya un error, siempre después de quitar bloques. Bitcoin Core no
-siempre encuentra enseguida el mejor orden de un grupo grande, y aquí se busca siempre el mejor. Y si las
-transacciones que vuelven dejan un grupo demasiado grande, qué se expulsa depende de ese orden.
+Two things can differ without being an error, always after blocks are removed. Bitcoin Core doesn't always
+find the best order of a large cluster right away, and this project always looks for the best one. And if the
+transactions that come back leave a cluster that is too large, which ones are evicted depends on that order.
