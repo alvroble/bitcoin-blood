@@ -30,6 +30,14 @@ pub struct Peer {
     pub address: Address
     pub kind: Kind
     pub connected: i64
+    /// The Unix time when it connected.
+    pub connected_at: i64
+    /// See [[Config]].
+    pub is_trusted: bool
+    /// It can send transactions even if others can't, and as many as it likes.
+    pub may_relay: bool
+    /// What it can do that others can't, in Bitcoin Core's words.
+    pub permissions: Vec<str> = []
     // Our own mark in the version message, to notice a connection to ourselves.
     priv nonce: u64
     priv version_sent: bool = false
@@ -39,6 +47,8 @@ pub struct Peer {
     pub version: u32 = 0
     pub services: u64 = 0
     pub user_agent: str = ""
+    /// How far ahead of ours its clock is, in seconds.
+    pub time_offset: i64 = 0
     priv wants_addrv2: bool = false
     priv wants_headers: bool = false
 
@@ -53,26 +63,29 @@ pub struct Peer {
     // A block it has that we know nothing about.
     priv unknown_hash: Option<bitcoin.Hash256> = .None
     // The last block that we share, or have already stored.
-    priv last_common: Option<u32> = .None
+    pub last_common: Option<u32> = .None
     // The best header that we've sent.
     priv best_sent: Option<u32> = .None
 
     // Blocks.
-    priv in_flight: Vec<u32> = []
+    pub in_flight: Vec<u32> = []
     priv downloading_since: i64 = 0
     priv stalling_since: Option<i64> = .None
-    priv last_block: i64 = 0
+    pub last_block: i64 = 0
+    // The block that we asked for whole, because its compact block didn't work.
+    priv asked_whole: Option<u32> = .None
     priv last_news: i64 = 0
 
     // Whether its chain keeps up with ours.
-    priv is_protected: bool = false
+    pub is_protected: bool = false
     priv behind_deadline: Option<i64> = .None
     priv behind_work: uint.U256 = uint.U256.ZERO
     priv behind_block: u32 = 0
     priv asked_again: bool = false
 
-    priv ping: Option<(u64, i64)> = .None
+    pub ping: Option<(u64, i64)> = .None
     priv last_ping: i64 = 0
+    pub latest_ping: i64 = 0
     pub best_ping: i64 = 0x7fffffffffffffff
 
     // What it asked for and hasn't got yet, and how much of that is done.
@@ -85,25 +98,28 @@ pub struct Peer {
     // Hashes that it told us, or we told it, of the kind that `wtxid_relay` says.
     priv known_txs: Recent
     // By txid.
-    priv to_announce: Vec<bitcoin.Hash256> = []
+    pub to_announce: Vec<bitcoin.Hash256> = []
     priv next_inv: i64 = 0
     // It may know about what entered the pool before this.
-    priv last_sequence: u64 = 0
+    pub last_sequence: u64 = 0
     // The lowest rate that it wants, and that it knows we want.
     pub fee_filter: i64 = 0
     priv fee_sent: i64 = 0
     priv next_fee_filter: i64 = 0
 
     // Compact blocks. `wants_compact` is whether to send new blocks at once.
-    priv gives_compact: bool = false
-    priv wants_compact: bool = false
+    pub gives_compact: bool = false
+    pub wants_compact: bool = false
     priv partial: Option<Partial> = .None
 
+    /// How many addresses it told us, and how many more we ignored because it told too many.
+    pub addresses_taken: u64 = 0
+    pub addresses_dropped: u64 = 0
     priv addresses_allowed: f64 = 1.0
     priv addresses_counted: i64 = 0
     priv sent_getaddr: bool = false
     priv answered_getaddr: bool = false
-    priv shares_addresses: bool = false
+    pub shares_addresses: bool = false
     priv addresses_waiting: Vec<PeerAddress> = []
     priv next_addresses: i64 = 0
 }
@@ -119,3 +135,6 @@ priv fn is_outbound(p: Peer) -> bool { p.kind == Kind.Outbound || p.kind == Kind
 
 /// Peers that someone else can't easily have picked for us, so we download from them first.
 priv fn is_preferred(p: Peer) -> bool { p.kind != Kind.Inbound && p.kind != Kind.Feeler && has_blocks(p) }
+
+/// How far this peer's header chain has got, while it isn't trusted.
+pub fn Peer.presync_height(p: Peer) -> Option<u32> { if p.header_sync is .Some(s) { .Some(s.height()) } else { .None } }

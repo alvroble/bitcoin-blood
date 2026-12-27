@@ -1,0 +1,10 @@
+/// `config`: reads the options of our programs.
+Package {
+    name: "config"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "bitcoin" }
+    ]
+}

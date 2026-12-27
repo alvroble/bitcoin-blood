@@ -1,0 +1,138 @@
+/// The output descriptors that don't derive keys. The rest will come with the wallet.
+namespace rpc
+
+priv const INPUT_CHARSET: str = "0123456789()[],'/*abcdefgh@:$%{}IJKLMNOPQRSTUVWXYZ&+-.;<=>?!^_|~ijklmnopqrstuvwxyzABCDEFGH`#\"\\ "
+priv const CHECKSUM_CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const GENERATOR: [u64; 5] = [0xf5dee51989, 0xa9fdca3312, 0x1bab10e32d, 0x3706b1677a, 0x644d626ffd]
+
+priv fn step(c: u64, value: u64) -> u64 {
+    let top = c >> 35
+    let next = ((c & 0x7ffffffff) << 5) ^ value
+    for k in 0..5u64 { if (top >> k) & 1 == 1 { next ^= GENERATOR[k] } }
+    next
+}
+
+/// The eight characters that protect a descriptor from typing errors. `.None` if it has others than those
+/// that a descriptor can have.
+pub fn descriptor_checksum(text: str) -> Option<str> {
+    let known = std.bytes.of_str(INPUT_CHARSET)
+    let c: u64 = 1
+    let group: u64 = 0
+    let count: u64 = 0
+    for ch in std.bytes.of_str(text) {
+        let place: Option<u64> = .None
+        for k in 0..known.len() { if known[k] == ch { place = .Some(k) } }
+        let at = place?
+        c = step(c, at & 31)
+        group = group * 3 + (at >> 5)
+        count += 1
+        if count == 3 {
+            c = step(c, group)
+            group = 0
+            count = 0
+        }
+    }
+    if count > 0 { c = step(c, group) }
+    for _ in 0..8u64 { c = step(c, 0) }
+    c ^= 1
+    let letters = std.bytes.of_str(CHECKSUM_CHARSET)
+    let out: Vec<u8> = []
+    for k in 0..8u64 { out.push(letters[(c >> (5 * (7 - k))) & 31]) }
+    (try std.bytes.to_str_ascii(out)).ok()
+}
+
+priv fn with_checksum(text: str) -> str { "$text#${descriptor_checksum(text) ?? ""}" }
+
+/// Takes the checksum off a descriptor, once it's right.
+priv fn without_checksum(text: str) -> str fails { Problem } {
+    let parts = text.split("#")
+    if parts.len() > 2 { fail problem(BAD_ADDRESS_OR_KEY, "Multiple '#' symbols") }
+    let body: str = parts[0].clone()
+    let .Some(right) = descriptor_checksum(body) else { fail problem(BAD_ADDRESS_OR_KEY, "Invalid characters in payload") }
+    if parts.len() == 1 { return body }
+    let given: str = parts[1].clone()
+    if given.len() != 8 { fail problem(BAD_ADDRESS_OR_KEY, "Expected 8 character checksum, not ${given.len()} characters") }
+    if given != right { fail problem(BAD_ADDRESS_OR_KEY, "Provided checksum '$given' does not match computed checksum '$right'") }
+    body
+}
+
+priv fn inside(text: str, name: str) -> Option<str> {
+    if !text.starts_with("$name(") || !text.ends_with(")") { return .None }
+    .Some((text.strip_prefix("$name(") ?? "").strip_suffix(")") ?? "")
+}
+
+priv fn read_key(digits: str) -> Vec<u8> fails { Problem } {
+    let key = from_hex(digits) ?? fail problem(BAD_ADDRESS_OR_KEY, "key '$digits' is not valid")
+    let fine = (key.len() == 33 && (key[0] == 2 || key[0] == 3)) || (key.len() == 65 && key[0] == 4)
+    if !fine { fail problem(BAD_ADDRESS_OR_KEY, "Pubkey '$digits' is invalid") }
+    key
+}
+
+priv fn script_of_parts(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+/// The output script of a descriptor without its checksum. `.None` if it isn't one.
+priv fn descriptor_script(text: str, network: bitcoin.Network) -> Option<Vec<u8>> fails { Problem } {
+    if inside(text, "raw") is .Some(digits) {
+        return .Some(from_hex(digits) ?? fail problem(BAD_ADDRESS_OR_KEY, "Raw script is not hex"))
+    }
+    if inside(text, "addr") is .Some(a) {
+        return .Some(address.script_of(a, network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Address is not valid"))
+    }
+    if inside(text, "pkh") is .Some(digits) {
+        return .Some(script_of_parts([[0x76, 0xa9, 0x14], bitcoin.hash160(read_key(digits)?), [0x88, 0xac]]))
+    }
+    if inside(text, "wpkh") is .Some(digits) {
+        let key = read_key(digits)?
+        if key.len() != 33 { fail problem(BAD_ADDRESS_OR_KEY, "Uncompressed keys are not allowed") }
+        return .Some(script_of_parts([[0x00, 0x14], bitcoin.hash160(key)]))
+    }
+    if inside(text, "pk") is .Some(digits) {
+        let key = read_key(digits)?
+        return .Some(script_of_parts([[key.len().to_u8()], key, [0xac]]))
+    }
+    if inside(text, "rawtr") is .Some(digits) {
+        let key = from_hex(digits) ?? []
+        if key.len() != 32 { fail problem(BAD_ADDRESS_OR_KEY, "key '$digits' is not valid") }
+        return .Some(script_of_parts([[0x51, 0x20], key]))
+    }
+    if inside(text, "sh") is .Some(inner) {
+        let .Some(script) = descriptor_script(inner, network)? else { return .None }
+        return .Some(script_of_parts([[0xa9, 0x14], bitcoin.hash160(script), [0x87]]))
+    }
+    if inside(text, "wsh") is .Some(inner) {
+        let .Some(script) = descriptor_script(inner, network)? else { return .None }
+        return .Some(script_of_parts([[0x00, 0x20], std.crypto.sha256(script)]))
+    }
+    .None
+}
+
+/// The output script of a descriptor.
+priv fn read_descriptor(text: str, network: bitcoin.Network) -> Vec<u8> fails { Problem } {
+    let body = without_checksum(text)?
+    descriptor_script(body, network)? ?? fail problem(BAD_ADDRESS_OR_KEY, "'$body' is not a valid descriptor function")
+}
+
+/// Describes a script with what can be known from it alone.
+priv fn describe_descriptor(s: [u8], network: bitcoin.Network) -> str {
+    match mempool.script_kind(s) {
+        .Key => return with_checksum("pk(${std.enc.hex_str(s[1..s.len() - 1])})"),
+        .Taproot => return with_checksum("rawtr(${std.enc.hex_str(s[2..34])})"),
+        .Multisig { needed, keys: _ } => {
+            let out = "multi($needed"
+            let at: u64 = 1
+            while script.next_instruction(s, mut at) is .Some(ins) {
+                if ins.end - ins.start < 33 { break }
+                out.push(",${std.enc.hex_str(s[ins.start..ins.end])}")
+            }
+            out.push(")")
+            return with_checksum(out)
+        }
+        _ => {}
+    }
+    if address.address_of(s, network) is .Some(a) { return with_checksum("addr($a)") }
+    with_checksum("raw(${std.enc.hex_str(s)})")
+}

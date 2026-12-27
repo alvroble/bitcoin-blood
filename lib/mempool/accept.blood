@@ -1,6 +1,8 @@
 namespace mempool
 
 priv const MAX_REPLACED_CLUSTERS: u64 = 100
+// The most memory for the transactions of the blocks that a reorganization takes out.
+priv const MAX_BACK: u64 = 20_000_000
 priv const TRUC_VERSION: u32 = 3
 priv const TRUC_MAX_VSIZE: i64 = 10_000
 priv const TRUC_CHILD_MAX_VSIZE: i64 = 1000
@@ -33,6 +35,8 @@ pub enum RefusalKind {
 pub struct Refusal {
     pub kind: RefusalKind
     pub reason: str
+    /// The numbers behind it, if there are any.
+    pub detail: str = ""
 }
 
 @derive(Eq, Show)
@@ -42,7 +46,19 @@ pub enum AcceptError {
     Chain(chain.ChainError)
 }
 
-priv fn refusal(kind: RefusalKind, move reason: str) -> AcceptError { .Refused(Refusal { kind, reason }) }
+/// The reason and the numbers behind it, the way that Bitcoin Core says them.
+pub fn Refusal.explain(r: Refusal) -> str { if r.detail.is_empty() { r.reason.clone() } else { "${r.reason}, ${r.detail}" } }
+
+priv fn refusal(kind: RefusalKind, move reason: str, move detail: str = "") -> AcceptError { .Refused(Refusal { kind, reason, detail }) }
+
+/// An amount in bitcoins, with at least two decimals.
+priv fn money(sats: i64) -> str {
+    let n = if sats < 0 { 0 - sats } else { sats }
+    let decimals = "${100_000_000 + n % 100_000_000}".strip_prefix("1") ?? ""
+    while decimals.len() > 2 && decimals.ends_with("0") { decimals = decimals.strip_suffix("0") ?? "" }
+    let sign = if sats < 0 { "-" } else { "" }
+    "$sign${n / 100_000_000}.$decimals"
+}
 
 /// A transaction that entered the pool, or could.
 @derive(Copy)
@@ -62,6 +78,8 @@ priv struct Mode {
     priv package_fee: bool = false
     // It was in a block, so only what makes it impossible to mine matters.
     priv from_block: bool = false
+    // Refuse more than this many satoshis per 1000 virtual bytes, if it's over 0.
+    priv max_rate: i64 = 0
 }
 
 /// A transaction that passed the checks that look at it alone.
@@ -106,7 +124,8 @@ priv fn stage(
 ) -> Staged needs { std.sys.Fs } fails { AcceptError } {
     bitcoin.check_tx(tx) catch { e => fail refusal(.Consensus, e.reason()) }
     if tx.is_coinbase() { fail refusal(.Consensus, "coinbase") }
-    if nonstandard_reason(tx) is .Some(reason) { fail refusal(.NotStandard, reason) }
+    let strict = !p.policy.accept_nonstandard
+    if strict { if nonstandard_reason(tx, p.policy) is .Some(reason) { fail refusal(.NotStandard, reason) } }
     if tx.encode(.Strip).len() < MIN_TX_SIZE { fail refusal(.NotStandard, "tx-size-small") }
     let next = c.height() + 1
     if !chain.is_final(tx, next, c.index.median_time(c.tip())) { fail refusal(.Premature, "non-final") }
@@ -135,16 +154,16 @@ priv fn stage(
     }
     if !chain.sequence_locks_met(c.index, c.tip(), tx, spent) { fail refusal(.Premature, "non-BIP68-final") }
     let fee = chain.check_spent(tx, spent, next) catch { e =>
-        fail refusal(if e == .ImmatureCoinbase { .Premature } else { .Consensus }, e.reason())
+        fail refusal(if e == .ImmatureCoinbase { .Premature } else { .Consensus }, e.reason(), input_detail(tx, spent, next, e))
     }
-    if !inputs_are_standard(tx, spent) { fail refusal(.InputsNotStandard, "bad-txns-nonstandard-inputs") }
-    if !witness_is_standard(tx, spent) { fail refusal(.WitnessMutated, "bad-witness-nonstandard") }
+    if strict { if nonstandard_input(tx, spent) is .Some(why) { fail refusal(.InputsNotStandard, "bad-txns-nonstandard-inputs", why) } }
+    if strict && !witness_is_standard(tx, spent) { fail refusal(.WitnessMutated, "bad-witness-nonstandard") }
 
     let sigops = chain.sigops_cost(tx, spent, STANDARD_FLAGS)
     let modified_fee = fee + p.delta(txid)
-    if (fee != 0 || modified_fee != 0) && dust_count(tx) > 0 { fail refusal(.NotStandard, "dust") }
-    if sigops > MAX_SIGOPS_COST { fail refusal(.NotStandard, "bad-txns-too-many-sigops") }
-    let weight = adjusted_weight(tx.weight(), sigops)
+    if strict && (fee != 0 || modified_fee != 0) && dust_count(tx, p.policy.dust_rate) > 0 { fail refusal(.NotStandard, "dust", "tx with dust output must be 0-fee") }
+    if sigops > MAX_SIGOPS_COST { fail refusal(.NotStandard, "bad-txns-too-many-sigops", "$sigops") }
+    let weight = p.policy.adjusted_weight(tx.weight(), sigops)
     if !mode.from_block && !mode.package_fee { check_fee(mut p, modified_fee, vsize_of(weight), now)? }
 
     let parents = p.parents_of(tx)
@@ -153,11 +172,11 @@ priv fn stage(
         match check_truc(p, tx, vsize_of(weight), parents, conflicts) {
             .Fine => {}
             .Sibling(id) => {
-                if !mode.evict_sibling { fail refusal(.Policy, "TRUC-violation") }
+                if !mode.evict_sibling { fail refusal(.Policy, "TRUC-violation", too_many_after(name_of(p.entry(parents[0]).tx))) }
                 conflicts.push(id)
                 sibling = true
             }
-            .Broken => fail refusal(.Policy, "TRUC-violation"),
+            .Broken(why) => fail refusal(.Policy, "TRUC-violation", why.clone()),
         }
     }
     let spends_coinbase = false
@@ -179,13 +198,14 @@ priv const STANDARD_FLAGS: script.Flags = script.Flags {
 
 priv fn check_fee(mut p: Pool, fee: i64, vsize: i64, now: i64) fails { AcceptError } {
     let floor = fee_at(p.floor(now), vsize)
-    if floor > 0 && fee < floor { fail refusal(.Reconsiderable, "mempool min fee not met") }
-    if fee < fee_at(MIN_RELAY_RATE, vsize) { fail refusal(.Reconsiderable, "min relay fee not met") }
+    if floor > 0 && fee < floor { fail refusal(.Reconsiderable, "mempool min fee not met", "$fee < $floor") }
+    let least = fee_at(p.policy.min_relay_rate, vsize)
+    if fee < least { fail refusal(.Reconsiderable, "min relay fee not met", "$fee < $least") }
 }
 
 priv enum TrucCheck {
     Fine
-    Broken
+    Broken(str)
     /// It would fit if this transaction left.
     Sibling(u32)
 }
@@ -193,41 +213,64 @@ priv enum TrucCheck {
 /// The rules for version 3 transactions: a parent and a child at most, and a small child (BIP431).
 priv fn check_truc(p: Pool, tx: bitcoin.Tx, vsize: i64, parents: [u32], conflicts: [u32]) -> TrucCheck {
     let truc = tx.version == TRUC_VERSION
-    for id in parents { if (p.entry(id).tx.version == TRUC_VERSION) != truc { return .Broken } }
+    let me = name_of(tx)
+    for id in parents {
+        if (p.entry(id).tx.version == TRUC_VERSION) != truc { return .Broken(mixed_versions(me, truc, name_of(p.entry(id).tx))) }
+    }
     if !truc { return .Fine }
-    if vsize > TRUC_MAX_VSIZE || parents.len() > 1 { return .Broken }
+    if vsize > TRUC_MAX_VSIZE { return .Broken("version=3 tx $me is too big: $vsize > $TRUC_MAX_VSIZE virtual bytes") }
+    if parents.len() > 1 { return .Broken(too_many_before(me)) }
     if parents.is_empty() { return .Fine }
     let parent = parents[0]
-    if !p.entry(parent).parents.is_empty() || vsize > TRUC_CHILD_MAX_VSIZE { return .Broken }
+    if !p.entry(parent).parents.is_empty() { return .Broken(too_many_before(me)) }
+    if vsize > TRUC_CHILD_MAX_VSIZE { return .Broken(child_too_big(me, vsize)) }
     // The first is the parent itself. A reorganization can leave more than one after it.
     let family = p.descendants([parent])
     if family.len() == 1 { return .Fine }
     for k in 1..family.len() { for id in conflicts { if id == family[k] { return .Fine } } }
-    if family.len() == 2 && p.ancestors([family[1]]).len() == 2 { .Sibling(family[1]) } else { .Broken }
+    if family.len() == 2 && p.ancestors([family[1]]).len() == 2 { .Sibling(family[1]) } else { .Broken(too_many_after(name_of(p.entry(parent).tx))) }
 }
 
+priv fn name_of(tx: bitcoin.Tx) -> str { "${tx.txid()} (wtxid=${tx.wtxid()})" }
+
+priv fn mixed_versions(me: str, truc: bool, parent: str) -> str {
+    if truc { "version=3 tx $me cannot spend from non-version=3 tx $parent" } else { "non-version=3 tx $me cannot spend from version=3 tx $parent" }
+}
+
+priv fn too_many_before(tx: str) -> str { "tx $tx would have too many ancestors" }
+
+priv fn too_many_after(tx: str) -> str { "tx $tx would exceed descendant count limit" }
+
+priv fn child_too_big(tx: str, vsize: i64) -> str { "version=3 child tx $tx is too big: $vsize > $TRUC_CHILD_MAX_VSIZE virtual bytes" }
+
 /// The same rules when the parent or the child can be in the package too.
-priv fn package_breaks_truc(p: Pool, package: [Staged], at: u64) -> bool {
+priv fn package_breaks_truc(p: Pool, package: [Staged], at: u64) -> Option<str> {
     let me = package[at]
+    let my_name = name_of(me.candidate.tx)
     let near: Vec<u64> = []
     for k in 0..at { if spends_from(me.candidate.tx, package[k].candidate.txid) { near.push(k) } }
     let truc = me.candidate.tx.version == TRUC_VERSION
-    for id in me.parents { if (p.entry(id).tx.version == TRUC_VERSION) != truc { return true } }
-    for k in near { if (package[k].candidate.tx.version == TRUC_VERSION) != truc { return true } }
-    if !truc { return false }
-    if me.parents.len() + near.len() > 1 { return true }
-    if me.parents.is_empty() && near.is_empty() { return false }
-    if vsize_of(me.candidate.weight) > TRUC_CHILD_MAX_VSIZE { return true }
-    let parent = if near.is_empty() { p.entry(me.parents[0]).txid } else { package[near[0]].candidate.txid }
-    if near.is_empty() {
-        let e = p.entry(me.parents[0])
-        if !e.parents.is_empty() || !e.children.is_empty() { return true }
+    if truc && me.parents.len() + near.len() > 1 { return .Some(too_many_before(my_name)) }
+    if truc && !me.parents.is_empty() && !p.entry(me.parents[0]).parents.is_empty() { return .Some(too_many_before(my_name)) }
+    let vsize = vsize_of(me.candidate.weight)
+    if truc && me.parents.len() + near.len() == 1 && vsize > TRUC_CHILD_MAX_VSIZE { return .Some(child_too_big(my_name, vsize)) }
+    for id in me.parents {
+        if (p.entry(id).tx.version == TRUC_VERSION) != truc { return .Some(mixed_versions(my_name, truc, name_of(p.entry(id).tx))) }
     }
+    for k in near {
+        let parent: bitcoin.Tx = package[k].candidate.tx
+        if (parent.version == TRUC_VERSION) != truc { return .Some(mixed_versions(my_name, truc, name_of(parent))) }
+    }
+    if !truc || (me.parents.is_empty() && near.is_empty()) { return .None }
+    let parent = if near.is_empty() { p.entry(me.parents[0]).txid } else { package[near[0]].candidate.txid }
+    let parent_name = if near.is_empty() { name_of(p.entry(me.parents[0]).tx) } else { name_of(package[near[0]].candidate.tx) }
     for k in 0..package.len() {
         if k == at { continue }
-        if spends_from(package[k].candidate.tx, parent) || spends_from(package[k].candidate.tx, me.candidate.txid) { return true }
+        if spends_from(package[k].candidate.tx, parent) { return .Some(too_many_after(parent_name)) }
+        if spends_from(package[k].candidate.tx, me.candidate.txid) { return .Some(too_many_before(name_of(package[k].candidate.tx))) }
     }
-    false
+    if near.is_empty() && !p.entry(me.parents[0]).children.is_empty() { return .Some(too_many_after(parent_name)) }
+    .None
 }
 
 priv fn spends_from(tx: bitcoin.Tx, txid: bitcoin.Hash256) -> bool {
@@ -238,6 +281,7 @@ priv fn spends_from(tx: bitcoin.Tx, txid: bitcoin.Hash256) -> bool {
 /// Whether a transaction leaves dust of its parents behind. `package` has the ones that aren't in the
 /// pool.
 priv fn leaves_dust(p: Pool, package: [Staged], tx: bitcoin.Tx) -> bool {
+    if p.policy.accept_nonstandard { return false }
     let done: Set<bitcoin.Hash256> = Set.new()
     for input in tx.inputs {
         let parent = input.prevout.txid
@@ -246,11 +290,11 @@ priv fn leaves_dust(p: Pool, package: [Staged], tx: bitcoin.Tx) -> bool {
         let known = false
         for s in package {
             if s.candidate.txid == parent {
-                dust = dust_of(s.candidate.tx)
+                dust = dust_of(s.candidate.tx, p.policy.dust_rate)
                 known = true
             }
         }
-        if !known { if p.find(parent) is .Some(id) { dust = dust_of(p.entry(id).tx) } }
+        if !known { if p.find(parent) is .Some(id) { dust = dust_of(p.entry(id).tx, p.policy.dust_rate) } }
         for index in dust {
             let spent = false
             for other in tx.inputs { if other.prevout.txid == parent && other.prevout.index == index { spent = true } }
@@ -260,9 +304,9 @@ priv fn leaves_dust(p: Pool, package: [Staged], tx: bitcoin.Tx) -> bool {
     false
 }
 
-priv fn dust_of(tx: bitcoin.Tx) -> Vec<u32> {
+priv fn dust_of(tx: bitcoin.Tx, rate: i64) -> Vec<u32> {
     let found: Vec<u32> = []
-    for i in 0..tx.outputs.len() { if is_dust(tx.outputs[i]) { found.push(i.to_u32()) } }
+    for i in 0..tx.outputs.len() { if is_dust(tx.outputs[i], rate) { found.push(i.to_u32()) } }
     found
 }
 
@@ -272,7 +316,12 @@ priv fn check_scripts(s: Staged) needs { secp.Native } fails { AcceptError } {
     for i in 0..tx.inputs.len() {
         let .Err(e) = try script.verify_input(tx, data, i, STANDARD_FLAGS) else { continue }
         let kind: RefusalKind = if !tx.has_witness() && spends_witness(tx, s.spent) { .WitnessStripped } else { .NotStandard }
-        fail refusal(kind, "mempool-script-verify-flag-failed (${e.reason()})")
+        let from = tx.inputs[i].prevout
+        fail refusal(
+            kind,
+            "mempool-script-verify-flag-failed (${e.reason()})",
+            "input $i of ${s.candidate.txid} (wtxid ${s.candidate.wtxid}), spending ${from.txid}:${from.index}",
+        )
     }
 }
 
@@ -282,19 +331,45 @@ priv struct Replaced {
 }
 
 /// Everything that must leave if these do, unless it's in too many clusters.
-priv fn replaced_by(p: Pool, conflicts: [u32]) -> Option<Replaced> {
+priv fn replaced_by(p: Pool, conflicts: [u32], txid: bitcoin.Hash256) -> Result<Replaced, str> {
     let clusters: Set<u32> = Set.new()
     for id in conflicts { let _ = clusters.insert(p.entry(id).cluster) }
-    if clusters.len() > MAX_REPLACED_CLUSTERS { return .None }
+    if clusters.len() > MAX_REPLACED_CLUSTERS {
+        return .Err("rejecting replacement $txid; too many conflicting clusters (${clusters.len()} > $MAX_REPLACED_CLUSTERS)")
+    }
     let ids = p.descendants(conflicts)
     let fees: i64 = 0
     for id in ids { fees += p.entry(id).modified_fee }
-    .Some(Replaced { ids, fees })
+    .Ok(Replaced { ids, fees })
 }
 
 /// Whether the fee covers what leaves the pool, and passing on what enters.
-priv fn pays_for(fee: i64, vsize: i64, replaced: i64) -> bool {
-    fee >= replaced && fee - replaced >= fee_at(INCREMENTAL_RATE, vsize)
+priv fn underpays(p: Pool, fee: i64, vsize: i64, replaced: i64, txid: bitcoin.Hash256) -> Option<str> {
+    if fee < replaced { return .Some("rejecting replacement $txid, less fees than conflicting txs; ${money(fee)} < ${money(replaced)}") }
+    let needed = fee_at(p.policy.incremental_rate, vsize)
+    if fee - replaced >= needed { return .None }
+    .Some("rejecting replacement $txid, not enough additional fees to relay; ${money(fee - replaced)} < ${money(needed)}")
+}
+
+priv const NO_BETTER: str = "insufficient feerate: does not improve feerate diagram"
+
+priv fn dust_left(tx: bitcoin.Tx) -> str { "tx ${name_of(tx)} did not spend parent's ephemeral dust" }
+
+/// The numbers behind [[chain.check_spent]]'s answer.
+priv fn input_detail(tx: bitcoin.Tx, spent: [chain.Coin], height: u32, e: bitcoin.Reject) -> str {
+    if e == .ImmatureCoinbase {
+        for coin in spent {
+            if coin.coinbase && height - coin.height < chain.COINBASE_MATURITY { return "tried to spend coinbase at depth ${height - coin.height}" }
+        }
+    }
+    if e == .InputsBelowOutputs {
+        let value: i64 = 0
+        for coin in spent { value += coin.output.value }
+        let out: i64 = 0
+        for output in tx.outputs { out += output.value }
+        return "value in (${money(value)}) < value out (${money(out)})"
+    }
+    ""
 }
 
 /// A transaction that passed every check, and how to put it in the pool.
@@ -315,24 +390,31 @@ priv fn check_one(
     let removed: Vec<u32> = []
     let suffix = if staged.sibling { " (including sibling eviction)" } else { "" }
     if !staged.conflicts.is_empty() {
-        let .Some(replaced) = replaced_by(p, staged.conflicts) else {
-            fail refusal(.Policy, "too many potential replacements$suffix")
+        let replaced = match move replaced_by(p, staged.conflicts, staged.candidate.txid) {
+            .Ok(r) => r,
+            .Err(why) => fail refusal(.Policy, "too many potential replacements$suffix", why),
         }
-        if !pays_for(staged.candidate.modified_fee, vsize_of(staged.candidate.weight), replaced.fees) {
-            fail refusal(.Reconsiderable, "insufficient fee$suffix")
+        if underpays(p, staged.candidate.modified_fee, vsize_of(staged.candidate.weight), replaced.fees, staged.candidate.txid) is .Some(why) {
+            fail refusal(.Reconsiderable, "insufficient fee$suffix", why)
         }
         removed = replaced.ids.clone()
     }
     let .Some(change) = plan(p, removed, [staged.candidate.clone()]) else { fail refusal(.Policy, "too-large-cluster") }
     if !staged.conflicts.is_empty() {
-        if !improves(p, change) { fail refusal(.Reconsiderable, "replacement-failed") }
+        if !improves(p, change) { fail refusal(.Reconsiderable, "replacement-failed", NO_BETTER.clone()) }
         for id in p.ancestors(staged.parents) {
-            if staged.conflicts.contains(id) { fail refusal(.Consensus, "bad-txns-spends-conflicting-tx") }
+            if staged.conflicts.contains(id) { fail refusal(.Consensus, "bad-txns-spends-conflicting-tx", "${staged.candidate.txid} spends conflicting transaction ${p.entry(id).txid}") }
         }
     }
-    if !mode.from_block && leaves_dust(p, [], tx) { fail refusal(.Policy, "missing-ephemeral-spends") }
+    if !mode.from_block && leaves_dust(p, [], tx) { fail refusal(.Policy, "missing-ephemeral-spends", dust_left(tx)) }
+    if is_over_limit(staged, mode.max_rate) { fail refusal(.Policy, "max feerate exceeded") }
     check_scripts(staged)?
     Ready { staged, removed, change }
+}
+
+priv fn is_over_limit(s: Staged, max_rate: i64) -> bool {
+    let rate = Rate { fee: s.candidate.modified_fee, size: vsize_of(s.candidate.weight) }
+    max_rate > 0 && rate.is_over(Rate { fee: max_rate, size: 1000 })
 }
 
 priv fn accepted(s: Staged) -> Accepted {
@@ -391,7 +473,11 @@ pub struct PackageResult {
     /// Why not everything entered. `transaction failed` if `outcomes` has the reason.
     pub reason: Option<str>
     /// One for each transaction, in order.
+    /// The numbers behind the reason, if there are any.
+    pub detail: str = ""
     pub outcomes: Vec<Outcome>
+    /// Which ones were judged by what they pay together.
+    pub together: Vec<u64> = []
 }
 
 /// What's wrong with a package, looking only at how its transactions fit together.
@@ -428,16 +514,26 @@ priv fn failed_at(count: u64, at: u64, why: Refusal) -> PackageResult {
     PackageResult { reason: .Some("transaction failed"), outcomes }
 }
 
-priv fn failed_whole(count: u64, move reason: str) -> PackageResult {
-    PackageResult { reason: .Some(reason), outcomes: [Outcome.Unfinished for _ in 0..count] }
+priv fn rate_text(r: Rate) -> str {
+    let n = r.per_thousand()
+    "${n / 100_000_000}.${"${100_000_000 + n % 100_000_000}".strip_prefix("1") ?? ""} BTC/kvB"
+}
+
+priv fn failed_whole(count: u64, move reason: str, move detail: str = "") -> PackageResult {
+    PackageResult { reason: .Some(reason), detail, outcomes: [Outcome.Unfinished for _ in 0..count] }
 }
 
 /// Why a parent and a child can't replace what they conflict with.
-priv fn package_replacement_problem(package: [Staged], replaced: Replaced, total: Rate) -> Option<str> {
-    if !pays_for(total.fee, total.size, replaced.fees) { return .Some("package RBF failed: insufficient anti-DoS fees") }
+priv fn package_replacement_problem(p: Pool, package: [Staged], replaced: Replaced, total: Rate) -> Option<(str, str)> {
+    if underpays(p, total.fee, total.size, replaced.fees, package[package.len() - 1].candidate.txid) is .Some(why) {
+        return .Some(("package RBF failed: insufficient anti-DoS fees", why))
+    }
     let parent = Rate { fee: package[0].candidate.modified_fee, size: vsize_of(package[0].candidate.weight) }
     // Otherwise the child only pays for the replacement, and miners would take the parent alone.
-    if !total.is_over(parent) { return .Some("package RBF failed: package feerate is less than or equal to parent feerate") }
+    if !total.is_over(parent) { return .Some((
+        "package RBF failed: package feerate is less than or equal to parent feerate",
+        "package feerate ${rate_text(total)} <= parent feerate is ${rate_text(parent)}",
+    )) }
     .None
 }
 
@@ -448,6 +544,7 @@ priv fn check_many(
     txs: [bitcoin.Tx],
     now: i64,
     submit: bool,
+    max_rate: i64 = 0,
 ) -> PackageResult needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let count = txs.len()
     let ids = [tx.txid() for tx in txs]
@@ -461,7 +558,7 @@ priv fn check_many(
             .Err(.Chain(e)) => fail e,
         }
     }
-    for i in 0..count { if package_breaks_truc(p, package, i) { return failed_whole(count, "TRUC-violation") } }
+    for i in 0..count { if package_breaks_truc(p, package, i) is .Some(why) { return failed_whole(count, "TRUC-violation", why) } }
     let total = Rate.ZERO
     let conflicts: Vec<u32> = []
     for s in package {
@@ -486,11 +583,15 @@ priv fn check_many(
                 return failed_whole(count, "package RBF failed: new transaction cannot have mempool ancestors")
             }
         }
-        let .Some(replaced) = replaced_by(p, conflicts) else {
-            return failed_whole(count, "package RBF failed: too many potential replacements")
+        let replaced = match move replaced_by(p, conflicts, ids[count - 1]) {
+            .Ok(r) => r,
+            .Err(why) => return failed_whole(count, "package RBF failed: too many potential replacements", why),
         }
-        if package_replacement_problem(package, replaced, total) is .Some(reason) { return failed_whole(count, reason) }
+        if package_replacement_problem(p, package, replaced, total) is .Some(why) { return failed_whole(count, why.0.clone(), why.1.clone()) }
         removed = replaced.ids.clone()
+    }
+    for i in 0..count {
+        if is_over_limit(package[i], max_rate) { return failed_at(count, i, Refusal { kind: .Policy, reason: "max feerate exceeded" }) }
     }
     let candidates: Vec<Candidate> = [s.candidate.clone() for s in package]
     let .Some(change) = plan(p, removed, candidates) else { return failed_whole(count, "too-large-cluster") }
@@ -499,7 +600,7 @@ priv fn check_many(
     }
     for i in 0..count {
         if leaves_dust(p, package, txs[i]) {
-            let result = failed_at(count, i, Refusal { kind: .Policy, reason: "missing-ephemeral-spends" })
+            let result = failed_at(count, i, Refusal { kind: .Policy, reason: "missing-ephemeral-spends", detail: dust_left(txs[i]) })
             return PackageResult { reason: .Some("unspent-dust"), outcomes: result.outcomes.clone() }
         }
     }
@@ -537,12 +638,13 @@ pub fn test_accept_many(
 }
 
 /// Checks a transaction that comes after its parents, and puts them in the pool. The child can pay for
-/// parents that pay too little.
+/// parents that pay too little. With `max_rate`, refuses any that pays more than that.
 pub fn accept_package(
     mut p: Pool,
     mut c: chain.Chain,
     txs: [bitcoin.Tx],
     now: i64,
+    max_rate: i64 = 0,
 ) -> PackageResult needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let count = txs.len()
     let ids = [tx.txid() for tx in txs]
@@ -551,14 +653,16 @@ pub fn accept_package(
 
     let outcomes: Vec<Outcome> = []
     let reason: Option<str> = .None
+    let detail = ""
     let again: Vec<u64> = []
+    let together: Vec<u64> = []
     for i in 0..count {
         if p.find(ids[i]) is .Some(id) {
             let wtxid = p.entry(id).wtxid
             outcomes.push(if wtxid == txs[i].wtxid() { .Known } else { .OtherWitness(wtxid) })
             continue
         }
-        match try check_one(mut p, mut c, txs[i], now, Mode {}) {
+        match try check_one(mut p, mut c, txs[i], now, Mode { max_rate }) {
             .Ok(ready) => {
                 enter(mut p, c, ready, now, false)
                 outcomes.push(.Accepted(accepted(ready.staged)))
@@ -573,7 +677,7 @@ pub fn accept_package(
     if reason is .None && !again.is_empty() {
         let result = if again.len() == 1 {
             // Its parents entered by themselves, so it's a transaction like any other.
-            match try check_one(mut p, mut c, txs[again[0]], now, Mode {}) {
+            match try check_one(mut p, mut c, txs[again[0]], now, Mode { max_rate }) {
                 .Ok(ready) => {
                     enter(mut p, c, ready, now, false)
                     PackageResult { reason: .None, outcomes: [.Accepted(accepted(ready.staged))] }
@@ -582,9 +686,11 @@ pub fn accept_package(
                 .Err(.Chain(e)) => fail e,
             }
         } else {
-            check_many(mut p, mut c, [txs[i].clone() for i in again], now, true)?
+            check_many(mut p, mut c, [txs[i].clone() for i in again], now, true, max_rate)?
         }
         reason = result.reason.clone()
+        detail = result.detail.clone()
+        if again.len() > 1 { together = again.clone() }
         for k in 0..again.len() {
             match result.outcomes[k] {
                 .Unfinished => {}
@@ -605,7 +711,7 @@ pub fn accept_package(
             reason = .Some("transaction failed")
         }
     }
-    PackageResult { reason, outcomes }
+    PackageResult { reason, detail, outcomes, together }
 }
 
 /// Puts back what was in blocks that left the best chain, the oldest first, and takes out what can't be
@@ -617,8 +723,11 @@ pub fn reorganize(
     now: i64,
 ) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let back: Vec<u32> = []
+    // If there are too many, the ones from the last blocks don't come back.
+    let memory: u64 = 0
     for tx in txs {
-        if !tx.is_coinbase() {
+        memory += memory_of(tx)
+        if !tx.is_coinbase() && memory <= MAX_BACK {
             match try check_one(mut p, mut c, tx, now, Mode { from_block: true }) {
                 .Ok(ready) => {
                     enter(mut p, c, ready, now, true)

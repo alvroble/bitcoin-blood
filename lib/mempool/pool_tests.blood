@@ -69,9 +69,9 @@ test "transactions leave after two weeks, with what depends on them" {
         let parent = candidate(1, [], 1000, 200)
         put(mut p, parent)
         put(mut p, candidate(2, [bitcoin.OutPoint { txid: parent.txid, index: 1 }], 1000, 200))
-        p.trim(NOW + EXPIRY)
+        p.trim(NOW + p.policy.expiry)
         assert p.len() == 2
-        p.trim(NOW + EXPIRY + 61)
+        p.trim(NOW + p.policy.expiry + 61)
         assert p.len() == 0 && p.memory() == 0 && p.total_fee == 0 && p.total_vsize == 0
         assert p.ids().is_empty() && p.worst.is_empty() && p.spent.len() == 0
     }

@@ -57,7 +57,26 @@ pub struct Params {
     pub header_commitment_period: u32 = 275
     /// How many headers to check against those bits before trusting the oldest.
     pub header_buffer: u64 = 7017
+    /// Rules that start when enough blocks signal for them.
+    pub signals: Vec<Signal> = []
 }
+
+/// A rule that miners turn on with a bit in their blocks' versions (BIP9).
+pub struct Signal {
+    pub name: str
+    pub bit: u32
+    /// When blocks can start to signal, and when it's too late, by the median time.
+    pub start: i64
+    pub timeout: i64
+    pub min_height: u32 = 0
+    /// How many blocks out of `period` have to signal.
+    pub threshold: u32
+    pub period: u32
+}
+
+/// For a rule that can start at any time.
+pub const NO_TIMEOUT: i64 = 0x7fffffffffffffff
+
 
 /// How many blocks one difficulty period has.
 pub fn Params.period(p: Params) -> u32 { (p.pow_timespan / p.pow_spacing).to_u32() }
@@ -165,9 +184,10 @@ pub fn Params.of(network: Network) -> Params {
             magic: [0xfa, 0xbf, 0xb5, 0xda]
             port: 18444
             genesis_hash: known_hash("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")
+            signals: [Signal { name: "testdummy", bit: 28, start: 0, timeout: NO_TIMEOUT, threshold: 108, period: 144 }]
             pow_limit: uint.U256 {
                 limbs: [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff]
-            }
+        }
             pow_timespan: 86_400
             min_difficulty_blocks: true
             no_retargeting: true

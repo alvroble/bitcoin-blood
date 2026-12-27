@@ -3,140 +3,335 @@ namespace bitcoind
 priv const USAGE: str = """
     usage: bitcoind [-OPTION=VALUE]...
 
-      -chain=NAME            main (default), test, testnet4, signet or regtest
+    The options can also go in DIR/bitcoin.conf, one on each line and without the dash. The ones after a
+    line like [regtest] are only for that chain. -noOPTION is the same as -OPTION=0.
+
+      -chain=NAME            main (default), test, testnet4, signet or regtest; also -regtest and so on
       -datadir=DIR           where to keep everything (default: ~/.bitcoin-blood)
-      -connect=ADDRESS       only connect to this node; can be repeated
+      -conf=FILE             read this file instead of DIR/bitcoin.conf
+      -printtoconsole=0      write the log to debug.log only
+      -dbcache=MIB           memory for unspent outputs (default: 256)
+      -minimumchainwork=HEX  ignore chains with less work than this
+      -maxtipage=SECONDS     how old the last block can be before we're catching up (default: 86400)
+      -stopatheight=N        stop at this height
+
+      -connect=ADDRESS       only connect to this node; can be repeated; 0 for none
+      -addnode=ADDRESS       stay connected to this node too; can be repeated
       -listen=0              don't accept connections
       -bind=ADDRESS          accept connections here instead of everywhere; can be repeated
       -port=N                the port to accept connections on
       -v2transport=0         don't encrypt connections (BIP324)
-      -dbcache=MIB           memory for unspent outputs (default: 256)
+      -whitelist=ADDRESS     never drop these peers; can be repeated, and can end in /BITS
+      -uacomment=TEXT        add this to the name that others see; can be repeated
+
       -blocksonly=1          don't take transactions from other nodes
       -maxmempool=MB         memory for transactions that wait for a block (default: 300)
+      -mempoolexpiry=HOURS   how long they can wait (default: 336)
       -persistmempool=0      don't keep them when stopping
-      -minimumchainwork=HEX  ignore chains with less work than this
-      -stopatheight=N        stop at this height
+      -minrelaytxfee=BTC     the least to pay per 1000 virtual bytes (default: 0.000001)
+      -incrementalrelayfee=BTC  what a replacement pays on top (default: 0.000001)
+      -dustrelayfee=BTC      the rate that decides which outputs are too small (default: 0.00003)
+      -datacarrier=0         don't take transactions with outputs that only carry data
+      -datacarriersize=N     the most bytes in those outputs (default: 100000)
+      -permitbaremultisig=0  don't take multisig outputs that aren't inside another script
+      -acceptnonstdtxn=1     take transactions that others won't pass on (only for test chains)
+      -limitclustercount=N   the most transactions that depend on each other (default: 64)
+      -limitclustersize=KVB  and their size, in 1000 virtual bytes (default: 101)
+
+      -server=0              don't accept commands (JSON-RPC)
+      -rpcport=N             the port for commands
+      -rpcbind=ADDRESS       accept commands here instead of only from this computer; can be repeated
+      -rpcuser=NAME, -rpcpassword=TEXT   who can give commands; without them, DIR/CHAIN/.cookie says it
+      -rpcauth=USER          the same, as rpcauth.py writes it; can be repeated
+
+      -blockmaxweight=N      the most weight of the blocks that we make (default: 4000000)
+      -blockreservedweight=N what to leave free in them (default: 8000)
+      -blockmintxfee=BTC     the least that their transactions pay (default: 0.00000001)
+      -blockversion=N        their version, for tests
 
     """
 
-/// What the command line asks for.
+// Options of Bitcoin Core that make no difference here. A file for it works for us too.
+priv const IGNORED: str = " addresstype asmap assumevalid changetype blockfilterindex blockreconstructionextratxn blocksdir capturemessages checkaddrman checkblockindex checkblocks checklevel checkmempool coinstatsindex daemon debug debugexclude debuglogfile disablewallet discover dns dnsseed externalip fallbackfee fastprune prevoutfetchthreads printpriority fallbackfee fixedseeds forcednsseed help-debug i2pacceptincoming inboundrelaypercent mintxfee maxtxfee keypool limitancestorcount limitancestorsize limitdescendantcount limitdescendantsize listenonion logips loglevel logratelimit logsourcelocations logthreadnames logtimemicros logtimestamps maxreceivebuffer maxsendbuffer maxuploadtarget natpmp networkactive par peerblockfilters peerbloomfilters pid rest rpcallowip rpcdoccheck shrinkdebugfile timeout txospenderindex txreconciliation unsafesqlitesync upnp walletbroadcast walletcrosschain "
+
+/// What the command line and the file ask for.
 pub struct Settings {
-    pub network: bitcoin.Network
+    pub params: bitcoin.Params
     pub dir: str
-    pub connect: Vec<p2p.Address>
+    pub to_console: bool
+    /// Nodes to stay connected to.
+    pub peers: Vec<p2p.Address>
+    pub find_peers: bool
     pub listen: Vec<p2p.Address>
+    pub trusted: Vec<p2p.Trust>
+    /// How long a new peer has to introduce itself, in milliseconds.
+    pub handshake_time: i64
+    pub user_agent: str
     pub encrypt: bool
     pub cache_limit: u64
     pub relay_txs: bool
     pub max_mempool: u64
     pub keep_mempool: bool
-    pub min_chain_work: Option<uint.U256>
+    pub policy: mempool.Policy
+    pub max_tip_age: i64
     pub stop_at_height: u32
+    pub mock_time: Option<i64>
+    pub rpc_listen: Vec<p2p.Address>
+    /// How long a connection for commands can stay without asking for anything.
+    pub rpc_idle_ms: i64
+    /// How many requests can wait for their answers.
+    pub rpc_queue: u64
+    /// Old parts of the answers that someone still wants.
+    pub deprecated: Vec<str>
+    /// Keep where every transaction is.
+    pub index_txs: bool
+    /// How many others can connect to us.
+    pub max_inbound: u64
+    pub users: Vec<rpc.User>
+    pub mining: mining.Options
+    /// What to say in the log about the options.
+    pub notes: Vec<str>
 }
 
-priv fn number(name: str, value: str, max: u64) -> u64 fails { Failure } {
-    let n = value.parse_u64() catch { _ => fail Failure { message: "$name needs a number, not '$value'" } }
-    if n > max { fail Failure { message: "$name can't be over $max" } }
+priv fn whole(name: str, value: str, max: u64) -> u64 fails { Failure } {
+    let n = value.parse_u64() catch { _ => fail Failure { message: "-$name needs a number, not '$value'" } }
+    if n > max { fail Failure { message: "-$name can't be over $max" } }
     n
 }
 
-priv fn switch(name: str, value: str) -> bool fails { Failure } {
-    match value {
-        "" | "1" => true,
-        "0" => false,
-        _ => fail Failure { message: "$name can be 0 or 1, not '$value'" },
+priv fn number_of(g: config.Given, name: str, other: u64, max: u64) -> u64 fails { Failure } {
+    if g.find(name) is .Some(value) { whole(name, value, max)? } else { other }
+}
+
+priv fn switch_of(g: config.Given, name: str, other: bool) -> bool fails { Failure } {
+    match g.find(name) {
+        .None => other,
+        .Some("" | "1") => true,
+        .Some("0") => false,
+        .Some(value) => fail Failure { message: "-$name can be 0 or 1, not '$value'" },
     }
+}
+
+/// Reads a rate in bitcoins, as satoshis.
+priv fn rate_of(g: config.Given, name: str, other: i64) -> i64 fails { Failure } {
+    let .Some(value) = g.find(name) else { return other }
+    let sats = rpc.read_amount(value) ?? fail Failure { message: "Error: Invalid amount for -$name=<amount>: '$value'" }
+    sats
 }
 
 priv fn address(name: str, value: str, port: u16) -> p2p.Address fails { Failure } {
-    p2p.Address.parse(value, port) ?? fail Failure { message: "$name needs an IP address, not '$value'" }
+    p2p.Address.parse(value.replace("localhost", "127.0.0.1"), port) ?? fail Failure { message: "-$name needs an IP address, not '$value'" }
 }
 
-/// Reads the command line. The options have Bitcoin Core's names.
-pub fn read_settings(args: [str], home: str) -> Settings fails { Failure } {
-    let network: bitcoin.Network = .Mainnet
-    let folder = "main"
-    let dir = "$home/.bitcoin-blood"
-    let connect: Vec<str> = []
-    let bind: Vec<str> = []
-    let listen: Option<bool> = .None
-    let port: Option<u16> = .None
-    let encrypt = true
-    let cache: u64 = 256
-    let blocks_only = false
-    let max_mempool: u64 = 300
-    let keep_mempool = true
-    let work: Option<uint.U256> = .None
-    let stop_at_height: u32 = 0
+/// Reads the options and the file. The options have Bitcoin Core's names.
+pub fn read_settings(args: [str], home: str) -> Settings needs { std.sys.Fs } fails { Failure } {
+    let line: Vec<(str, str)> = []
     for arg in args {
-        let text: str = arg.clone()
-        // Both `-chain` and `--chain` are fine.
-        while text.starts_with("-") { text = text.strip_prefix("-") ?? "" }
-        let name: str = text.clone()
-        let value = ""
-        if (try text.split_once("=")) is .Ok(pair) {
-            name = pair.before
-            value = pair.after
-        }
         if !arg.starts_with("-") { fail Failure { message: "unknown argument: $arg\n\n$USAGE" } }
-        match name {
-            "help" | "h" | "?" => fail Failure { message: USAGE },
-            "chain" => {
-                folder = value.clone()
-                network = match value {
-                    "main" => .Mainnet,
-                    "test" => .Testnet3,
-                    "testnet4" => .Testnet4,
-                    "signet" => .Signet,
-                    "regtest" => .Regtest,
-                    _ => fail Failure { message: "unknown chain: '$value'" },
-                }
+        if arg == "-h" || arg == "-?" || arg == "-help" || arg == "--help" { fail Failure { message: USAGE } }
+        let pair = config.read_option(arg)
+        if !is_known(pair.0) { fail Failure { message: "Error: Error parsing command line arguments: Invalid parameter $arg" } }
+        line.push(pair)
+    }
+    let found = config.read(move line, home, "$NAMES$IGNORED") catch { e => fail Failure { message: e.message } }
+    finish(found.given, found.base, found.folder, found.network, found.notes.clone())?
+}
+
+/// Works out what the options mean together.
+priv fn finish(g: config.Given, base: str, folder: str, network: bitcoin.Network, move notes: Vec<str>) -> Settings fails { Failure } {
+    let params = bitcoin.Params.of(network)
+    let is_test = network != bitcoin.Network.Mainnet
+    if g.find("minimumchainwork") is .Some(value) { params.min_chain_work = read_work(value)? }
+    for value in g.all("vbparams") { set_signal(mut params, value)? }
+    for value in g.all("testactivationheight") { set_height(mut params, value)? }
+    for value in g.all("test") { if value == "bip94" { params.bip94 = true } }
+    if g.find("signetchallenge") is .Some(_) { fail Failure { message: "-signetchallenge isn't supported" } }
+
+    let port = number_of(g, "port", params.port.to_u64(), 65535)?.to_u16()
+    let peers: Vec<p2p.Address> = []
+    let connect = g.all("connect")
+    for text in connect { if text != "0" { peers.push(address("connect", text, params.port)?) } }
+    for text in g.all("addnode") { peers.push(address("addnode", text, params.port)?) }
+    let places: Vec<p2p.Address> = []
+    // Like Bitcoin Core, someone who names the peers probably doesn't want others.
+    let binds = g.all("bind")
+    if switch_of(g, "listen", connect.is_empty() || !binds.is_empty())? {
+        for text in binds { places.push(address("bind", text.split("=")[0], port)?) }
+        if binds.is_empty() { places.push(p2p.Address.v4(0, 0, 0, 0, port)) }
+    }
+    let trusted: Vec<p2p.Trust> = []
+    for text in g.all("whitelist") {
+        let parts = text.split("@")
+        let permissions: Vec<str> = []
+        for name in (if parts.len() > 1 { parts[0] } else { "noban,relay" }).split(",") {
+            match name {
+                "noban" => { for p in ["noban", "download"] { permissions.push(p.clone()) } }
+                "relay" | "download" => permissions.push(name.clone()),
+                "in" | "out" => {}
+                "addr" => permissions.push(name.clone()),
+                "forcerelay" => { for p in ["forcerelay", "relay"] { permissions.push(p.clone()) } }
+                "all" => { for p in ["forcerelay", "noban", "relay", "download", "addr"] { permissions.push(p.clone()) } }
+                // We don't offer what the others are about.
+                "bloomfilter" | "blockfilters" | "mempool" => {}
+                _ => fail Failure { message: "Error: Invalid P2P permission: '$name'" },
             }
-            "datadir" => { dir = value }
-            "connect" => connect.push(value),
-            "bind" => bind.push(value),
-            "listen" => { listen = .Some(switch(name, value)?) }
-            "port" => { port = .Some(number(name, value, 65535)?.to_u16()) }
-            "v2transport" => { encrypt = switch(name, value)? }
-            "dbcache" => { cache = number(name, value, 1 << 20)? }
-            "blocksonly" => { blocks_only = switch(name, value)? }
-            "maxmempool" => { max_mempool = number(name, value, 1 << 20)? }
-            "persistmempool" => { keep_mempool = switch(name, value)? }
-            "stopatheight" => { stop_at_height = number(name, value, 0xffffffff)?.to_u32() }
-            "minimumchainwork" => {
-                let digits = value.replace("0x", "")
-                if digits.len() > 64 { fail Failure { message: "$name is too long" } }
-                let padded = ""
-                for _ in digits.len()..64 { padded.push("0") }
-                padded.push(digits)
-                let parsed = bitcoin.Hash256.parse(padded) catch { _ => fail Failure { message: "$name needs a hex number" } }
-                work = .Some(parsed.to_number())
-            }
-            _ => fail Failure { message: "unknown option: $arg\n\n$USAGE" },
+        }
+        let halves = parts[parts.len() - 1].split("/")
+        let at = address("whitelist", halves[0], 0)?
+        let bits: u64 = if at.family() == p2p.Family.V4 { 32 } else { 128 }
+        if halves.len() > 1 { bits = whole("whitelist", halves[1], bits)? }
+        trusted.push(p2p.Trust { address: at, bits: bits.to_u32(), permissions })
+    }
+    let agent = "/bitcoin-blood:0.1.0"
+    let comments = g.all("uacomment")
+    for comment in comments {
+        for c in std.bytes.of_str(comment) {
+            let is_letter = (c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a
+            let is_digit = c >= 0x30 && c <= 0x39
+            // The rest is " ,-.;?@_".
+            let is_safe = is_letter || is_digit || c == 0x20 || (c >= 0x2c && c <= 0x2e) || c == 0x3b || c == 0x3f || c == 0x40 || c == 0x5f
+            if !is_safe { fail Failure { message: "Error: User Agent comment ($comment) contains unsafe characters." } }
         }
     }
-    let default_port = bitcoin.Params.of(network).port
-    let peers: Vec<p2p.Address> = []
-    for text in connect { peers.push(address("connect", text, default_port)?) }
-    let places: Vec<p2p.Address> = []
-    let own_port = port ?? default_port
-    for text in bind { places.push(address("bind", text, own_port)?) }
-    // Like Bitcoin Core, someone who names the peers probably doesn't want others.
-    if places.is_empty() && (listen ?? connect.is_empty()) {
-        places.push(p2p.Address.v4(0, 0, 0, 0, own_port))
+    if !comments.is_empty() { agent = "$agent(${std.text.join(comments, "; ")})" }
+    if agent.len() + 1 > 256 {
+        fail Failure {
+            message: "Error: Total length of network version string (${agent.len() + 1}) exceeds maximum length (256). Reduce the number or size of uacomments."
+        }
     }
-    if listen == .Some(false) { places = [] }
+
+    let policy = mempool.Policy {}
+    policy.min_relay_rate = rate_of(g, "minrelaytxfee", policy.min_relay_rate)?
+    policy.incremental_rate = rate_of(g, "incrementalrelayfee", policy.incremental_rate)?
+    if g.find("minrelaytxfee") is .None { policy.min_relay_rate = std.num.max(policy.min_relay_rate, policy.incremental_rate) }
+    policy.dust_rate = rate_of(g, "dustrelayfee", policy.dust_rate)?
+    policy.max_data = number_of(g, "datacarriersize", policy.max_data, 1 << 30)?
+    if !switch_of(g, "datacarrier", true)? { policy.max_data = 0 }
+    policy.bare_multisig = switch_of(g, "permitbaremultisig", true)?
+    policy.bytes_per_sigop = number_of(g, "bytespersigop", policy.bytes_per_sigop, 1 << 20)?
+    policy.accept_nonstandard = switch_of(g, "acceptnonstdtxn", false)?
+    if policy.accept_nonstandard && !is_test { fail Failure { message: "Error: acceptnonstdtxn is not currently supported for main chain" } }
+    policy.expiry = number_of(g, "mempoolexpiry", 336, 1 << 30)?.to_i64() * 3600
+    policy.max_cluster = number_of(g, "limitclustercount", policy.max_cluster, 64)?
+    policy.max_cluster_weight = number_of(g, "limitclustersize", 101, 1 << 30)?.to_i64() * 4000
+
+    let max_mempool = number_of(g, "maxmempool", 300, 1 << 20)?
+    let least = (policy.max_cluster_weight * 10 + 999_999) / 1_000_000
+    if max_mempool > 0 && max_mempool.to_i64() < least { fail Failure { message: "Error: -maxmempool must be at least $least MB" } }
+
+    let options = mining.Options {}
+    options.max_weight = number_of(g, "blockmaxweight", 4_000_000, 1 << 40)?.to_i64()
+    options.reserved_weight = number_of(g, "blockreservedweight", 8000, 1 << 40)?.to_i64()
+    if options.reserved_weight < 2000 {
+        fail Failure { message: "Error: -blockreservedweight (${options.reserved_weight}) is lower than minimum safety value of (2000)" }
+    }
+    for pair in [("blockreservedweight", options.reserved_weight), ("blockmaxweight", options.max_weight)] {
+        if pair.1 > 4_000_000 { fail Failure { message: "Error: -${pair.0} (${pair.1}) exceeds consensus maximum block weight (4000000)" } }
+    }
+    if options.reserved_weight > options.max_weight {
+        fail Failure { message: "Error: -blockreservedweight (${options.reserved_weight}) exceeds -blockmaxweight (${options.max_weight})" }
+    }
+    options.min_rate = rate_of(g, "blockmintxfee", options.min_rate)?
+    if g.find("blockversion") is .Some(value) {
+        let version = value.parse_i64() catch { _ => fail Failure { message: "-blockversion needs a number, not '$value'" } }
+        options.version = .Some(version.to_i32())
+    }
+
+    let rpc_places: Vec<p2p.Address> = []
+    if switch_of(g, "server", true)? {
+        let rpc_port = number_of(g, "rpcport", config.rpc_port_of(network).to_u64(), 65535)?.to_u16()
+        for text in g.all("rpcbind") { rpc_places.push(address("rpcbind", text, rpc_port)?) }
+        if rpc_places.is_empty() { rpc_places.push(p2p.Address.v4(127, 0, 0, 1, rpc_port)) }
+    }
+    let users: Vec<rpc.User> = []
+    for line in g.all("rpcauth") {
+        // `-norpcauth` forgets the ones before it.
+        if line == "0" {
+            users = []
+            continue
+        }
+        users.push(rpc.User.parse(line) ?? fail Failure { message: "Error: Unable to start HTTP server. See debug log for details." })
+    }
+    if g.find("rpcpassword") is .Some(password) { users.push(.Plain { name: g.find("rpcuser") ?? "", password }) }
+    if (g.find("prune") ?? "0") != "0" { fail Failure { message: "Error: -prune isn't supported" } }
+    let time = number_of(g, "mocktime", 0, 0xffffffff)?.to_i64()
     Settings {
-        network
-        dir: "$dir/$folder"
-        connect: peers
+        rpc_queue: number_of(g, "rpcthreads", 16, 1 << 20)? + number_of(g, "rpcworkqueue", 64, 1 << 20)?
+        rpc_idle_ms: number_of(g, "rpcservertimeout", 30, 1 << 30)?.to_i64() * 1000
+        deprecated: g.all("deprecatedrpc")
+        index_txs: switch_of(g, "txindex", false)?
+        max_inbound: std.num.max(number_of(g, "maxconnections", 125, 1 << 20)?, 11) - 11
+        find_peers: connect.is_empty() && network != bitcoin.Network.Regtest
+        params
+        dir: "$base/$folder"
+        to_console: switch_of(g, "printtoconsole", true)?
+        peers
         listen: places
-        encrypt
-        cache_limit: cache * 1024 * 1024
-        relay_txs: !blocks_only
+        trusted
+        handshake_time: number_of(g, "peertimeout", 60, 1 << 30)?.to_i64() * 1000
+        user_agent: "$agent/"
+        encrypt: switch_of(g, "v2transport", true)?
+        cache_limit: number_of(g, "dbcache", 256, 1 << 20)? * 1024 * 1024
+        relay_txs: !switch_of(g, "blocksonly", false)?
         max_mempool: max_mempool * 1_000_000
-        keep_mempool
-        min_chain_work: work
-        stop_at_height
+        keep_mempool: switch_of(g, "persistmempool", true)?
+        policy
+        max_tip_age: number_of(g, "maxtipage", 86400, 0x7fffffffffffffff)?.to_i64()
+        stop_at_height: number_of(g, "stopatheight", 0, 0xffffffff)?.to_u32()
+        mock_time: if time > 0 { .Some(time) } else { .None }
+        rpc_listen: rpc_places
+        users
+        mining: options
+        notes
     }
 }
+
+/// Changes when a rule starts, as `NAME@HEIGHT`.
+priv fn set_height(mut params: bitcoin.Params, value: str) fails { Failure } {
+    if params.network != bitcoin.Network.Regtest { fail Failure { message: "-testactivationheight is only for regtest" } }
+    let parts = value.split("@")
+    if parts.len() != 2 { fail Failure { message: "Error: Invalid format ($value) for -testactivationheight=name@height." } }
+    let height = whole("testactivationheight", parts[1], 0x7fffffff)?.to_u32()
+    match parts[0] {
+        "bip34" => { params.bip34_height = height }
+        "dersig" => { params.bip66_height = height }
+        "cltv" => { params.bip65_height = height }
+        "csv" => { params.csv_height = height }
+        "segwit" => { params.segwit_height = height }
+        _ => fail Failure { message: "Error: Invalid name ($value) for -testactivationheight=name@height." },
+    }
+}
+
+/// Changes when blocks can signal for a rule, as `NAME:START:END[:HEIGHT]`.
+priv fn set_signal(mut params: bitcoin.Params, value: str) fails { Failure } {
+    let parts = value.split(":")
+    if params.network != bitcoin.Network.Regtest { fail Failure { message: "-vbparams is only for regtest" } }
+    if parts.len() < 3 || parts.len() > 4 {
+        fail Failure { message: "Error: Version bits parameters malformed, expecting deployment:start:end[:min_activation_height]" }
+    }
+    let start = parts[1].parse_i64() catch { _ => fail Failure { message: "Error: Invalid nStartTime (${parts[1]})" } }
+    let timeout = parts[2].parse_i64() catch { _ => fail Failure { message: "Error: Invalid nTimeout (${parts[2]})" } }
+    let height = if parts.len() == 4 { whole("vbparams", parts[3], 0x7fffffff)? } else { 0 }
+    for k in 0..params.signals.len() {
+        if params.signals[k].name != parts[0] { continue }
+        params.signals[k].start = start
+        params.signals[k].timeout = timeout
+        params.signals[k].min_height = height.to_u32()
+        return
+    }
+    fail Failure { message: "Error: Invalid deployment (${parts[0]})" }
+}
+
+priv fn read_work(value: str) -> uint.U256 fails { Failure } {
+    let digits = value.replace("0x", "")
+    if digits.len() > 64 { fail Failure { message: "Error: Invalid minimum work specified ($value), must be up to 64 hex digits" } }
+    let padded = ""
+    for _ in digits.len()..64 { padded.push("0") }
+    padded.push(digits)
+    let parsed = bitcoin.Hash256.parse(padded) catch { _ => fail Failure { message: "Error: Invalid minimum work specified ($value), must be up to 64 hex digits" } }
+    parsed.to_number()
+}
+
+priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf printtoconsole dbcache minimumchainwork maxtipage stopatheight connect addnode listen bind port v2transport whitelist maxconnections peertimeout uacomment blocksonly maxmempool mempoolexpiry persistmempool minrelaytxfee incrementalrelayfee dustrelayfee datacarrier datacarriersize permitbaremultisig bytespersigop acceptnonstdtxn limitclustercount limitclustersize server rpcport rpcbind rpcuser rpcpassword rpcauth rpcservertimeout rpcthreads rpcworkqueue deprecatedrpc prune txindex blockmaxweight blockreservedweight blockmintxfee blockversion mocktime testactivationheight vbparams signetchallenge "
+
+priv fn is_known(name: str) -> bool { !name.is_empty() && (NAMES.contains(" $name ") || IGNORED.contains(" $name ")) }

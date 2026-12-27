@@ -1,0 +1,40 @@
+namespace chain
+
+// Periods of 4 blocks that need 3 signals, and a minute between blocks.
+priv fn state_after(versions: [i32], rule: bitcoin.Signal) -> (SignalState, u32) {
+    let ix = Index.new()
+    let header = bitcoin.genesis_block(.Regtest).header
+    let last = ix.add(header, 0)
+    for version in versions {
+        header.prev_block = header.hash()
+        header.version = version
+        header.time += 60
+        last = ix.add(header, last)
+    }
+    signal_state(ix, last, rule)
+}
+
+priv const YES: i32 = 0x20000010
+priv const NO: i32 = 0x20000000
+
+test "a rule starts, locks in and becomes active at the ends of periods" {
+    let rule = bitcoin.Signal { name: "try", bit: 4, start: 0, timeout: bitcoin.NO_TIMEOUT, min_height: 0, period: 4, threshold: 3 }
+    assert state_after([NO, NO], rule) == (SignalState.Defined, 0)
+    assert state_after([NO, NO, NO], rule) == (SignalState.Started, 4)
+    // Two signals aren't enough, and three are.
+    assert state_after([NO, NO, NO, YES, YES, NO, NO], rule) == (SignalState.Started, 4)
+    assert state_after([NO, NO, NO, YES, YES, NO, YES], rule) == (SignalState.LockedIn, 8)
+    assert state_after([NO, NO, NO, YES, YES, NO, YES, NO, NO, NO, NO], rule) == (SignalState.Active, 12)
+    rule.min_height = 16
+    assert state_after([NO, NO, NO, YES, YES, NO, YES, NO, NO, NO, NO], rule) == (SignalState.LockedIn, 8)
+    rule.timeout = 1
+    assert state_after([NO, NO, NO, YES, YES, NO, NO], rule) == (SignalState.Failed, 8)
+}
+
+test "only versions that start with 001 signal" {
+    let rule = bitcoin.Signal { name: "try", bit: 4, start: 0, timeout: bitcoin.NO_TIMEOUT, min_height: 0, period: 4, threshold: 3 }
+    assert has_signal(YES, rule)
+    assert !has_signal(NO, rule)
+    assert !has_signal(0x10, rule)
+    assert !has_signal(0x60000010, rule)
+}

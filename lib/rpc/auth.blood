@@ -1,0 +1,55 @@
+namespace rpc
+
+priv const COOKIE_USER: str = "__cookie__"
+
+/// Someone who can use the server.
+pub enum User {
+    Plain { name: str, password: str }
+    /// What Bitcoin Core's `rpcauth.py` makes: the hash of the password, with a salt.
+    Hashed { name: str, salt: str, hash: str }
+}
+
+/// Reads `name:salt$hash`.
+pub fn User.parse(line: str) -> Option<User> {
+    let .Ok(halves) = try line.split_once(":") else { return .None }
+    let .Ok(rest) = try halves.after.split_once("$") else { return .None }
+    if rest.before.is_empty() || rest.after.len() != 64 { return .None }
+    .Some(.Hashed { name: halves.before.clone(), salt: rest.before.clone(), hash: rest.after.clone() })
+}
+
+/// Makes a user for programs that can read our files, and says what to write in the cookie file.
+pub fn new_cookie() -> (User, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let password = std.enc.hex_str(std.sys.Random.bytes(32)?)
+    let line = "$COOKIE_USER:$password"
+    (.Plain { name: COOKIE_USER, password }, line)
+}
+
+/// Compares without telling by the time it takes where the difference is.
+priv fn same(a: str, b: str) -> bool {
+    let x = std.crypto.sha256(std.bytes.of_str(a))
+    let y = std.crypto.sha256(std.bytes.of_str(b))
+    let d: u8 = 0
+    for k in 0..32u64 { d = d | (x[k] ^ y[k]) }
+    d == 0
+}
+
+/// Whether an `Authorization` header is from one of the users.
+priv fn is_allowed(users: [User], header: Option<str>) -> bool {
+    let .Some(line) = header else { return false }
+    if !line.starts_with("Basic ") { return false }
+    let encoded = (line.strip_prefix("Basic ") ?? "").trim()
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard) catch { _ => return false }
+    let pair = std.text.from_utf8_slice(decoded) catch { _ => return false }
+    let .Ok(given) = try pair.split_once(":") else { return false }
+    let found = false
+    for user in users {
+        match user {
+            .Plain { name, password } => { if same("$name:$password", pair) { found = true } }
+            .Hashed { name, salt, hash } => {
+                let sum = std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(salt), std.bytes.of_str(given.after)))
+                if same("$name:$hash", "${given.before}:$sum") { found = true }
+            }
+        }
+    }
+    found
+}

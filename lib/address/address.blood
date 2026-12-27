@@ -1,0 +1,54 @@
+namespace address
+
+priv fn prefix_of(network: bitcoin.Network) -> str {
+    match network {
+        .Mainnet => "bc",
+        .Regtest => "bcrt",
+        _ => "tb",
+    }
+}
+
+priv fn versions_of(network: bitcoin.Network) -> (u8, u8) { if network == bitcoin.Network.Mainnet { (0, 5) } else { (111, 196) } }
+
+/// The address that pays to a script, if it has one.
+pub fn address_of(script: [u8], network: bitcoin.Network) -> Option<str> {
+    let n = script.len()
+    let versions = versions_of(network)
+    let is_key_hash = n == 25 && script[0] == 0x76 && script[1] == 0xa9 && script[2] == 20 && script[23] == 0x88 && script[24] == 0xac
+    if is_key_hash { return .Some(with_version(versions.0, script[3..23])) }
+    if n == 23 && script[0] == 0xa9 && script[1] == 20 && script[22] == 0x87 { return .Some(with_version(versions.1, script[2..22])) }
+    let is_witness = n >= 4 && n <= 42 && script[1].to_u64() == n - 2 && (script[0] == 0 || (script[0] >= 0x51 && script[0] <= 0x60))
+    if !is_witness || (script[0] == 0 && n != 22 && n != 34) { return .None }
+    let version: u8 = if script[0] == 0 { 0 } else { script[0] - 0x50 }
+    .Some(segwit_encode(prefix_of(network), version, script[2..n]))
+}
+
+priv fn with_version(version: u8, hash: [u8]) -> str {
+    let all: Vec<u8> = [version]
+    for b in hash { all.push(b) }
+    base58check_encode(all)
+}
+
+/// The script that an address of this network stands for.
+pub fn script_of(address: str, network: bitcoin.Network) -> Option<Vec<u8>> {
+    if segwit_decode(prefix_of(network), address) is .Some((version, program)) {
+        let script: Vec<u8> = [if version == 0 { 0 } else { version + 0x50 }, program.len().to_u8()]
+        script.append_copy(program)
+        return .Some(script)
+    }
+    let raw = base58check_decode(address)?
+    if raw.len() != 21 { return .None }
+    let versions = versions_of(network)
+    if raw[0] == versions.0 {
+        let script: Vec<u8> = [0x76, 0xa9, 20]
+        for b in raw[1..21] { script.push(b) }
+        script.push(0x88)
+        script.push(0xac)
+        return .Some(script)
+    }
+    if raw[0] != versions.1 { return .None }
+    let script: Vec<u8> = [0xa9, 20]
+    for b in raw[1..21] { script.push(b) }
+    script.push(0x87)
+    .Some(script)
+}

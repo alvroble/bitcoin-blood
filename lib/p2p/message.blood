@@ -53,6 +53,7 @@ pub struct PeerAddress {
 /// What an inventory entry's hash identifies.
 pub const INV_TX: u32 = 1
 pub const INV_BLOCK: u32 = 2
+priv const INV_FILTERED_BLOCK: u32 = 3
 pub const INV_COMPACT_BLOCK: u32 = 4
 pub const INV_WTX: u32 = 5
 /// Added to a kind to ask for witness data too (BIP144).
@@ -76,6 +77,9 @@ pub enum Message {
     GetAddr
     /// `addr` or `addrv2`, without the addresses this node can't use. `sent` counts those too.
     Addresses { list: Vec<PeerAddress>, sent: u64 }
+    GetBlocks { locator: Vec<bitcoin.Hash256>, stop: bitcoin.Hash256 }
+    /// Something about bloom filters (BIP37, BIP35).
+    Filter
     GetHeaders { locator: Vec<bitcoin.Hash256>, stop: bitcoin.Hash256 }
     Headers(Vec<bitcoin.BlockHeader>)
     Inv(Vec<Inventory>)
@@ -178,17 +182,18 @@ priv fn read_addresses(mut d: bitcoin.Decoder, v2: bool) -> Message fails { bitc
         }
         let services = d.read_compact()?
         let kind = d.read_u8()?
-        let len = read_count(mut d, MAX_ADDRESS_LEN)?
+        let len = d.read_size()?
+        if len > MAX_ADDRESS_LEN { fail .Malformed(.SizeTooLarge) }
         let bytes = d.read_exact(len)?
         let port = read_port(mut d)?
         let known: Option<Address> = match kind {
             1 => {
                 // The number fixes the length, so any other is a mistake and not a new kind.
-                if len != 4 { fail .TooLong }
+                if len != 4 { fail .Malformed(.SizeTooLarge) }
                 .Some(Address.v4(bytes[0], bytes[1], bytes[2], bytes[3], port))
             }
             2 => {
-                if len != 16 { fail .TooLong }
+                if len != 16 { fail .Malformed(.SizeTooLarge) }
                 let ip: [u8; 16] = [0; 16]
                 for i in 0..16u64 { ip[i] = bytes[i] }
                 let address = Address { ip, port }
@@ -213,6 +218,14 @@ priv fn read_inventory(mut d: bitcoin.Decoder) -> Vec<Inventory> fails { bitcoin
     list
 }
 
+priv fn read_locator(mut d: bitcoin.Decoder) -> (Vec<bitcoin.Hash256>, bitcoin.Hash256) fails { bitcoin.DecodeError, MessageError } {
+    let _ = d.read_u32()?
+    let count = read_count(mut d, MAX_LOCATOR)?
+    let locator: Vec<bitcoin.Hash256> = []
+    for _ in 0..count { locator.push(d.read_hash()?) }
+    (locator, d.read_hash()?)
+}
+
 priv fn read_message(command: str, mut d: bitcoin.Decoder) -> Message fails { bitcoin.DecodeError, MessageError } {
     match command {
         "version" => .Version(read_version(mut d)?),
@@ -221,18 +234,19 @@ priv fn read_message(command: str, mut d: bitcoin.Decoder) -> Message fails { bi
         "sendheaders" => .SendHeaders,
         // The oldest nodes send no number and expect no answer.
         "ping" => if d.remaining() < 8 { .Other } else { .Ping(d.read_u64()?) },
-        "pong" => if d.remaining() < 8 { .Other } else { .Pong(d.read_u64()?) },
+        "pong" => if d.remaining() < 8 { .Pong(0) } else { .Pong(d.read_u64()?) },
         "getaddr" => .GetAddr,
         "addr" => read_addresses(mut d, false)?,
         "addrv2" => read_addresses(mut d, true)?,
         "getheaders" => {
-            let _ = d.read_u32()?
-            let count = read_count(mut d, MAX_LOCATOR)?
-            let locator: Vec<bitcoin.Hash256> = []
-            for _ in 0..count { locator.push(d.read_hash()?) }
-            let stop = d.read_hash()?
-            .GetHeaders { locator: move locator, stop }
+            let asked = read_locator(mut d)?
+            .GetHeaders { locator: asked.0.clone(), stop: asked.1 }
         }
+        "getblocks" => {
+            let asked = read_locator(mut d)?
+            .GetBlocks { locator: asked.0.clone(), stop: asked.1 }
+        }
+        "mempool" | "filterload" | "filteradd" | "filterclear" => .Filter,
         "headers" => {
             let count = read_count(mut d, MAX_HEADERS)?
             let list: Vec<bitcoin.BlockHeader> = []

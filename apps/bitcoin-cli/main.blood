@@ -1,0 +1,245 @@
+namespace cli
+
+priv const USAGE: str = """
+    usage: bitcoin-cli [-OPTION=VALUE]... COMMAND [VALUE]...
+
+    Gives a command to a running node and shows the answer. `bitcoin-cli help` lists the commands.
+
+      -chain=NAME            the node's chain: main (default), test, testnet4, signet or regtest
+      -datadir=DIR           the node's folder (default: ~/.bitcoin-blood)
+      -conf=FILE             read this file instead of DIR/bitcoin.conf
+      -rpcconnect=ADDRESS    where the node is (default: 127.0.0.1)
+      -rpcport=N             its port for commands
+      -rpcuser=NAME, -rpcpassword=TEXT   what to say to it, instead of what's in its .cookie file
+      -rpcwait               wait for the node to start
+      -rpcclienttimeout=N    how many seconds to wait for an answer (default: 900; 0 for no limit)
+      -named                 the values are NAME=VALUE
+      -stdin                 read more values from the standard input, one on each line
+
+    """
+
+priv const NAMES: str = " chain main test testnet testnet3 testnet4 signet regtest datadir conf rpcconnect rpcport rpcuser rpcpassword rpccookiefile rpcwait rpcclienttimeout named stdin color "
+
+/// Why there's no answer, and what to return to whoever ran this.
+pub struct Failure {
+    message: str
+    code: u8 = 1
+}
+
+priv fn failure(move message: str) -> Failure { Failure { message } }
+
+/// Turns what someone wrote into what the method takes.
+priv fn value_of(kind: str, given: str) -> rpc.Json fails { Failure } {
+    if kind == "s" { return .Text(given.clone()) }
+    match try rpc.Json.parse(std.bytes.of_str(given)) {
+        .Ok(j) => j,
+        .Err(_) => {
+            // These also take a name or a hash.
+            if kind == "*" { return .Text(given.clone()) }
+            fail failure("error: Error parsing JSON: $given")
+        }
+    }
+}
+
+/// The type that a parameter takes, by its name.
+priv fn kind_of(m: rpc.Method, name: str) -> str {
+    // It repeats what it gets, so it gets it as it came.
+    if m.name == "echo" { return "s" }
+    for p in m.params { if p.names.contains(name) { return p.kind.clone() } }
+    "s"
+}
+
+priv fn make_params(command: str, values: [str], named: bool) -> rpc.Json fails { Failure } {
+    let m = rpc.Method { group: "", name: command.clone(), params: [] }
+    for other in rpc.methods() { if other.name == command { m = other.clone() } }
+    if m.name == "echo" { for k in 0..m.params.len() { m.params[k].kind = "s" } }
+    let list: Vec<rpc.Json> = []
+    if !named {
+        let kinds: Vec<str> = []
+        for p in m.params { if !p.is_inner { kinds.push(p.kind.clone()) } }
+        for k in 0..values.len() { list.push(value_of(if k < kinds.len() { kinds[k] } else { "s" }, values[k])?) }
+        return .List(list)
+    }
+    let fields: Vec<rpc.Field> = []
+    for value in values {
+        let is_named = false
+        let next = if list.len() < m.params.len() { m.params[list.len()].kind.clone() } else { "s" }
+        // A list or a text in JSON can have that sign too.
+        let is_json = next != "s" && (try rpc.Json.parse(std.bytes.of_str(value))) is .Ok(_)
+        if !is_json {
+            if (try value.split_once("=")) is .Ok(pair) {
+                is_named = true
+                let field = rpc.Field { name: pair.before.clone(), value: value_of(kind_of(m, pair.before), pair.after)? }
+                // The last one counts, as in Bitcoin Core.
+                fields.retain { f => f.name != field.name }
+                fields.push(field)
+            }
+        }
+        if !is_named { list.push(value_of(if list.len() < m.params.len() { m.params[list.len()].kind } else { "s" }, value)?) }
+    }
+    if !list.is_empty() { fields.push(rpc.Field { name: "args", value: .List(list) }) }
+    .Object(fields)
+}
+
+priv enum Trouble {
+    /// Nobody listens there.
+    Away(str)
+    Broken(str)
+}
+
+/// Waits until a socket has something to read. Returns false after `timeout` seconds; 0 is no limit.
+priv fn is_readable(fd: i32, timeout: u64) -> bool needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { _ => return true }
+    let events: Vec<std.sys.PollEvent> = []
+    let limit = if timeout == 0 { Option<u64>.None } else { Option<u64>.Some(timeout * 1_000_000_000) }
+    let ready = true
+    if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_) {
+        if (try std.sys.Poll.wait(mut poller, mut events, limit)) is .Ok(_) { ready = !events.is_empty() }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+priv fn wait_a_second() needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch { _ => return }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn asks_help(arg: str) -> bool { arg == "-h" || arg == "-?" || arg == "-help" || arg == "--help" }
+
+/// Sends a request and waits for the whole answer. Returns the status and the body.
+priv fn exchange(to: p2p.Address, request: [u8], timeout: u64) -> (u32, std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { Trouble } {
+    let raw = std.os.into_raw(std.sys.Net.connect(to.to_socket(), .None) catch { e => fail .Away("$e") })
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(request)
+    let sent: u64 = 0
+    while sent < bytes.len() { sent += std.sys.Net.send_from(fd, bytes, sent) catch { e => fail .Broken("$e") } }
+    let answer = std.bytes.Bytes.new()
+    loop {
+        // The server closes the connection at the end, because we ask it to.
+        if !is_readable(raw, timeout) { fail .Broken("timeout on transient error: the server didn't answer") }
+        let count = std.sys.Net.recv_upto(fd, mut answer, 1 << 16) catch { e => fail .Broken("$e") }
+        if count == 0 { break }
+    }
+    let end = std.bytes.find(answer, 0, answer.len(), [0x0d, 0x0a, 0x0d, 0x0a])
+    if end >= answer.len() || answer.len() < 12 { fail .Away("no answer") }
+    let status = answer.to_str_range(9, 12) catch { _ => fail .Broken("bad answer") }
+    let number = status.parse_u64() catch { _ => fail .Broken("bad answer") }
+    answer.consume(end + 4)
+    (number.to_u32(), answer)
+}
+
+priv fn show(answer: rpc.Json) -> str fails { Failure } {
+    let error = answer.get("error")
+    if !error.is_null() {
+        let code: i64 = if error.get("code") is .Number(digits) { digits.parse_i64() catch { _ => 1 } } else { 1 }
+        let message = if error.get("message") is .Text(s) { s.clone() } else { error.to_text() }
+        // The shell only gets the last byte.
+        fail Failure { message: "error code: $code\nerror message:\n$message", code: ((if code < 0 { 0 - code } else { code }) & 0xff).to_u8() }
+    }
+    match answer.get("result") {
+        .Null => "",
+        .Text(s) => s.clone(),
+        other => other.pretty(2),
+    }
+}
+
+priv fn run(args: [str], home: str) -> str needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} fails { Failure } {
+    let line: Vec<(str, str)> = []
+    let rest: u64 = 0
+    while rest < args.len() && args[rest].starts_with("-") {
+        if asks_help(args[rest]) { fail failure(USAGE.clone()) }
+        let pair = config.read_option(args[rest])
+        if !NAMES.contains(" ${pair.0} ") { fail failure("Error parsing command line arguments: Invalid parameter ${args[rest]}") }
+        line.push(pair)
+        rest += 1
+    }
+    let values: Vec<str> = [a.clone() for a in args[rest..args.len()]]
+    let found = config.read(move line, home, NAMES) catch { e => fail failure(e.message) }
+    let g = found.given
+    if g.find("stdin") == .Some("1") {
+        let input = std.bytes.Bytes.new()
+        loop {
+            let count = std.sys.Stdio.read_in(mut input) catch { e => fail failure("error: can't read the standard input: $e") }
+            if count == 0 { break }
+        }
+        let all = std.text.from_utf8_slice(input) catch { _ => fail failure("error: the standard input isn't text") }
+        let lines: Vec<str> = [l.clone() for l in all.split("\n")]
+        if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+        for l in lines { values.push(l.clone()) }
+    }
+    if values.is_empty() { fail failure("error: too few parameters (need at least command)") }
+    let command = values[0].clone()
+    let request = rpc.Json.object()
+    request.set("method", .Text(command.clone()))
+    request.set("params", make_params(command, values[1..values.len()], g.find("named") == .Some("1"))?)
+    request.set("id", .Number("1"))
+
+    let port = config.rpc_port_of(found.network)
+    if g.find("rpcport") is .Some(text) {
+        let n = text.parse_u64() catch { _ => fail failure("error: Invalid port provided in -rpcport: $text") }
+        if n == 0 || n > 65535 { fail failure("error: Invalid port provided in -rpcport: $text") }
+        port = n.to_u16()
+    }
+    let host = (g.find("rpcconnect") ?? "127.0.0.1").replace("localhost", "127.0.0.1")
+    let to = p2p.Address.parse(host, port) ?? fail failure("error: -rpcconnect needs an IP address, not '$host'")
+    let limit = (g.find("rpcclienttimeout") ?? "900").parse_u64() catch { _ => fail failure("error: -rpcclienttimeout needs a number") }
+    let waits = g.find("rpcwait") == .Some("1")
+    loop {
+        let login = ""
+        if g.find("rpcpassword") is .Some(password) {
+            login = "${g.find("rpcuser") ?? ""}:$password"
+        } else {
+            let path = g.find("rpccookiefile") ?? "${found.base}/${found.folder}/.cookie"
+            if (try std.sys.Fs.read(path)) is .Ok(bytes) { login = std.text.from_utf8_slice(bytes) catch { _ => "" } }
+        }
+        match try exchange(to, http_request(to, login, request.to_text()), limit) {
+            .Ok(answer) => {
+                if answer.0 == 401 {
+                    if waits && login.is_empty() {
+                        wait_a_second()
+                        continue
+                    }
+                    fail failure("error: Authorization failed: Incorrect rpcuser or rpcpassword")
+                }
+                if answer.0 == 503 { fail failure("error: Server response: ${std.bytes.to_str_ascii(answer.1) ?? ""}") }
+                let .Ok(parsed) = try rpc.Json.parse(answer.1) else { fail failure("error: server returned HTTP error ${answer.0}") }
+                let is_starting = parsed.get("error").get("code") == rpc.Json.Number("-28")
+                if !(waits && is_starting) { return show(parsed)? }
+            }
+            .Err(.Broken(why)) => fail failure("error: $why"),
+            .Err(.Away(_)) => {
+                if !waits {
+                    fail failure("error: Could not connect to the server $host:$port\n\nMake sure the bitcoind server is running and that you are connecting to the correct RPC port.")
+                }
+            }
+        }
+        wait_a_second()
+    }
+}
+
+priv fn http_request(to: p2p.Address, login: str, body: str) -> Vec<u8> {
+    let coded = std.enc.base64_str(std.bytes.of_str(login), std.enc.Base64.Standard)
+    let bytes = std.bytes.of_str(body)
+    let head = "POST / HTTP/1.1\r\nHost: $to\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Basic $coded\r\nContent-Length: ${bytes.len()}\r\n\r\n"
+    std.bytes.of_str("$head$body")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    match try run(std.os.args(), std.sys.Env.var("HOME") ?? ".") {
+        .Ok(answer) => {
+            if !answer.is_empty() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$answer\n")) }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            e.code
+        }
+    }
+}

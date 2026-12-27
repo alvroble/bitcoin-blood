@@ -1,0 +1,194 @@
+namespace rpc
+
+// Bitcoin Core's error codes.
+priv const MISC_ERROR: i64 = -1
+priv const TYPE_ERROR: i64 = -3
+priv const BAD_ADDRESS_OR_KEY: i64 = -5
+priv const BAD_PARAMETER: i64 = -8
+priv const NOT_CONNECTED: i64 = -9
+priv const STILL_SYNCING: i64 = -10
+priv const DATABASE_ERROR: i64 = -20
+priv const BAD_ENCODING: i64 = -22
+priv const NODE_ALREADY_ADDED: i64 = -23
+priv const NODE_NOT_ADDED: i64 = -24
+priv const VERIFY_ERROR: i64 = -25
+priv const REJECTED: i64 = -26
+priv const ALREADY_IN_CHAIN: i64 = -27
+priv const NODE_NOT_CONNECTED: i64 = -29
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const INTERNAL_ERROR: i64 = -32603
+priv const PARSE_ERROR: i64 = -32700
+
+/// Why there's no result.
+pub enum Problem {
+    /// Tell whoever asked.
+    Rpc { code: i64, message: str }
+    /// The chain can't go on, and neither can the node.
+    Chain(chain.ChainError)
+    /// Not yet: ask again later.
+    Wait
+}
+
+priv fn problem(code: i64, move message: str) -> Problem { .Rpc { code, message } }
+
+priv fn wrong_type(j: Json, wanted: str) -> Problem {
+    problem(TYPE_ERROR, "JSON value of type ${j.type_name()} is not of expected type $wanted")
+}
+
+priv fn as_text(j: Json) -> str fails { Problem } {
+    match j {
+        .Text(s) => s.clone(),
+        _ => fail wrong_type(j, "string"),
+    }
+}
+
+priv fn as_flag(j: Json) -> bool fails { Problem } {
+    match j {
+        .Bool(b) => b,
+        _ => fail wrong_type(j, "bool"),
+    }
+}
+
+priv fn as_list(j: Json) -> Vec<Json> fails { Problem } {
+    match j {
+        .List(items) => items.clone(),
+        _ => fail wrong_type(j, "array"),
+    }
+}
+
+priv fn as_int(j: Json) -> i64 fails { Problem } {
+    let .Number(digits) = j else { fail wrong_type(j, "number") }
+    digits.parse_i64() catch { _ => fail problem(MISC_ERROR, "JSON integer out of range") }
+}
+
+priv fn as_i32(j: Json) -> i64 fails { Problem } {
+    let n = as_int(j)?
+    if n < -0x80000000 || n > 0x7fffffff { fail problem(MISC_ERROR, "JSON integer out of range") }
+    n
+}
+
+priv fn as_real(j: Json) -> f64 fails { Problem } {
+    let .Number(digits) = j else { fail wrong_type(j, "number") }
+    std.num.parse_f64(digits) catch { _ => fail problem(MISC_ERROR, "JSON double out of range") }
+}
+
+/// Reads a hash. `name` is what to call it in the message.
+priv fn as_hash(j: Json, name: str) -> bitcoin.Hash256 fails { Problem } {
+    let digits = as_text(j)?
+    if digits.len() != 64 { fail problem(BAD_PARAMETER, "$name must be of length 64 (not ${digits.len()}, for '$digits')") }
+    bitcoin.Hash256.parse(digits) catch { _ => fail problem(BAD_PARAMETER, "$name must be hexadecimal string (not '$digits')") }
+}
+
+priv fn from_hex(digits: str) -> Option<Vec<u8>> { (try std.enc.hex_decode_vec(digits)).ok() }
+
+priv fn as_bytes(j: Json, name: str) -> Vec<u8> fails { Problem } {
+    let digits = as_text(j)?
+    let read = if digits.is_empty() { Option<Vec<u8>>.None } else { from_hex(digits) }
+    read ?? fail problem(BAD_PARAMETER, "$name must be hexadecimal string (not '$digits')")
+}
+
+/// Reads a decimal number exactly, as a count of units of 10^-`decimals`.
+priv fn fixed_point(s: str, decimals: i64) -> Option<i64> {
+    let bytes = std.bytes.of_str(s)
+    if !is_number(bytes) { return .None }
+    let negative = bytes[0] == 0x2d
+    let value: i64 = 0
+    let exponent = decimals
+    let zeros: i64 = 0
+    let after_point = false
+    let at: u64 = if negative { 1 } else { 0 }
+    while at < bytes.len() && bytes[at] != 0x65 && bytes[at] != 0x45 {
+        if bytes[at] == 0x2e {
+            after_point = true
+        } else {
+            if after_point { exponent -= 1 }
+            // Zeros at the end only move the point.
+            if bytes[at] == 0x30 {
+                zeros += 1
+            } else {
+                for _ in 0..zeros + 1 {
+                    if value > 100_000_000_000_000_000 { return .None }
+                    value *= 10
+                }
+                value += (bytes[at] - 0x30).to_i64()
+                zeros = 0
+            }
+        }
+        at += 1
+    }
+    exponent += zeros
+    if at < bytes.len() {
+        let digits = std.bytes.to_str_ascii(bytes[at + 1..bytes.len()]) catch { _ => return .None }
+        let written = (digits.strip_prefix("+") ?? digits).parse_i64() catch { _ => return .None }
+        if written > 1000 || written < -1000 { return .None }
+        exponent += written
+    }
+    if value == 0 && exponent < 18 { return if exponent < 0 { .None } else { .Some(0) } }
+    if exponent < 0 || exponent >= 18 { return .None }
+    for _ in 0..exponent {
+        if value > 100_000_000_000_000_000 { return .None }
+        value *= 10
+    }
+    .Some(if negative { 0 - value } else { value })
+}
+
+/// Reads an amount in bitcoins, as satoshis. It can't be negative.
+pub fn read_amount(digits: str) -> Option<i64> {
+    let sats = fixed_point(digits, 8)?
+    if sats < 0 || sats > bitcoin.MAX_MONEY { .None } else { .Some(sats) }
+}
+
+/// Reads an amount in bitcoins, as satoshis.
+priv fn as_amount(j: Json) -> i64 fails { Problem } {
+    let digits = match j {
+        .Number(n) => n.clone(),
+        .Text(s) => s.clone(),
+        _ => fail problem(TYPE_ERROR, "Amount is not a number or string"),
+    }
+    let sats = fixed_point(digits, 8) ?? fail problem(TYPE_ERROR, "Invalid amount")
+    if sats < 0 || sats > bitcoin.MAX_MONEY { fail problem(TYPE_ERROR, "Amount out of range") }
+    sats
+}
+
+/// The parameters of a call, in order. The ones that weren't given are `.Null`.
+pub struct Args {
+    pub values: Vec<Json>
+}
+
+pub fn Args.has(a: Args, k: u64) -> bool { k < a.values.len() && !a.values[k].is_null() }
+
+pub fn Args.at(a: Args, k: u64) -> Json { if k < a.values.len() { a.values[k].clone() } else { .Null } }
+
+pub fn Args.text(a: Args, k: u64) -> str fails { Problem } { as_text(a.at(k))? }
+
+pub fn Args.int(a: Args, k: u64) -> i64 fails { Problem } { as_i32(a.at(k))? }
+
+pub fn Args.int_or(a: Args, k: u64, other: i64) -> i64 fails { Problem } { if a.has(k) { as_int(a.at(k))? } else { other } }
+
+pub fn Args.flag_or(a: Args, k: u64, other: bool) -> bool fails { Problem } { if a.has(k) { as_flag(a.at(k))? } else { other } }
+
+pub fn Args.hash(a: Args, k: u64, name: str) -> bitcoin.Hash256 fails { Problem } { as_hash(a.at(k), name)? }
+
+/// How much to tell. Some methods took a bool before.
+pub fn Args.verbosity(a: Args, k: u64, other: i64, allow_flag: bool) -> i64 fails { Problem } {
+    if !a.has(k) { return other }
+    if a.at(k) is .Bool(b) {
+        if !allow_flag { fail problem(TYPE_ERROR, "Verbosity was boolean but only integer allowed") }
+        return if b { 1 } else { 0 }
+    }
+    as_i32(a.at(k))?
+}
+
+/// Reads a rate in bitcoins per 1000 virtual bytes, as satoshis.
+pub fn Args.fee_rate(a: Args, k: u64) -> i64 fails { Problem } {
+    let rate = if a.has(k) { as_amount(a.at(k))? } else { bitcoin.COIN / 10 }
+    if rate >= bitcoin.COIN { fail problem(BAD_PARAMETER, "Fee rates larger than or equal to 1BTC/kvB are not accepted") }
+    rate
+}
+
+priv fn read_tx(digits: str) -> Option<bitcoin.Tx> {
+    let bytes = from_hex(digits)?
+    (try bitcoin.Tx.decode(bytes)).ok()
+}

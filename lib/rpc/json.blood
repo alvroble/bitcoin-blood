@@ -1,0 +1,289 @@
+namespace rpc
+
+priv const MAX_DEPTH: u64 = 128
+
+/// Any JSON value. Numbers stay as text, so amounts keep every digit.
+@derive(Eq)
+pub enum Json {
+    Null
+    Bool(bool)
+    Number(str)
+    Text(str)
+    List(Vec<Json>)
+    Object(Vec<Field>)
+}
+
+@derive(Eq)
+pub struct Field {
+    pub name: str
+    pub value: Json
+}
+
+pub struct BadJson {}
+
+/// Reads one value that takes up all of `bytes`.
+pub fn Json.parse(bytes: [u8]) -> Json fails { BadJson } {
+    let at: u64 = 0
+    let value = parse_value(bytes, mut at, 0)?
+    skip_space(bytes, mut at)
+    if at != bytes.len() { fail BadJson {} }
+    value
+}
+
+priv fn skip_space(bytes: [u8], mut at: u64) {
+    while at < bytes.len() && (bytes[at] == 0x20 || bytes[at] == 0x0a || bytes[at] == 0x0d || bytes[at] == 0x09) { at += 1 }
+}
+
+priv fn take(bytes: [u8], mut at: u64, c: u8) -> bool {
+    skip_space(bytes, mut at)
+    if at < bytes.len() && bytes[at] == c {
+        at += 1
+        return true
+    }
+    false
+}
+
+priv fn parse_text(bytes: [u8], mut at: u64) -> str fails { BadJson } {
+    if at >= bytes.len() || bytes[at] != 0x22 { fail BadJson {} }
+    let start = at
+    let text = std.json.get_str(bytes, mut at) catch { _ => fail BadJson {} }
+    if has_lone_surrogate(bytes[start..at]) { fail BadJson {} }
+    text
+}
+
+// The value of a `\\uXXXX` escape at `at`.
+priv fn escaped_unit(raw: [u8], at: u64) -> Option<u32> {
+    if at + 6 > raw.len() || raw[at] != 0x5c || raw[at + 1] != 0x75 { return .None }
+    let digits = std.bytes.to_str_ascii(raw[at + 2..at + 6]) catch { _ => return .None }
+    let bytes = from_hex(digits)?
+    .Some((bytes[0].to_u32() << 8) | bytes[1].to_u32())
+}
+
+/// Whether some escape is only half of a character. `std.json` would put another character in its place.
+priv fn has_lone_surrogate(raw: [u8]) -> bool {
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] != 0x5c {
+            at += 1
+            continue
+        }
+        let .Some(unit) = escaped_unit(raw, at) else {
+            at += 2
+            continue
+        }
+        at += 6
+        if unit >> 11 != 0x1b { continue }
+        let next = escaped_unit(raw, at) ?? 0
+        if unit >= 0xdc00 || next >> 10 != 0x37 { return true }
+        at += 6
+    }
+    false
+}
+
+priv fn parse_value(bytes: [u8], mut at: u64, depth: u64) -> Json fails { BadJson } {
+    skip_space(bytes, mut at)
+    if at >= bytes.len() || depth > MAX_DEPTH { fail BadJson {} }
+    let c = bytes[at]
+    if c == 0x22 { return .Text(parse_text(bytes, mut at)?) }
+    if c == 0x5b {
+        at += 1
+        let items: Vec<Json> = []
+        if take(bytes, mut at, 0x5d) { return .List(items) }
+        loop {
+            items.push(parse_value(bytes, mut at, depth + 1)?)
+            if take(bytes, mut at, 0x2c) { continue }
+            if take(bytes, mut at, 0x5d) { return .List(items) }
+            fail BadJson {}
+        }
+    }
+    if c == 0x7b {
+        at += 1
+        let fields: Vec<Field> = []
+        if take(bytes, mut at, 0x7d) { return .Object(fields) }
+        loop {
+            skip_space(bytes, mut at)
+            let name = parse_text(bytes, mut at)?
+            if !take(bytes, mut at, 0x3a) { fail BadJson {} }
+            fields.push(Field { name, value: parse_value(bytes, mut at, depth + 1)? })
+            if take(bytes, mut at, 0x2c) { continue }
+            if take(bytes, mut at, 0x7d) { return .Object(fields) }
+            fail BadJson {}
+        }
+    }
+    let start = at
+    while at < bytes.len() && is_word(bytes[at]) { at += 1 }
+    let word = std.bytes.to_str_ascii(bytes[start..at]) catch { _ => fail BadJson {} }
+    match word {
+        "null" => .Null,
+        "true" => .Bool(true),
+        "false" => .Bool(false),
+        _ => {
+            if !is_number(bytes[start..at]) { fail BadJson {} }
+            .Number(word)
+        }
+    }
+}
+
+priv fn is_word(c: u8) -> bool { is_digit(c) || (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x2b || c == 0x2d || c == 0x2e }
+
+priv fn is_digit(c: u8) -> bool { c >= 0x30 && c <= 0x39 }
+
+priv fn is_number(s: [u8]) -> bool {
+    let at: u64 = 0
+    if at < s.len() && s[at] == 0x2d { at += 1 }
+    let start = at
+    while at < s.len() && is_digit(s[at]) { at += 1 }
+    if at == start || (s[start] == 0x30 && at > start + 1) { return false }
+    if at < s.len() && s[at] == 0x2e {
+        at += 1
+        let first = at
+        while at < s.len() && is_digit(s[at]) { at += 1 }
+        if at == first { return false }
+    }
+    if at < s.len() && (s[at] == 0x65 || s[at] == 0x45) {
+        at += 1
+        if at < s.len() && (s[at] == 0x2b || s[at] == 0x2d) { at += 1 }
+        let first = at
+        while at < s.len() && is_digit(s[at]) { at += 1 }
+        if at == first { return false }
+    }
+    at == s.len()
+}
+
+pub fn Json.write(j: Json, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => out.push_str(n),
+        .Text(s) => out.push_str(std.json.encode(s)),
+        .List(items) => {
+            out.push_str("[")
+            for k in 0..items.len() {
+                if k > 0 { out.push_str(",") }
+                items[k].write(mut out)
+            }
+            out.push_str("]")
+        }
+        .Object(fields) => {
+            out.push_str("{")
+            for k in 0..fields.len() {
+                if k > 0 { out.push_str(",") }
+                out.push_str(std.json.encode(fields[k].name))
+                out.push_str(":")
+                fields[k].value.write(mut out)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+pub fn Json.to_text(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    j.write(mut out)
+    out.into_str_lossy()
+}
+
+/// The same over several lines, for people.
+pub fn Json.pretty(j: Json, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    write_pretty(j, width, 0, mut out)
+    out.into_str_lossy()
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, spaces: u64) {
+    out.push_str("\n")
+    for _ in 0..spaces { out.push_str(" ") }
+}
+
+priv fn write_pretty(j: Json, width: u64, indent: u64, mut out: std.bytes.Bytes) {
+    match j {
+        .List(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[")
+            for k in 0..items.len() {
+                if k > 0 { out.push_str(",") }
+                new_line(mut out, indent + width)
+                write_pretty(items[k], width, indent + width, mut out)
+            }
+            new_line(mut out, indent)
+            out.push_str("]")
+        }
+        .Object(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{")
+            for k in 0..fields.len() {
+                if k > 0 { out.push_str(",") }
+                new_line(mut out, indent + width)
+                out.push_str(std.json.encode(fields[k].name))
+                out.push_str(": ")
+                write_pretty(fields[k].value, width, indent + width, mut out)
+            }
+            new_line(mut out, indent)
+            out.push_str("}")
+        }
+        _ => j.write(mut out),
+    }
+}
+
+/// What Bitcoin Core calls the type.
+pub fn Json.type_name(j: Json) -> str {
+    match j {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Number(_) => "number",
+        .Text(_) => "string",
+        .List(_) => "array",
+        .Object(_) => "object",
+    }
+}
+
+pub fn Json.is_null(j: Json) -> bool { j is .Null }
+
+/// The value of a field, or `.Null`.
+pub fn Json.get(j: Json, name: str) -> Json {
+    if j is .Object(fields) { for f in fields { if f.name == name { return f.value.clone() } } }
+    .Null
+}
+
+pub fn Json.object() -> Json { .Object([]) }
+
+/// Adds a field to an object.
+pub fn Json.set(mut j: Json, name: str, move value: Json) {
+    let fields: Vec<Field> = []
+    match move j {
+        .Object(old) => { fields = old }
+        _ => {}
+    }
+    fields.push(Field { name: name.clone(), value })
+    j = .Object(fields)
+}
+
+priv fn int(n: i64) -> Json { .Number("$n") }
+
+priv fn uint_of(n: u64) -> Json { .Number("$n") }
+
+priv fn text(s: str) -> Json { .Text(s.clone()) }
+
+priv fn flag(b: bool) -> Json { .Bool(b) }
+
+priv fn hash_text(h: bitcoin.Hash256) -> Json { .Text("$h") }
+
+priv fn hex_text(bytes: [u8]) -> Json { .Text(std.enc.hex_str(bytes)) }
+
+priv fn real(x: f64) -> Json { .Number("$x") }
+
+/// Satoshis as bitcoins, with eight decimals.
+pub fn amount(sats: i64) -> Json {
+    let size: u64 = if sats < 0 { (0 - sats).to_u64() } else { sats.to_u64() }
+    let rest = "${size % 100_000_000}"
+    let zeros = ""
+    for _ in rest.len()..8 { zeros.push("0") }
+    let sign = if sats < 0 { "-" } else { "" }
+    .Number("$sign${size / 100_000_000}.$zeros$rest")
+}

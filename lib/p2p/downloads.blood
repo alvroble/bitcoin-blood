@@ -23,6 +23,8 @@ pub enum Offer {
 @derive(Copy)
 pub struct Announcer {
     priv peer: u64
+    // Whether it announced the hash as a wtxid.
+    priv by_witness: bool
     priv offer: Offer
     priv is_preferred: bool
     // Decides between equal peers, so that nobody can know who we ask first.
@@ -31,8 +33,6 @@ pub struct Announcer {
 
 /// A transaction that someone has.
 pub struct Wanted {
-    // Whether the hash is a wtxid.
-    priv by_witness: bool
     priv announcers: Vec<Announcer>
 }
 
@@ -90,31 +90,39 @@ pub fn Downloads.has(d: Downloads, pool: mempool.Pool, hash: bitcoin.Hash256, by
 pub fn Downloads.load(d: Downloads, peer: u64) -> Load { d.loads.lookup(peer) ?? Load { announced: 0, in_flight: 0 } }
 
 /// How long to wait before asking a peer. Those we chose go first, and hashes that cover the witness.
-pub fn Downloads.delay(d: Downloads, peer: u64, is_preferred: bool, by_witness: bool, others_do: bool) -> i64 {
+pub fn Downloads.delay(
+    d: Downloads,
+    peer: u64,
+    is_preferred: bool,
+    may_relay: bool,
+    by_witness: bool,
+    others_do: bool,
+) -> i64 {
     let delay: i64 = 0
     if !is_preferred { delay += TX_DELAY }
     if !by_witness && others_do { delay += TX_DELAY }
-    if d.load(peer).in_flight >= MAX_TX_IN_FLIGHT { delay += TX_DELAY }
+    if !may_relay && d.load(peer).in_flight >= MAX_TX_IN_FLIGHT { delay += TX_DELAY }
     delay
 }
 
-/// Notes that a peer has a transaction.
+/// Notes that a peer has a transaction. Ones that `may_relay` can announce as many as they like.
 pub fn Downloads.announced(
     mut d: Downloads,
     peer: u64,
     hash: bitcoin.Hash256,
     by_witness: bool,
     is_preferred: bool,
+    may_relay: bool,
     at: i64,
 ) {
     let load = d.load(peer)
-    if load.announced >= MAX_TX_ANNOUNCED { return }
-    let wanted = d.wanted.remove(hash) ?? Wanted { by_witness, announcers: [] }
+    if !may_relay && load.announced >= MAX_TX_ANNOUNCED { return }
+    let wanted = d.wanted.remove(hash) ?? Wanted { announcers: [] }
     let known = false
     for a in wanted.announcers { if a.peer == peer { known = true } }
     if !known {
         let luck = d.random.next()
-        wanted.announcers.push(Announcer { peer, offer: .Waiting(at), is_preferred, luck })
+        wanted.announcers.push(Announcer { peer, by_witness, offer: .Waiting(at), is_preferred, luck })
         load.announced += 1
         d.loads.insert(peer, load)
         d.next_at = std.num.min(d.next_at, at)
@@ -200,7 +208,7 @@ pub fn Downloads.due(mut d: Downloads, pool: mempool.Pool, now: i64) -> Vec<Ask>
                 .Failed => {}
             }
         }
-        if (!is_open && !is_asked) || d.has(pool, hash, wanted.by_witness, false) {
+        if (!is_open && !is_asked) || d.has(pool, hash, false, false) || d.has(pool, hash, true, false) {
             for a in wanted.announcers { d.release(a) }
             continue
         }
@@ -212,7 +220,7 @@ pub fn Downloads.due(mut d: Downloads, pool: mempool.Pool, now: i64) -> Vec<Ask>
                 load.in_flight += 1
                 d.loads.insert(peer, load)
                 next = std.num.min(next, now + TX_TIMEOUT)
-                asks.push(Ask { peer, hash, by_witness: wanted.by_witness })
+                asks.push(Ask { peer, hash, by_witness: wanted.announcers[k].by_witness })
             }
         }
         d.wanted.insert(hash, wanted)
@@ -337,3 +345,11 @@ pub fn Downloads.orphan(d: Downloads, wtxid: bitcoin.Hash256) -> Option<bitcoin.
 }
 
 pub fn Downloads.drop_orphan(mut d: Downloads, wtxid: bitcoin.Hash256) { let _ = d.orphans.remove(wtxid) }
+
+/// The transactions whose parents we don't have, by wtxid.
+pub fn Downloads.orphan_ids(d: Downloads) -> Vec<bitcoin.Hash256> { d.orphans.keys() }
+
+/// Who sent an orphan.
+pub fn Downloads.orphan_peers(d: Downloads, wtxid: bitcoin.Hash256) -> Vec<u64> {
+    if d.orphans.get_view(wtxid) is .Some(o) { o.peers.clone() } else { [] }
+}

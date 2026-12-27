@@ -1,0 +1,120 @@
+namespace rpc
+
+priv const MAX_HEADERS_SIZE: u64 = 8192
+priv const MAX_BODY: u64 = 32 << 20
+
+/// A request, as far as this server cares.
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub authorization: Option<str>
+    pub body: std.bytes.Bytes
+    pub keep_open: bool
+}
+
+/// Why a connection can't go on, as an HTTP status.
+@derive(Copy, Eq, Show)
+pub enum BadRequest {
+    Malformed
+    TooLarge
+}
+
+/// Takes the next request from the front of `input`, once all of it is there.
+pub fn next_request(mut input: std.bytes.Bytes) -> Option<Request> fails { BadRequest } {
+    let len = input.len()
+    let end = std.bytes.find(input, 0, len, [0x0d, 0x0a, 0x0d, 0x0a])
+    if end >= len || end + 4 > len {
+        if len > MAX_HEADERS_SIZE { fail .Malformed }
+        return .None
+    }
+    if end > MAX_HEADERS_SIZE { fail .Malformed }
+    let head = input.to_str_range(0, end) catch { _ => fail .Malformed }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { fail .Malformed }
+    let request = Request {
+        method: first[0].clone()
+        path: first[1].clone()
+        authorization: .None
+        body: std.bytes.Bytes.new()
+        keep_open: first[2] != "HTTP/1.0"
+    }
+    let size: Option<u64> = .Some(0)
+    let chunked = false
+    for k in 1..lines.len() {
+        let .Ok(pair) = try lines[k].split_once(":") else { fail .Malformed }
+        let value: str = pair.after.trim().clone()
+        match std.text.ascii_lower_str(pair.before) {
+            "content-length" => { size = (try value.parse_u64()).ok() }
+            "transfer-encoding" => { chunked = std.text.ascii_lower_str(value) == "chunked" }
+            "authorization" => { request.authorization = .Some(value) }
+            "connection" => {
+                match std.text.ascii_lower_str(value) {
+                    "close" => { request.keep_open = false }
+                    "keep-alive" => { request.keep_open = true }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let start = end + 4
+    if chunked {
+        let used = read_chunks(input, start, mut request.body)?
+        if used == 0 { return .None }
+        input.consume(used)
+        return .Some(request)
+    }
+    let .Some(count) = size else { fail .Malformed }
+    if count > MAX_BODY { fail .TooLarge }
+    if len - start < count { return .None }
+    request.body.push_bytes(input.view_range(start, start + count))
+    input.consume(start + count)
+    .Some(request)
+}
+
+/// Joins a body that comes in pieces. Returns where it ends, or 0 if it hasn't all arrived.
+priv fn read_chunks(input: std.bytes.Bytes, start: u64, mut body: std.bytes.Bytes) -> u64 fails { BadRequest } {
+    let at = start
+    loop {
+        let end = std.bytes.find(input, at, input.len(), [0x0d, 0x0a])
+        if end >= input.len() { return 0 }
+        let line = input.to_str_range(at, end) catch { _ => fail .Malformed }
+        let digits = std.bytes.of_str(line.split(";")[0].trim())
+        let from: u64 = 0
+        let size = std.bytes.parse_u64(digits, 16, mut from) catch { _ => fail .Malformed }
+        if from != digits.len() { fail .Malformed }
+        if size > MAX_BODY || body.len() + size > MAX_BODY { fail .TooLarge }
+        at = end + 2
+        if input.len() < at + size + 2 { return 0 }
+        body.push_bytes(input.view_range(at, at + size))
+        at += size + 2
+        if size == 0 { return at }
+    }
+}
+
+priv fn status_text(status: u32) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+/// Writes an answer. `kind` is the type of `body`, if there is any.
+pub fn write_response(mut out: std.bytes.Bytes, status: u32, kind: str, body: [u8], keep_open: bool) {
+    out.push_str("HTTP/1.1 $status ${status_text(status)}\r\n")
+    if !kind.is_empty() { out.push_str("Content-Type: $kind\r\n") }
+    if status == 401 { out.push_str("WWW-Authenticate: Basic realm=\"jsonrpc\"\r\n") }
+    if status != 204 { out.push_str("Content-Length: ${body.len()}\r\n") }
+    if !keep_open { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+}

@@ -123,7 +123,7 @@ priv fn keep_last(mut list: Vec<u64>, count: u64) { list.truncate(list.len() - s
 pub fn Node.make_room(mut n: Node, address: Address, now: Now) -> bool {
     let inbound: Vec<u64> = []
     for i in 0..n.peers.len() { if n.peers[i].kind == Kind.Inbound { inbound.push(i) } }
-    if inbound.len() < MAX_INBOUND { return inbound.len() + 1 < MAX_INBOUND || !n.is_discouraged(address) }
+    if inbound.len() < n.config.max_inbound { return inbound.len() + 1 < n.config.max_inbound || !n.is_discouraged(address) }
     if n.is_discouraged(address) { return false }
 
     inbound.sort_by { a, b => n.peers[b].best_ping.cmp(n.peers[a].best_ping) }

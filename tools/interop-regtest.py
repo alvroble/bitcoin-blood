@@ -55,6 +55,7 @@ class Core:
 class Ours:
     def __init__(self, root, port, *args):
         self.dir, self.port = os.path.join(root, "ours"), port
+        os.mkdir(self.dir)
         self.log = open(os.path.join(root, "ours.log"), "a")
         self.start(*args)
 
@@ -163,6 +164,7 @@ try:
     ours.stop()
     b.stop()
     shutil.rmtree(ours.dir)
+    os.mkdir(ours.dir)
     ours.start(f"-connect=127.0.0.1:{a.port}", "-v2transport=0")
     b = Core(root, "b-plain", f"-connect=127.0.0.1:{our_port}", "-v2transport=0")
     same_tip("first download, plain")

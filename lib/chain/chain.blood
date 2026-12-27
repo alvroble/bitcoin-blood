@@ -39,6 +39,8 @@ pub linear struct Chain {
     // Entries that differ from the database.
     priv dirty: Set<u32>
     priv next_order: u64
+    // Lower than any other, for the block that someone prefers.
+    priv next_precious: u64
     priv failures: Vec<Failure>
     priv steps: Vec<Step>
     priv coins: Coins
@@ -49,6 +51,7 @@ pub linear struct Chain {
     priv db: kv.KvDb
 }
 
+priv const FIRST_ORDER: u64 = 1 << 40
 priv const NO_FILE: u32 = 0xffffffff
 priv const KEY_TIP: [u8; 1] = [0x54]
 priv const KEY_GENESIS: [u8; 1] = [0x47]
@@ -77,6 +80,7 @@ priv struct Saved {
     priv undo: Option<Place>
     priv failed: bool
     priv order: u64
+    priv tx_count: u32
 }
 
 priv fn write_entry(e: Entry) -> std.bytes.Bytes {
@@ -87,6 +91,7 @@ priv fn write_entry(e: Entry) -> std.bytes.Bytes {
     write_place(mut out, e.undo)
     out.push_byte(if e.failed { 1 } else { 0 })
     out.push_u64_le(e.order)
+    out.push_u32_le(e.tx_count)
     out
 }
 
@@ -98,8 +103,9 @@ priv fn read_entry(bytes: [u8]) -> Saved fails { bitcoin.DecodeError } {
     let undo = read_place(mut d)?
     let failed = d.read_u8()? != 0
     let order = d.read_u64()?
+    let tx_count = d.read_u32()?
     d.finish()?
-    Saved { height, header, data, undo, failed, order }
+    Saved { height, header, data, undo, failed, order, tx_count }
 }
 
 priv fn get(mut db: kv.KvDb, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ChainError } {
@@ -156,6 +162,7 @@ priv fn load(mut db: kv.KvDb, params: bitcoin.Params) -> Loaded needs { std.sys.
         index.entries[at].undo = entry.undo
         index.entries[at].failed = entry.failed
         index.entries[at].order = entry.order
+        index.entries[at].tx_count = entry.tx_count
         index.entries[at].linked = entry.data is .Some(_)
             && (entry.height == 0 || index.entries[parent.to_u64()].linked)
         if entry.order >= next_order { next_order = entry.order + 1 }
@@ -197,7 +204,8 @@ pub fn Chain.open(
         candidates: []
         waiting: Map.new()
         dirty: Set.new()
-        next_order: loaded.next_order
+        next_order: std.num.max(loaded.next_order, FIRST_ORDER)
+        next_precious: FIRST_ORDER - 1
         failures: []
         steps: []
         coins: loaded.coins
@@ -422,6 +430,7 @@ pub fn Chain.take_steps(mut c: Chain) -> Vec<Step> { std.mem.replace(mut c.steps
 priv fn Chain.store(mut c: Chain, at: u32, block: bitcoin.Block) needs { std.sys.Fs } fails { ChainError } {
     let place = files_append(mut c.blocks, block.encode(.Include))?
     c.index.entries[at.to_u64()].data = .Some(place)
+    c.index.entries[at.to_u64()].tx_count = block.txs.len().to_u32()
     c.dirty.insert(at)
     let parent = c.index.entries[at.to_u64()].parent
     if parent != at && !c.index.entries[parent.to_u64()].linked {
@@ -570,4 +579,75 @@ pub fn Chain.invalidate(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native }
         c.find_candidates()
     }
     c.activate()?
+}
+
+/// Forgets that a block was invalid, and the ones before and after it too, and moves to the best chain.
+pub fn Chain.reconsider(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    for i in 0..c.index.entries.len() {
+        let k = i.to_u32()
+        if c.index.entries[i].failed && (c.index.has(at, k) || c.index.has(k, at)) {
+            c.index.entries[i].failed = false
+            c.dirty.insert(k)
+        }
+    }
+    c.find_candidates()
+    c.activate()?
+}
+
+/// Prefers a block over others with the same work, as if it had come first.
+pub fn Chain.prefer(mut c: Chain, at: u32) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    if c.index.entries[at.to_u64()].work < c.index.entries[c.tip().to_u64()].work { return }
+    c.index.entries[at.to_u64()].order = c.next_precious
+    c.next_precious -= 1
+    c.find_candidates()
+    c.activate()?
+}
+
+/// Checks a block that would follow the tip, without keeping it. It doesn't look at the proof of work.
+/// `has_root` is whether the header has the Merkle root already.
+pub fn Chain.test_block(
+    mut c: Chain,
+    block: bitcoin.Block,
+    now: i64,
+    has_root: bool,
+) needs { std.sys.Fs, secp.Native } fails { ChainError } {
+    let parent = c.tip()
+    if block.header.prev_block != c.tip_hash() { fail .Invalid(.UnknownParent) }
+    if has_root { bitcoin.check_merkle_root(block) catch { e => fail rule(e) } }
+    bitcoin.check_block_body(block) catch { e => fail rule(e) }
+    check_header(c.index, parent, block.header, now, c.params) catch { e => fail rule(e) }
+    check_block_context(c.index, parent, block, c.params) catch { e => fail rule(e) }
+    // The rules look at the block's place in the tree.
+    let at = c.index.add(block.header, parent)
+    let result = try connect_block(mut c.coins, mut c.db, c.index, at, block, c.params)
+    let height = c.index.entries[at.to_u64()].height
+    remove_last(mut c.index)
+    let undo = result?
+    let _ = undo_txs(mut c.coins, mut c.db, block, undo, block.txs.len(), height)?
+}
+
+/// Reads the outputs that each transaction of a connected block spent, without the coinbase.
+pub fn Chain.read_spent(c: Chain, at: u32) -> Vec<Vec<Coin>> needs { std.sys.Fs } fails { ChainError } { read_undo(c, at)?.spent }
+
+/// Goes over every unspent output, by transaction id and then by position. Saves first.
+pub fn Chain.each_coin(mut c: Chain, each: |bitcoin.OutPoint, Coin| -> ()) needs { std.sys.Fs } fails { ChainError } {
+    c.save()?
+    let bad = false
+    let _ = c.db.scan_prefix_each([KEY_COIN]) { key, value =>
+        let txid = bitcoin.Hash256.ZERO
+        for i in 0..32u64 { txid.bytes[i] = key[1 + i] }
+        let index: u32 = 0
+        for i in 33..37u64 { index = (index << 8) | key[i].to_u32() }
+        let d = bitcoin.Decoder.new(value)
+        match try Coin.read(mut d) {
+            .Ok(coin) => each(bitcoin.OutPoint { txid, index }, coin),
+            .Err(_) => { bad = true }
+        }
+    } catch { e => fail from_kv(e) }
+    if bad { fail .Corrupt }
+}
+
+/// About how many bytes the files with blocks take.
+pub fn Chain.size_on_disk(c: Chain) -> u64 {
+    files_size(c.blocks) + files_size(c.undos)
 }

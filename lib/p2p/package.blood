@@ -16,6 +16,6 @@ Package {
         Dep { name: "uint", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["getpeername"]
+        symbols: ["getpeername", "getsockname"]
     }
 }

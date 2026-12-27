@@ -15,7 +15,7 @@ cadena de Bitcoin con las mismas reglas que Bitcoin Core. La referencia es Bitco
 | 3 | Estado de la cadena: cabeceras, UTXO, reorganizaciones y disco | Hecha |
 | 4 | Red P2P y sincronización inicial | Código hecho. Falta sincronizar signet y testnet4 |
 | 5 | Mempool y retransmisión | Hecha |
-| 6 | RPC y minería | Pendiente |
+| 6 | RPC y minería | Hecha |
 | 7 | Cartera | Pendiente |
 | 8 | Mainnet: rendimiento, poda y fuzzing contra Bitcoin Core | Pendiente |
 
@@ -44,8 +44,23 @@ blood build bitcoind.main --release -o bitcoind
 `~/.bitcoin-blood`. Para pararlo, Ctrl+C.
 
 El nodo busca pares, descarga la cadena, la valida entera y la sirve a otros nodos. Cuando está al día,
-también guarda y retransmite transacciones. Todavía no se maneja por RPC (fase 6) y valida en un solo hilo
-(fase 8).
+también guarda y retransmite transacciones. Valida en un solo hilo (fase 8).
+
+### Darle órdenes
+
+```sh
+blood build cli.main --release -o bitcoin-cli
+./bitcoin-cli -chain=signet getblockchaininfo
+./bitcoin-cli -chain=signet help
+```
+
+El nodo atiende las órdenes con el mismo JSON-RPC que Bitcoin Core, solo desde el propio ordenador
+mientras no se le diga otra cosa con `-rpcbind`. Con ellas se consultan bloques, transacciones, mempool y
+red, se envían transacciones y se minan bloques (`getblocktemplate`, `submitblock` y, en regtest,
+`generatetoaddress`).
+
+No están la cartera ni las firmas (fase 7), la poda y la reindexación (fase 8), los filtros de bloque, la
+lista de pares vetados, la interfaz REST ni ZMQ.
 
 ### Sincronizar una red de prueba
 
@@ -74,6 +89,14 @@ tools/interop-regtest.py ./bitcoind /ruta/a/bitcoin-32.2/bin
 Pone este nodo entre dos nodos de Bitcoin Core en regtest y comprueba que los bloques y las
 transacciones pasan de uno a otro.
 
+```sh
+tools/functional.py /ruta/al/codigo/de/bitcoin ./bitcoind ./bitcoin-cli
+```
+
+Ejecuta las pruebas funcionales de Bitcoin Core contra este nodo, sin cambiarlas. Sin más argumentos lanza
+las que pasan, que están en la lista `PASSING`. Lo que esas pruebas buscan en el registro de Bitcoin Core no
+se comprueba, y la herramienta dice cuántas veces ocurre en cada una.
+
 ## Estructura
 
 | Ruta | Contenido |
@@ -84,6 +107,11 @@ transacciones pasan de uno a otro.
 | `lib/chain` | Árbol de bloques, mejor cadena y salidas sin gastar, guardados en disco |
 | `lib/mempool` | Transacciones sin confirmar: política, reemplazo, paquetes, orden y estimación de comisiones |
 | `lib/p2p` | Protocolo de red, cifrado BIP324, libreta de direcciones, bloques, transacciones y conexiones |
+| `lib/address` | Direcciones: base58 y bech32 |
+| `lib/mining` | Plantillas de bloque |
+| `lib/config` | Opciones de la línea de órdenes y del archivo de configuración |
+| `lib/rpc` | Servidor HTTP y JSON-RPC, y sus métodos |
 | `apps/bitcoind` | El nodo |
+| `apps/bitcoin-cli` | Da órdenes al nodo |
 | `apps/btc-inspect` | Decodifica y comprueba un bloque o una transacción |
 | `tools/` | Genera los datos de prueba a partir de Bitcoin Core |

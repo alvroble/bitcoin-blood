@@ -128,6 +128,17 @@ pub fn Tx.decode(bytes: [u8]) -> Tx fails { DecodeError } {
     tx
 }
 
+/// Reads a transaction in the format without witness data, even if it has no inputs.
+pub fn Tx.decode_plain(bytes: [u8]) -> Tx fails { DecodeError } {
+    let d = Decoder.new(bytes)
+    let version = d.read_u32()?
+    let inputs = read_inputs(mut d)?
+    let outputs = read_outputs(mut d)?
+    let lock_time = d.read_u32()?
+    d.finish()?
+    Tx { version, inputs, outputs, lock_time }
+}
+
 pub fn Tx.has_witness(tx: Tx) -> bool {
     for input in tx.inputs {
         if !input.witness.is_empty() { return true }

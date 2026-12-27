@@ -1,0 +1,31 @@
+namespace chain
+
+// How many blocks the index went through, or none if it failed.
+priv fn index_some(mut c: Chain, max: u32) -> Option<u32> needs { std.sys.Fs } { (try c.index_txs(max)).ok() }
+
+// Whether the index knows where the coinbase of the block at `height` is.
+priv fn finds_coinbase(mut c: Chain, height: u32) -> bool needs { std.sys.Fs } {
+    let at = c.at_height(height)
+    let .Ok(block) = try c.read_block(at) else { return false }
+    (try c.find_tx(block.txs[0].txid())).ok() == .Some(.Some((at, 0)))
+}
+
+test "the index finds transactions, follows reorganizations and survives a restart" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let blocks = branches()
+        let c = Chain.open("/node", regtest(), Options {})?
+        for k in 0..3u64 { assert submit(mut c, blocks[k]) == "ok" }
+        let _ = index_some(mut c, 1)
+        let _ = index_some(mut c, 100)
+        for h in 1..c.height() + 1 { assert finds_coinbase(mut c, h) }
+        assert (try c.find_tx(bitcoin.Hash256.ZERO)).ok() == .Some(.None)
+        for k in 3..blocks.len() { let _ = submit(mut c, blocks[k]) }
+        assert c.height() == 4
+        let _ = index_some(mut c, 100)
+        for h in 1..5u32 { assert finds_coinbase(mut c, h) }
+        c.close()?
+        c = Chain.open("/node", regtest(), Options {})?
+        for h in 1..5u32 { assert finds_coinbase(mut c, h) }
+        c.close()?
+    }
+}

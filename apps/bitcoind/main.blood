@@ -3,15 +3,43 @@ namespace bitcoind
 priv const LOG_INTERVAL: i64 = 10_000
 priv const SAVE_INTERVAL: i64 = 60 * 60_000
 priv const BOOK_INTERVAL: i64 = 15 * 60_000
+// How many blocks to index between messages.
+priv const INDEX_STEP: u32 = 200
 priv const MEMPOOL_FILE: str = "mempool.dat"
 priv const FEES_FILE: str = "fee_estimates.dat"
 
 /// Why the node couldn't start or go on, in words for the person who ran it.
 pub struct Failure { message: str }
 
-priv fn say(text: str) needs { std.sys.Stdio, std.sys.Clock } {
-    let time = std.time.format_rfc3339(std.sys.Clock.wall())
-    std.sys.Stdio.eprintln("$time $text")
+priv const COOKIE_FILE: str = ".cookie"
+
+/// Where to write what happens.
+pub struct Log {
+    priv path: str
+    priv to_console: bool
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, std.bytes.of_str(text))?
+}
+
+/// Writes a file that only its owner can read.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    if (try f.write_all(std.bytes.of_str(text))) is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+priv fn Log.say(mut log: Log, text: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} $text"
+    // Without a log the node still works.
+    if (try append(log.path, "$line\n")) is .Err(_) {}
+    if log.to_console { std.sys.Stdio.eprintln(line) }
 }
 
 /// Reads the address book, or starts an empty one.
@@ -22,32 +50,33 @@ priv fn open_book(path: str) -> p2p.Book needs { std.sys.Fs, std.sys.Random } fa
     p2p.Book.new()?
 }
 
-priv fn save_book(book: p2p.Book, path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn save_book(book: p2p.Book, path: str, mut log: Log) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     // Losing the book only makes the next start slower.
-    if (try std.sys.Fs.write_atomic(path, book.encode())) is .Err(e) { say("can't save the address book: $e") }
+    if (try std.sys.Fs.write_atomic(path, book.encode())) is .Err(e) { log.say("can't save the address book: $e") }
 }
 
 /// Puts back the transactions and the fee statistics from the last time. The node can do without both.
-priv fn load_mempool(mut n: p2p.Node, settings: Settings, now: p2p.Now) needs {
+priv fn load_mempool(mut n: p2p.Node, settings: Settings, now: p2p.Now, mut log: Log) needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Clock, secp.Native
 } {
     if (try std.sys.Fs.read("${settings.dir}/$FEES_FILE")) is .Ok(bytes) {
         let loaded: Option<()> = try n.fees.load(bytes)
-        if loaded is .None { say("can't use $FEES_FILE, starting without it") }
+        if loaded is .None { log.say("can't use $FEES_FILE, starting without it") }
     }
     if !settings.keep_mempool { return }
     if (try std.sys.Fs.read("${settings.dir}/$MEMPOOL_FILE")) is .Ok(bytes) {
-        match try n.pool.load(mut n.chain, bytes, now.wall) {
-            .Ok(count) => say("$count transactions from $MEMPOOL_FILE"),
-            .Err(_) => say("can't use all of $MEMPOOL_FILE"),
+        match try n.pool.load(mut n.chain, bytes, now.wall, mempool.LoadOptions {}, mut n.unsent) {
+            .Ok(count) => log.say("$count transactions from $MEMPOOL_FILE"),
+            .Err(_) => log.say("can't use all of $MEMPOOL_FILE"),
         }
     }
 }
 
-priv fn save_mempool(mut n: p2p.Node, settings: Settings) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if (try std.sys.Fs.write_atomic("${settings.dir}/$FEES_FILE", n.fees.finish())) is .Err(e) { say("can't save $FEES_FILE: $e") }
-    if !settings.keep_mempool { return }
-    if (try std.sys.Fs.write_atomic("${settings.dir}/$MEMPOOL_FILE", n.pool.encode())) is .Err(e) { say("can't save $MEMPOOL_FILE: $e") }
+/// Writes the pool if `with_txs`, and always the fee statistics.
+priv fn save_mempool(mut n: p2p.Node, settings: Settings, with_txs: bool, mut log: Log) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if (try std.sys.Fs.write_atomic("${settings.dir}/$FEES_FILE", n.fees.finish())) is .Err(e) { log.say("can't save $FEES_FILE: $e") }
+    if !with_txs { return }
+    if (try std.sys.Fs.write_atomic("${settings.dir}/$MEMPOOL_FILE", n.pool.encode(n.unsent))) is .Err(e) { log.say("can't save $MEMPOOL_FILE: $e") }
 }
 
 priv fn progress(n: p2p.Node) -> str {
@@ -65,10 +94,20 @@ priv fn stop_requested(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.S
     }
 }
 
+priv const FROM_THE_FUTURE: str = "The block database contains a block which appears to be from the future. This may be due to your computer's date and time being set incorrectly. Only rebuild the block database if you are sure that your computer's date and time are correct."
+
+/// What `run_node` keeps going.
+priv struct Running {
+    priv server: p2p.Server
+    priv commands: rpc.Server
+    priv service: rpc.Service
+}
+
 /// Runs until someone stops it or it reaches the height in the settings.
 priv fn run_node(
     mut n: p2p.Node,
-    mut s: p2p.Server,
+    mut r: Running,
+    mut log: Log,
     settings: Settings,
     book_path: str,
     watcher: std.sys.SignalWatcher,
@@ -76,37 +115,47 @@ priv fn run_node(
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
     secp.Native, p2p.Sockets
 } fails { chain.ChainError } {
-    let next_log = s.now().ms + LOG_INTERVAL
-    let next_save = s.now().ms + SAVE_INTERVAL
-    let next_book = s.now().ms + BOOK_INTERVAL
+    let start = r.server.now().ms
+    let next_log = start + LOG_INTERVAL
+    let next_save = start + SAVE_INTERVAL
+    let next_book = start + BOOK_INTERVAL
     let last_line = ""
     loop {
-        s.step(mut n, 250)?
-        for event in std.mem.replace(mut n.events, []) { say(event) }
-        let now = s.now()
-        let stop = stop_requested(watcher)
+        r.server.step(mut n, 250)?
+        r.commands.step(mut r.service, mut n, mut r.server)?
+        for event in std.mem.replace(mut n.events, []) { log.say(event) }
+        if settings.index_txs && r.service.indexed_tip != .Some(n.chain.tip()) {
+            r.service.indexed_height = n.chain.index_txs(INDEX_STEP)?
+            if r.service.indexed_height == n.chain.height() { r.service.indexed_tip = .Some(n.chain.tip()) }
+        }
+        let now = r.server.now()
+        let stop = r.service.is_stopping || stop_requested(watcher)
         if settings.stop_at_height > 0 && n.chain.height() >= settings.stop_at_height { stop = true }
         if now.ms >= next_log || stop {
             next_log = now.ms + LOG_INTERVAL
             let line = progress(n)
-            if line != last_line { say(line) }
+            if line != last_line { log.say(line) }
             last_line = line
         }
-        if stop { return }
+        if stop {
+            // Those who wait for a block get the one there is.
+            r.commands.step(mut r.service, mut n, mut r.server)?
+            return
+        }
         if now.ms >= next_save {
             next_save = now.ms + SAVE_INTERVAL
             n.chain.save()?
         }
         if now.ms >= next_book {
             next_book = now.ms + BOOK_INTERVAL
-            save_book(n.book, book_path)
+            save_book(n.book, book_path, mut log)
         }
     }
 }
 
 priv fn explain(e: chain.ChainError, dir: str) -> str {
     match e {
-        .Locked => "another program is using $dir",
+        .Locked => "Error: Cannot obtain a lock on directory $dir. Bitcoin Blood is probably already running.",
         .WrongNetwork => "$dir has the chain of another network",
         .Corrupt => "the files in $dir are damaged",
         .Io => "can't read or write $dir",
@@ -114,15 +163,62 @@ priv fn explain(e: chain.ChainError, dir: str) -> str {
     }
 }
 
-priv fn start(settings: Settings) needs {
+/// Opens the sockets for commands, and writes the file that lets our own programs use them.
+priv fn open_commands(settings: Settings, mut s: p2p.Server) -> rpc.Server needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random
+} fails { Failure } {
+    let users = settings.users.clone()
+    let has_password = false
+    for u in users { if u is .Plain { name: _, password: _ } { has_password = true } }
+    if !settings.rpc_listen.is_empty() && !has_password {
+        let made = rpc.new_cookie() catch { _ => fail Failure { message: "the system has no random numbers" } }
+        users.push(made.0)
+        let path = "${settings.dir}/$COOKIE_FILE"
+        write_private(path, made.1) catch { e => fail Failure { message: "can't write $path: $e" } }
+    }
+    rpc.Server.open(settings.rpc_listen, move users, settings.rpc_idle_ms, settings.rpc_queue, mut s) catch {
+        e => fail Failure { message: "Error: Unable to start HTTP server. See debug log for details." }
+    }
+}
+
+/// Opens everything that needs the network. The address book comes back if something fails.
+priv fn open_servers(settings: Settings, mut log: Log) -> Running needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { Failure } {
+    let options = p2p.ServerOptions { listen: settings.listen.clone(), connect: settings.peers.clone(), encrypt: settings.encrypt }
+    let served = p2p.Server.open(options, settings.params.magic) catch { e => fail Failure { message: "can't listen for connections: $e" } }
+    if settings.mock_time is .Some(time) { served.set_time(.Some(time)) }
+    let service = rpc.Service.new(
+        rpc.Options {
+            dir: settings.dir.clone()
+            log_path: log.path.clone()
+            mining: settings.mining
+            encrypt: settings.encrypt
+            deprecated: settings.deprecated.clone()
+            index_txs: settings.index_txs
+        },
+    )
+    match move try open_commands(settings, mut served) {
+        .Ok(commands) => Running { server: served, commands, service },
+        .Err(e) => {
+            served.close()
+            fail e
+        }
+    }
+}
+
+priv fn start(settings: Settings, mut log: Log) needs {
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
     secp.Native, p2p.Sockets
 } fails { Failure } {
-    let params = bitcoin.Params.of(settings.network)
-    if settings.min_chain_work is .Some(work) { params.min_chain_work = work }
     let dir = settings.dir
-    let c = chain.Chain.open(dir, params.clone(), chain.Options { cache_limit: settings.cache_limit }) catch {
+    let c = chain.Chain.open(dir, settings.params.clone(), chain.Options { cache_limit: settings.cache_limit }) catch {
         e => fail Failure { message: explain(e, dir) }
+    }
+    let tip = c.index.entries[c.tip().to_u64()].header.time.to_i64()
+    if tip > (settings.mock_time ?? std.sys.Clock.wall().ns / 1_000_000_000) + chain.MAX_FUTURE_TIME {
+        c.abandon()
+        fail Failure { message: FROM_THE_FUTURE.clone() }
     }
     let book_path = "$dir/peers.dat"
     let opened = try open_book(book_path)
@@ -130,72 +226,86 @@ priv fn start(settings: Settings) needs {
         c.abandon()
         fail Failure { message: "the system has no random numbers" }
     }
-    let options = p2p.ServerOptions {
-        listen: settings.listen.clone()
-        connect: settings.connect.clone()
-        encrypt: settings.encrypt
-    }
-    let served = match try p2p.Server.open(options, params.magic) {
-        .Ok(s) => s,
+    let r = match move try open_servers(settings, mut log) {
+        .Ok(r) => r,
         .Err(e) => {
             c.abandon()
-            fail Failure { message: "can't listen for connections: $e" }
+            fail e
         }
     }
     let config = p2p.Config {
-        find_peers: settings.connect.is_empty() && settings.network != bitcoin.Network.Regtest
+        user_agent: settings.user_agent.clone()
+        find_peers: settings.find_peers
+        encrypt: settings.encrypt
         relay_txs: settings.relay_txs
         max_mempool: settings.max_mempool
+        trusted: settings.trusted.clone()
+        handshake_time: settings.handshake_time
+        max_inbound: settings.max_inbound
+        max_tip_age: settings.max_tip_age
     }
-    let n = match move try p2p.Node.new(move c, book, config, served.now()) {
+    let n = match move try p2p.Node.new(move c, book, config, r.server.now()) {
         .Ok(n) => n,
         .Err(_) => {
-            served.close()
+            r.commands.close(mut r.server)
+            r.server.close()
             fail Failure { message: "the system has no random numbers" }
         }
     }
+    n.pool.policy = settings.policy
     let watcher = match move try std.sys.Signals.open([.Int, .Term]) {
         .Ok(w) => w,
         .Err(e) => {
-            served.close()
+            r.commands.close(mut r.server)
+            r.server.close()
             n.abandon()
             fail Failure { message: "can't wait for signals: $e" }
         }
     }
-    say("started on ${settings.network} in $dir: ${progress(n)}")
-    load_mempool(mut n, settings, served.now())
-    let result = try run_node(mut n, mut served, settings, book_path, watcher)
+    log.say("started on ${settings.params.network} in $dir: ${progress(n)}")
+    load_mempool(mut n, settings, r.server.now(), mut log)
+    r.service.is_loaded = true
+    let result = try run_node(mut n, mut r, mut log, settings, book_path, watcher)
     let _ = try watcher.close()
-    served.close()
+    r.commands.close(mut r.server)
+    r.server.close()
     if result is .Err(e) {
         n.abandon()
         fail Failure { message: explain(e, dir) }
     }
     // `tools/sync-test.sh` compares this with the hash that Bitcoin Core has.
     let shown = if settings.stop_at_height > 0 { std.num.min(settings.stop_at_height, n.chain.height()) } else { n.chain.height() }
-    say("block $shown is ${n.chain.index.entries[n.chain.at_height(shown).to_u64()].hash}")
-    say("saving")
-    save_book(n.book, book_path)
-    save_mempool(mut n, settings)
+    log.say("block $shown is ${n.chain.index.entries[n.chain.at_height(shown).to_u64()].hash}")
+    log.say("saving")
+    save_book(n.book, book_path, mut log)
+    save_mempool(mut n, settings, settings.keep_mempool, mut log)
     match try n.close() {
-        .Ok(_) => say("stopped"),
+        .Ok(_) => log.say("stopped"),
         .Err(e) => fail Failure { message: explain(e, dir) },
     }
 }
 
+/// Runs the node and removes the cookie at the end.
+priv fn run(args: [str], home: str) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.sys.Stdio
+    secp.Native, p2p.Sockets
+} fails { Failure } {
+    let settings = read_settings(args, home)?
+    std.sys.Fs.make_dir_all(settings.dir) catch { e => fail Failure { message: "can't create ${settings.dir}: $e" } }
+    let log = Log { path: "${settings.dir}/debug.log", to_console: settings.to_console }
+    for note in settings.notes { log.say(note) }
+    let result = try start(settings, mut log)
+    if result is .Err(e) { log.say(e.message) }
+    if (try std.sys.Fs.remove("${settings.dir}/$COOKIE_FILE")) is .Err(_) {}
+    result?
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals } {
-    let settings = match try read_settings(std.os.args(), std.sys.Env.var("HOME") ?? ".") {
-        .Ok(s) => s,
-        .Err(e) => {
-            std.sys.Stdio.eprintln(e.message)
-            return 1
-        }
-    }
     provide { secp.Native, p2p.Sockets } {
-        match try start(settings) {
+        match try run(std.os.args(), std.sys.Env.var("HOME") ?? ".") {
             .Ok(_) => 0,
             .Err(e) => {
-                std.sys.Stdio.eprintln("bitcoind: ${e.message}")
+                std.sys.Stdio.eprintln(e.message)
                 1
             }
         }

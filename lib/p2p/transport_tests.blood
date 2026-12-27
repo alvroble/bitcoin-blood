@@ -220,6 +220,11 @@ test "connections to another network, or with changed bytes, end" {
         g.send("version", [1])
         g.send("ping", [1])
         g.output.set(g.output.len() - 1, 9)
-        assert failure(mut g, mut h) == .Some(TransportError.BadChecksum)
+        g.send("pong", [2])
+        h.receive(g.output)
+        assert h.next()? is .Some(_)
+        // The ping is lost.
+        let .Some(last) = h.next()? else { fail std.Malformed { at: 0 } }
+        assert last.command == "pong"
     }
 }

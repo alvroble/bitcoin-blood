@@ -1,0 +1,20 @@
+/// `rpc`: Bitcoin Core's JSON-RPC interface to a node. Only `server.blood` touches the network, and only
+/// `auth.blood` writes a file. `methods_*.blood` have the methods.
+Package {
+    name: "rpc"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Net, .Random, .Clock, .Process]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "address" }
+        Dep { name: "bitcoin" }
+        Dep { name: "chain", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "mempool", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "mining", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "p2p", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

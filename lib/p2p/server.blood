@@ -1,6 +1,8 @@
 namespace p2p
 
 priv const LISTENER: u64 = 1 << 62
+// Sockets that someone else handles, after `Server.watch`.
+priv const WATCHED: u64 = 1 << 61
 priv const CONNECT_TIMEOUT: i64 = 5 * SECOND
 priv const DIAL_INTERVAL: i64 = 500
 priv const RETRY_INTERVAL: i64 = 5 * SECOND
@@ -58,6 +60,10 @@ pub struct Server {
     priv next_tick: i64
     priv last_real: u64
     priv ms: i64
+    // The time to use instead of the real one.
+    priv mock_time: Option<i64>
+    // What connections that are gone received and sent.
+    priv old_traffic: (u64, u64)
 }
 
 /// Opens the listening sockets.
@@ -80,6 +86,8 @@ pub fn Server.open(
         next_tick: 0
         last_real: std.sys.Clock.now()
         ms: 0
+        mock_time: .None
+        old_traffic: (0, 0)
     }
     for k in 0..s.options.listen.len() {
         let address = s.options.listen[k]
@@ -126,12 +134,91 @@ pub fn Server.close(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 pub fn Server.now(mut s: Server) -> Now needs { std.sys.Clock } {
     let real = std.sys.Clock.now()
     let passed = ((real - s.last_real) / 1_000_000).to_i64()
-    if passed > 0 {
+    // While someone else moves the time, it only passes when they say.
+    if passed > 0 && s.mock_time is .Some(_) { s.last_real = real } else if passed > 0 {
         s.last_real += passed.to_u64() * 1_000_000
         s.ms += std.num.min(passed, SECOND)
     }
-    Now { wall: std.sys.Clock.wall().ns / 1_000_000_000, ms: s.ms }
+    Now { wall: s.mock_time ?? real_time(), ms: s.ms }
 }
+
+priv fn real_time() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Pretends that it's another time, for tests. Moving it forward also ends the waits that would be over.
+/// `.None` goes back to the real time.
+pub fn Server.set_time(mut s: Server, time: Option<i64>) needs { std.sys.Clock } {
+    let before = s.mock_time ?? real_time()
+    if time is .Some(t) { if t > before { s.ms += (t - before) * SECOND } }
+    s.mock_time = time
+}
+
+/// Ends the waits that would be over in some seconds, for tests.
+pub fn Server.skip(mut s: Server, seconds: i64) { s.ms += seconds * SECOND }
+
+/// Ends [[Server.step]]'s wait when a socket that this server doesn't handle has something to do.
+pub fn Server.watch(mut s: Server, fd: i32, write: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: WATCHED + fd.to_u64() }, interest_of(true, write))?
+}
+
+/// Changes whether to wake up when a watched socket can take more.
+pub fn Server.rewatch(mut s: Server, fd: i32, write: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify(mut s.poller, fd, std.sys.Token { raw: WATCHED + fd.to_u64() }, interest_of(true, write))?
+}
+
+/// Call it before closing a watched socket.
+pub fn Server.unwatch(mut s: Server, fd: i32) needs { std.sys.Poll } { let _ = try std.sys.Poll.deregister(mut s.poller, fd) }
+
+/// What a peer's connection received and sent.
+pub fn Server.traffic(s: Server, id: u64) -> Option<(view Traffic, view Traffic)> from { s } {
+    for k in 0..s.connections.len() {
+        if s.connections[k].id == id { return .Some((s.connections[k].transport.received, s.connections[k].transport.sent)) }
+    }
+    .None
+}
+
+/// Our address, as a peer's connection has it.
+pub fn Server.own_address(s: Server, id: u64) -> Option<Address> needs { Sockets } {
+    for c in s.connections { if c.id == id { return .Some(local_address(c.fd)) } }
+    .None
+}
+
+/// Whether a peer's connection is encrypted.
+pub fn Server.is_encrypted(s: Server, id: u64) -> bool {
+    for c in s.connections { if c.id == id { return c.transport.is_encrypted() } }
+    false
+}
+
+/// See [[Transport.session_id]].
+pub fn Server.session_id(s: Server, id: u64) -> Option<[u8; 32]> {
+    for c in s.connections { if c.id == id { return c.transport.session_id() } }
+    .None
+}
+
+/// All the bytes received and sent.
+pub fn Server.totals(s: Server) -> (u64, u64) {
+    let total = s.old_traffic
+    for c in s.connections {
+        total.0 += c.transport.received.total
+        total.1 += c.transport.sent.total
+    }
+    total
+}
+
+/// Opens a connection now. The node hears about it when the other side accepts.
+pub fn Server.connect(mut s: Server, mut n: Node, dial: Dial, encrypt: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native } {
+    let now = s.now()
+    s.dial(mut n, dial, encrypt, now)
+}
+
+/// The nodes to stay connected to.
+pub fn Server.added(s: Server) -> Vec<Address> { s.options.connect.clone() }
+
+pub fn Server.add(mut s: Server, address: Address) {
+    s.options.connect.push(address)
+    s.next_retry = 0
+}
+
+pub fn Server.forget(mut s: Server, address: Address) { s.options.connect.retain { a => a != address } }
 
 priv fn interest_of(read: bool, write: bool) -> std.sys.Interest {
     let i = std.sys.Interest.empty()
@@ -143,15 +230,29 @@ priv fn interest_of(read: bool, write: bool) -> std.sys.Interest {
 /// The C function that says who is at the other end of a socket. `std` only has it for IPv4.
 pub shareable extern service Sockets {
     priv fn getpeername(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 = "getpeername";
+    priv fn getsockname(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 = "getsockname";
+}
+
+/// Our own end of a socket.
+priv fn local_address(fd: i32) -> Address needs { Sockets } {
+    let raw: [u8; 28] = [0; 28]
+    let len: [u32; 1] = [28]
+    if Sockets.getsockname(fd, mut raw, mut len) != 0 { return Address.NONE }
+    read_sockaddr(raw, len[0])
 }
 
 priv fn remote_address(fd: i32) -> Address needs { Sockets } {
     let raw: [u8; 28] = [0; 28]
     let len: [u32; 1] = [28]
     if Sockets.getpeername(fd, mut raw, mut len) != 0 { return Address.NONE }
+    read_sockaddr(raw, len[0])
+}
+
+/// Reads the system's `sockaddr_in` or `sockaddr_in6`.
+priv fn read_sockaddr(raw: [u8], len: u32) -> Address {
     let port = (raw[2].to_u16() << 8) | raw[3].to_u16()
     // The length says which kind of address it is on every system.
-    if len[0] == 16 { return Address.v4(raw[4], raw[5], raw[6], raw[7], port) }
+    if len == 16 { return Address.v4(raw[4], raw[5], raw[6], raw[7], port) }
     let ip: [u8; 16] = [0; 16]
     for i in 0..16u64 { ip[i] = raw[8 + i] }
     Address { ip, port }
@@ -270,6 +371,7 @@ priv fn Server.read(mut s: Server, mut n: Node, k: u64, now: Now) needs { std.sy
         .Ok(0) => s.lost(mut n, k, now),
         .Ok(_) => {
             s.connections[k].transport.receive(buffer)
+            s.connections[k].transport.received.last = now.ms
             s.connections[k].has_input = true
         }
         .Err(e) => { if !is_temporary(e) { s.lost(mut n, k, now) } }
@@ -354,6 +456,7 @@ priv fn Server.flush(mut s: Server, mut n: Node, k: u64, now: Now) needs { std.s
     }
     let _ = std.os.into_raw(move fd)
     s.connections[k].transport.output.consume(sent)
+    if sent > 0 { s.connections[k].transport.sent.last = now.ms }
     if failed { s.lost(mut n, k, now) } else if s.connections[k].is_closing { s.connections[k].is_dead = true }
 }
 
@@ -366,6 +469,8 @@ priv fn Server.sweep(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
         if s.connections[k].is_dead {
             let _ = try std.sys.Poll.deregister(mut s.poller, fd)
             close_raw(fd)
+            s.old_traffic.0 += s.connections[k].transport.received.total
+            s.old_traffic.1 += s.connections[k].transport.sent.total
             let _ = try s.connections.remove(k)
             continue
         }
@@ -385,6 +490,7 @@ priv fn Server.handle_event(
     event: std.sys.PollEvent,
     now: Now,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, secp.Native, Sockets } {
+    if event.token.raw >= WATCHED && event.token.raw < LISTENER { return }
     if event.token.raw >= LISTENER {
         s.accept_all(mut n, s.listeners[event.token.raw - LISTENER], now)
         return
@@ -495,7 +601,7 @@ pub fn Server.step(
         n.connect_blocks(BLOCKS_PER_STEP, now)?
         if s.now().ms - started >= WORK_SLICE { break }
     }
-    if now.ms >= s.next_tick || !events_are_quiet(s) {
+    if now.ms >= s.next_tick || s.mock_time is .Some(_) || !events_are_quiet(s) {
         s.next_tick = now.ms + SECOND
         n.tick(now)
     }

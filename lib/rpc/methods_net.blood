@@ -1,0 +1,285 @@
+namespace rpc
+
+priv const SERVICE_NAMES: [(u64, str); 7] = [
+    (0, "NETWORK"),
+    (2, "BLOOM"),
+    (3, "WITNESS"),
+    (6, "COMPACT_FILTERS"),
+    (10, "NETWORK_LIMITED"),
+    (11, "P2P_V2"),
+    (26, "REDUCED_DATA"),
+]
+
+priv fn hex16(n: u64) -> Json {
+    let bytes: Vec<u8> = []
+    for k in 0..8u64 { bytes.push((n >> (56 - 8 * k) & 0xff).to_u8()) }
+    hex_text(bytes)
+}
+
+priv fn service_names(services: u64) -> Json {
+    let list: Vec<Json> = []
+    for bit in 0..64u64 {
+        if (services >> bit) & 1 == 0 { continue }
+        let name = "UNKNOWN[2^$bit]"
+        for pair in SERVICE_NAMES { if pair.0 == bit { name = pair.1.clone() } }
+        list.push(text(name))
+    }
+    .List(list)
+}
+
+priv fn traffic_json(t: p2p.Traffic) -> Json {
+    let names = t.by_command.keys()
+    names.sort()
+    let out = Json.object()
+    for name in names { out.set(name, uint_of(t.by_command.lookup(name) ?? 0)) }
+    out
+}
+
+priv fn kind_of_connection(kind: p2p.Kind) -> str {
+    match kind {
+        .Inbound => "inbound",
+        .Outbound => "outbound-full-relay",
+        .BlocksOnly => "block-relay-only",
+        .Feeler => "feeler",
+        .Manual => "manual",
+    }
+}
+
+priv fn height_or_none(n: p2p.Node, at: Option<u32>) -> Json {
+    if at is .Some(k) { uint_of(n.chain.index.entries[k.to_u64()].height.to_u64()) } else { int(-1) }
+}
+
+priv fn seconds(ms: i64) -> f64 { ms.to_f64() / 1000.0 }
+
+/// When something happened, or 0 if it didn't.
+priv fn wall_time(now: p2p.Now, ms: i64) -> i64 { if ms == 0 { 0 } else { now.wall - (now.ms - ms) / 1000 } }
+
+priv fn getpeerinfo(n: p2p.Node, s: p2p.Server, now: p2p.Now) -> Json needs { p2p.Sockets } {
+    let list: Vec<Json> = []
+    for p in n.peers {
+        let one = Json.object()
+        one.set("id", uint_of(p.id - 1))
+        one.set("addr", text("${p.address}"))
+        if s.own_address(p.id) is .Some(own) { one.set("addrbind", text("$own")) }
+        one.set("network", text(if !p.address.is_routable() { "not_publicly_routable" } else if p.address.family() == p2p.Family.V4 { "ipv4" } else { "ipv6" }))
+        one.set("services", hex16(p.services))
+        one.set("servicesnames", service_names(p.services))
+        one.set("relaytxes", flag(p.wants_txs))
+        one.set("last_inv_sequence", uint_of(p.last_sequence))
+        one.set("inv_to_send", uint_of(p.to_announce.len()))
+        let traffic = s.traffic(p.id)
+        if traffic is .Some(t) {
+            one.set("lastsend", int(wall_time(now, t.1.last)))
+            one.set("lastrecv", int(wall_time(now, t.0.last)))
+        }
+        one.set("last_transaction", int(0))
+        one.set("last_block", int(wall_time(now, p.last_block)))
+        if traffic is .Some(t) {
+            one.set("bytessent", uint_of(t.1.total))
+            one.set("bytesrecv", uint_of(t.0.total))
+        }
+        one.set("conntime", int(p.connected_at))
+        one.set("timeoffset", int(p.time_offset))
+        if p.best_ping < 0x7fffffffffffffff {
+            one.set("pingtime", real(seconds(p.latest_ping)))
+            one.set("minping", real(seconds(p.best_ping)))
+        }
+        if p.ping is .Some(waiting) { if now.ms > waiting.1 { one.set("pingwait", real(seconds(now.ms - waiting.1))) } }
+        one.set("version", uint_of(p.version.to_u64()))
+        one.set("subver", text(p.user_agent))
+        one.set("inbound", flag(p.kind == p2p.Kind.Inbound))
+        one.set("bip152_hb_to", flag(n.fast_peers.contains(p.id)))
+        one.set("bip152_hb_from", flag(p.wants_compact))
+        one.set("presynced_headers", if p.presync_height() is .Some(h) { uint_of(h.to_u64()) } else { int(-1) })
+        one.set("synced_headers", height_or_none(n, p.best_known))
+        one.set("synced_blocks", height_or_none(n, p.last_common))
+        one.set("inflight", .List([height_or_none(n, .Some(at)) for at in p.in_flight]))
+        one.set("addr_relay_enabled", flag(p.shares_addresses))
+        one.set("addr_processed", uint_of(p.addresses_taken))
+        one.set("addr_rate_limited", uint_of(p.addresses_dropped))
+        one.set("permissions", .List([text(name) for name in p.permissions]))
+        one.set("minfeefilter", amount(p.fee_filter))
+        if traffic is .Some(t) {
+            one.set("bytessent_per_msg", traffic_json(t.1))
+            one.set("bytesrecv_per_msg", traffic_json(t.0))
+        }
+        one.set("connection_type", text(kind_of_connection(p.kind)))
+        one.set("transport_protocol_type", text(if s.is_encrypted(p.id) { "v2" } else { "v1" }))
+        one.set("session_id", if s.session_id(p.id) is .Some(id) { hex_text(id) } else { text("") })
+        list.push(one)
+    }
+    .List(list)
+}
+
+priv fn getnettotals(s: p2p.Server) -> Json needs { std.sys.Clock } {
+    let total = s.totals()
+    let out = Json.object()
+    out.set("totalbytesrecv", uint_of(total.0))
+    out.set("totalbytessent", uint_of(total.1))
+    out.set("timemillis", int(std.sys.Clock.wall().ns / 1_000_000))
+    let limit = Json.object()
+    limit.set("timeframe", uint_of(86400))
+    limit.set("target", uint_of(0))
+    limit.set("target_reached", flag(false))
+    limit.set("serve_historical_blocks", flag(true))
+    limit.set("bytes_left_in_cycle", uint_of(0))
+    limit.set("time_left_in_cycle", uint_of(0))
+    out.set("uploadtarget", limit)
+    out
+}
+
+/// The version that we say to be, in Bitcoin Core's format.
+priv const VERSION: u64 = 10_000
+
+priv fn getnetworkinfo(v: Service, n: p2p.Node) -> Json {
+    let inbound: u64 = 0
+    for p in n.peers { if p.kind == p2p.Kind.Inbound { inbound += 1 } }
+    let services = p2p.our_services(v.options.encrypt)
+    let networks: Vec<Json> = []
+    for name in ["ipv4", "ipv6", "onion", "i2p", "cjdns"] {
+        let reachable = name == "ipv4" || name == "ipv6"
+        let one = Json.object()
+        one.set("name", text(name))
+        one.set("limited", flag(!reachable))
+        one.set("reachable", flag(reachable))
+        one.set("proxy", text(""))
+        one.set("proxy_randomize_credentials", flag(false))
+        networks.push(one)
+    }
+    let out = Json.object()
+    out.set("version", uint_of(VERSION))
+    out.set("subversion", text(n.config.user_agent))
+    out.set("protocolversion", uint_of(p2p.PROTOCOL_VERSION.to_u64()))
+    out.set("localservices", hex16(services))
+    out.set("localservicesnames", service_names(services))
+    out.set("localrelay", flag(n.config.relay_txs))
+    out.set("timeoffset", uint_of(0))
+    out.set("networkactive", flag(true))
+    out.set("connections", uint_of(n.peers.len()))
+    out.set("connections_in", uint_of(inbound))
+    out.set("connections_out", uint_of(n.peers.len() - inbound))
+    out.set("networks", .List(networks))
+    out.set("relayfee", amount(n.pool.policy.min_relay_rate))
+    out.set("incrementalfee", amount(n.pool.policy.incremental_rate))
+    out.set("localaddresses", .List([]))
+    out.set("warnings", .List([]))
+    out
+}
+
+priv fn read_address(n: p2p.Node, given: str) -> p2p.Address fails { Problem } {
+    let host = if given.starts_with("localhost") { given.replace("localhost", "127.0.0.1") } else { given.clone() }
+    p2p.Address.parse(host, n.chain.params.port) ?? fail problem(BAD_PARAMETER, "Error: '$given' is not an IP address")
+}
+
+priv fn addnode(
+    v: Service,
+    mut n: p2p.Node,
+    mut s: p2p.Server,
+    a: Args,
+) -> Json needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native } fails { Problem } {
+    let command = a.text(1)?
+    if command != "onetry" && command != "add" && command != "remove" { fail problem(MISC_ERROR, "addnode \"node\" \"command\" ( v2transport )") }
+    if a.text(0)?.trim().is_empty() { fail problem(BAD_PARAMETER, "Error: Node address cannot be empty") }
+    let to = read_address(n, a.text(0)?)?
+    let encrypt = a.flag_or(2, v.options.encrypt)?
+    if encrypt && !v.options.encrypt { fail problem(BAD_PARAMETER, "Error: v2transport requested but not enabled (see -v2transport)") }
+    let known = s.added().contains(to)
+    match command {
+        "onetry" => s.connect(mut n, p2p.Dial { address: to, kind: .Manual }, encrypt),
+        "add" => {
+            if known { fail problem(NODE_ALREADY_ADDED, "Error: Node already added") }
+            s.add(to)
+        }
+        _ => {
+            if !known { fail problem(NODE_NOT_ADDED, "Error: Node could not be removed. It has not been added previously.") }
+            s.forget(to)
+        }
+    }
+    .Null
+}
+
+priv fn addconnection(
+    v: Service,
+    mut n: p2p.Node,
+    mut s: p2p.Server,
+    a: Args,
+) -> Json needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native } fails { Problem } {
+    only_regtest(n, "addconnection")?
+    let to = read_address(n, a.text(0)?)?
+    let name = a.text(1)?
+    let kind: p2p.Kind = match name {
+        "outbound-full-relay" => .Outbound,
+        "block-relay-only" => .BlocksOnly,
+        "feeler" => .Feeler,
+        _ => fail problem(BAD_PARAMETER, "addconnection \"address\" \"connection_type\" v2transport"),
+    }
+    let encrypt = a.flag_or(2, false)?
+    if encrypt && !v.options.encrypt { fail problem(BAD_PARAMETER, "Error: Adding v2transport connections requires -v2transport init flag to be set.") }
+    s.connect(mut n, p2p.Dial { address: to, kind }, encrypt)
+    let out = Json.object()
+    out.set("address", text(a.text(0)?))
+    out.set("connection_type", text(name))
+    out
+}
+
+priv fn addpeeraddress(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    let port = a.int(1)?
+    if port < 0 || port > 65535 { fail problem(MISC_ERROR, "JSON integer out of range") }
+    let out = Json.object()
+    let found = p2p.Address.parse(a.text(0)?, port.to_u16())
+    let done = false
+    if found is .Some(at) {
+        let services = p2p.our_services(false)
+        done = n.book.add(p2p.PeerAddress { address: at, services, time: now.wall.to_u32() }, at, now.wall)
+        if done && a.flag_or(2, false)? { n.book.good(at, services, now.wall) }
+    }
+    out.set("success", flag(done))
+    out
+}
+
+priv fn disconnectnode(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    let host = if a.has(0) { a.text(0)? } else { "" }
+    let found: Vec<u64> = []
+    if a.has(0) && !a.has(1) {
+        for p in n.peers { if "${p.address}" == host { found.push(p.id) } }
+    } else if a.has(1) && host.is_empty() {
+        let id = as_int(a.at(1))?
+        for p in n.peers { if (p.id - 1).to_i64() == id { found.push(p.id) } }
+    } else {
+        fail problem(INVALID_PARAMS, "Only one of address and nodeid should be provided.")
+    }
+    if found.is_empty() { fail problem(NODE_NOT_CONNECTED, "Node not found in connected nodes") }
+    for id in found { n.drop(id, "asked to", now) }
+    .Null
+}
+
+priv fn getaddednodeinfo(n: p2p.Node, s: p2p.Server, a: Args) -> Json fails { Problem } {
+    let list: Vec<Json> = []
+    for address in s.added() {
+        if a.has(0) && a.text(0)? != "$address" { continue }
+        let links: Vec<Json> = []
+        for p in n.peers {
+            if p.address != address { continue }
+            let link = Json.object()
+            link.set("address", text("$address"))
+            link.set("connected", text(if p.kind == p2p.Kind.Inbound { "inbound" } else { "outbound" }))
+            links.push(link)
+        }
+        let one = Json.object()
+        one.set("addednode", text("$address"))
+        one.set("connected", flag(!links.is_empty()))
+        one.set("addresses", .List(links))
+        list.push(one)
+    }
+    if a.has(0) && list.is_empty() { fail problem(NODE_NOT_ADDED, "Error: Node has not been added.") }
+    .List(list)
+}
+
+priv fn sendmsgtopeer(mut n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let id = as_int(a.at(0))?
+    let command = a.text(1)?
+    if command.len() > 12 { fail problem(BAD_PARAMETER, "Error: msg_type too long, max length is 12") }
+    let bytes = from_hex(a.text(2)?) ?? fail problem(BAD_PARAMETER, "Error parsing input for msg")
+    if id < 0 || !n.send_raw((id + 1).to_u64(), command, bytes) { fail problem(MISC_ERROR, "Error: Could not send message to peer") }
+    Json.object()
+}

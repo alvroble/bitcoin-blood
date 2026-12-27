@@ -1,0 +1,12 @@
+/// `address`: the text form of scripts that receive money: base58 (P2PKH and P2SH) and bech32 (SegWit and
+/// Taproot).
+Package {
+    name: "address"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bitcoin" }
+    ]
+}

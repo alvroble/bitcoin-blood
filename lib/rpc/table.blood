@@ -1,0 +1,269 @@
+/// The methods and their parameters. The names and the order are Bitcoin Core's.
+namespace rpc
+
+// The group, the method and then each parameter with the type that it takes: `n`umber, `s`tring, `b`ool,
+// `a`rray, `o`bject or `*` for anything. `?` marks the ones that can be left out, `|` separates two names
+// for the same one, and `+` marks the ones that go inside the object that follows.
+priv const TABLE: str = """
+    Blockchain getbestblockhash
+    Blockchain getblock blockhash:s verbosity|verbose:*?
+    Blockchain getblockchaininfo
+    Blockchain getblockcount
+    Blockchain getblockfrompeer blockhash:s peer_id:n
+    Blockchain getblockhash height:n
+    Blockchain getblockheader blockhash:s verbose:b?
+    Blockchain getblockstats hash_or_height:* stats:a?
+    Blockchain getchainstates
+    Blockchain getchaintips
+    Blockchain getchaintxstats nblocks:n? blockhash:s?
+    Blockchain getdeploymentinfo blockhash:s?
+    Blockchain getdifficulty
+    Blockchain getmempoolancestors txid:s verbose:b?
+    Blockchain getmempoolcluster txid:s
+    Blockchain getmempooldescendants txid:s verbose:b?
+    Blockchain getmempoolentry txid:s
+    Blockchain getmempoolinfo
+    Blockchain getrawmempool verbose:b? mempool_sequence:b?
+    Blockchain gettxout txid:s n:n include_mempool:b?
+    Blockchain gettxoutproof txids:a blockhash:s?
+    Blockchain gettxoutsetinfo hash_type:s? hash_or_height:*? use_index:b?
+    Blockchain gettxspendingprevout outputs:a mempool_only:b+ return_spending_tx:b+ options:o?
+    Blockchain preciousblock blockhash:s
+    Blockchain importmempool filepath:s options:o?
+    Blockchain savemempool
+    Blockchain scantxoutset action:s scanobjects:a?
+    Blockchain verifychain checklevel:n? nblocks:n?
+    Blockchain verifytxoutproof proof:s
+    Blockchain waitforblock blockhash:s timeout:n?
+    Blockchain waitforblockheight height:n timeout:n?
+    Blockchain waitfornewblock timeout:n? current_tip:s?
+    Control getmemoryinfo mode:s?
+    Control getrpcinfo
+    Control help command:s?
+    Control logging include:a? exclude:a?
+    Control stop wait:n?
+    Control uptime
+    Mining getblocktemplate template_request:o
+    Mining getmininginfo
+    Mining getnetworkhashps nblocks:n? height:n?
+    Mining getprioritisedtransactions
+    Mining prioritisetransaction txid:s dummy:n? fee_delta:n
+    Mining submitblock hexdata:s dummy:s?
+    Mining submitheader hexdata:s
+    Network addnode node:s command:s v2transport:b?
+    Network clearbanned
+    Network disconnectnode address:s? nodeid:n?
+    Network getaddednodeinfo node:s?
+    Network getconnectioncount
+    Network getnettotals
+    Network getnetworkinfo
+    Network getpeerinfo
+    Network listbanned
+    Network ping
+    Rawtransactions createrawtransaction inputs:a outputs:* locktime:n? replaceable:b? version:n?
+    Rawtransactions decoderawtransaction hexstring:s iswitness:b?
+    Rawtransactions decodescript hexstring:s
+    Rawtransactions getrawtransaction txid:s verbosity|verbose:*? blockhash:s?
+    Rawtransactions sendrawtransaction hexstring:s maxfeerate:*? maxburnamount:*?
+    Rawtransactions submitpackage package:a maxfeerate:*? maxburnamount:*?
+    Rawtransactions testmempoolaccept rawtxs:a maxfeerate:*?
+    Util estimatesmartfee conf_target:n estimate_mode:s? fee_rate_estimator:s+ verbosity:n+ options:o?
+    Util getdescriptorinfo descriptor:s
+    Util getindexinfo index_name:s?
+    Util validateaddress address:s
+    Hidden addconnection address:s connection_type:s v2transport:b
+    Hidden addpeeraddress address:s port:n tried:b?
+    Hidden echo arg0:*? arg1:*? arg2:*? arg3:*? arg4:*? arg5:*? arg6:*? arg7:*? arg8:*? arg9:*?
+    Hidden echojson arg0:*? arg1:*? arg2:*? arg3:*? arg4:*? arg5:*? arg6:*? arg7:*? arg8:*? arg9:*?
+    Hidden estimaterawfee conf_target:n threshold:n?
+    Hidden generate
+    Hidden generateblock output:s transactions:a submit:b?
+    Hidden generatetoaddress nblocks:n address:s maxtries:n?
+    Hidden generatetodescriptor num_blocks:n descriptor:s maxtries:n?
+    Hidden getmempoolfeeratediagram
+    Hidden getorphantxs verbosity:*?
+    Hidden invalidateblock blockhash:s
+    Hidden mockscheduler delta_time:n
+    Hidden reconsiderblock blockhash:s
+    Hidden sendmsgtopeer peer_id:n msg_type:s msg:s
+    Hidden setmocktime timestamp:n
+    Hidden syncwithvalidationinterfacequeue
+    """
+
+pub struct Param {
+    /// More than one if it had another name before.
+    pub names: Vec<str>
+    pub kind: str
+    pub is_optional: bool
+    /// It goes inside the next parameter that isn't like this.
+    pub is_inner: bool
+}
+
+pub struct Method {
+    pub group: str
+    pub name: str
+    pub params: Vec<Param>
+}
+
+/// Every method, in the order of the help.
+pub fn methods() -> Vec<Method> {
+    let list: Vec<Method> = []
+    for line in TABLE.split("\n") {
+        let words: Vec<str> = [w.clone() for w in line.trim().split(" ")]
+        if words.len() < 2 { continue }
+        let params: Vec<Param> = []
+        for k in 2..words.len() {
+            let halves = words[k].split(":")
+            let mark = halves[1]
+            params.push(Param {
+                names: [n.clone() for n in halves[0].split("|")]
+                kind: mark.replace("?", "").replace("+", "")
+                is_optional: !mark.ends_with("+") && mark.ends_with("?")
+                is_inner: mark.ends_with("+")
+            })
+        }
+        list.push(Method { group: words[0].clone(), name: words[1].clone(), params })
+    }
+    list
+}
+
+/// The parameters that go by position.
+priv fn Method.places(m: Method) -> Vec<Param> {
+    let list: Vec<Param> = []
+    for p in m.params { if !p.is_inner { list.push(p.clone()) } }
+    list
+}
+
+/// How to call a method, in one line.
+pub fn Method.usage(m: Method) -> str {
+    let out = m.name.clone()
+    let was_optional = false
+    for p in m.places() {
+        if p.is_optional && !was_optional { out.push(" (") }
+        if !p.is_optional && was_optional { out.push(" )") }
+        was_optional = p.is_optional
+        let name = p.names[0]
+        out.push(match p.kind {
+            "s" => " \"$name\"",
+            "a" => " [$name,...]",
+            "o" => " {$name}",
+            _ => " $name",
+        })
+    }
+    if was_optional { out.push(" )") }
+    out
+}
+
+priv fn kind_name(kind: str) -> str {
+    match kind {
+        "n" => "number",
+        "s" => "string",
+        "b" => "bool",
+        "a" => "array",
+        "o" => "object",
+        _ => "",
+    }
+}
+
+/// Puts named parameters in order. The name `args` can hold the first ones as a list.
+priv fn by_position(m: Method, given: [Field]) -> Vec<Json> fails { Problem } {
+    let left: Vec<Field> = []
+    for f in given {
+        for other in left {
+            if other.name == f.name { fail problem(BAD_PARAMETER, "Parameter ${f.name} specified multiple times") }
+        }
+        left.push(f.clone())
+    }
+    let values: Vec<Json> = []
+    let hole: u64 = 0
+    let first_hole: u64 = 0
+    let first_name: Option<str> = .None
+    let inner: Vec<Field> = []
+    for p in m.params {
+        let found: Option<Json> = .None
+        let name = ""
+        for n in p.names {
+            for k in 0..left.len() {
+                if found is .None && left[k].name == n {
+                    found = .Some(left[k].value.clone())
+                    name = n.clone()
+                }
+            }
+        }
+        if found is .Some(_) { left.retain { f => f.name != name } }
+        if p.is_inner {
+            if found is .Some(v) { inner.push(Field { name, value: v.clone() }) }
+            continue
+        }
+        if found is .None && inner.is_empty() {
+            hole += 1
+            if values.is_empty() { first_hole = hole }
+            continue
+        }
+        for _ in 0..hole { values.push(.Null) }
+        hole = 0
+        if first_name is .None { first_name = .Some(std.text.join(p.names, "|")) }
+        if found is .Some(v) {
+            if !inner.is_empty() { fail problem(BAD_PARAMETER, "Parameter $name conflicts with parameter ${inner[0].name}") }
+            values.push(v.clone())
+        } else {
+            values.push(.Object(inner.clone()))
+            inner = []
+        }
+    }
+    for k in 0..left.len() {
+        if left[k].name != "args" { continue }
+        let .List(items) = left[k].value.clone() else { break }
+        if first_name is .Some(name) {
+            if first_hole < items.len() {
+                fail problem(BAD_PARAMETER, "Parameter $name specified twice both as positional and named argument")
+            }
+        }
+        let all = items.clone()
+        for n in all.len()..values.len() { all.push(values[n].clone()) }
+        values = all
+        left.retain { f => f.name != "args" }
+        break
+    }
+    if !left.is_empty() { fail problem(BAD_PARAMETER, "Unknown named parameter ${left[0].name}") }
+    values
+}
+
+/// Checks a call's parameters against what the method takes.
+priv fn check_params(m: Method, params: Json) -> Args fails { Problem } {
+    let values: Vec<Json> = match params {
+        .Object(fields) => by_position(m, fields)?,
+        .List(items) => items.clone(),
+        _ => [],
+    }
+    let places = m.places()
+    let needed: u64 = 0
+    for k in 0..places.len() { if !places[k].is_optional { needed = k + 1 } }
+    if values.len() < needed || values.len() > places.len() { fail problem(MISC_ERROR, m.usage()) }
+    let wrong = Json.object()
+    for k in 0..places.len() {
+        let kind = kind_name(places[k].kind)
+        let value: Json = if k < values.len() { values[k].clone() } else { .Null }
+        if kind == "" || (places[k].is_optional && value.is_null()) || value.type_name() == kind { continue }
+        let why = "JSON value of type ${value.type_name()} is not of expected type $kind"
+        wrong.set("Position ${k + 1} (${std.text.join(places[k].names, "|")})", text(why))
+    }
+    if wrong != Json.object() { fail problem(TYPE_ERROR, "Wrong type passed:\n${wrong.pretty(4)}") }
+    Args { values }
+}
+
+priv fn help(command: str) -> str {
+    let out = ""
+    let group = ""
+    for m in methods() {
+        if command.is_empty() {
+            if m.group == "Hidden" { continue }
+            if m.group != group { out.push(if group.is_empty() { "== ${m.group} ==\n" } else { "\n== ${m.group} ==\n" }) }
+            group = m.group.clone()
+            out.push("${m.usage()}\n")
+        } else if m.name == command {
+            return m.usage()
+        }
+    }
+    if command.is_empty() { (out.strip_suffix("\n") ?? out).clone() } else { "help: unknown command: $command" }
+}

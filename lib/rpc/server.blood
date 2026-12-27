@@ -1,0 +1,377 @@
+namespace rpc
+
+priv const MAX_CONNECTIONS: u64 = 100
+priv const READ_SIZE: u64 = 1 << 16
+
+/// Calls that came together, and the answers so far.
+priv struct Work {
+    priv calls: Vec<Json>
+    priv is_batch: bool
+    // It came without any call.
+    priv is_empty: bool
+    priv answers: Vec<Json>
+    // The status of a single call's answer.
+    priv status: u32
+    priv arrival: Arrival
+}
+
+priv struct Client {
+    priv fd: i32
+    priv input: std.bytes.Bytes
+    priv output: std.bytes.Bytes
+    priv work: Option<Work>
+    priv keep_open: bool
+    // Close it when everything is sent.
+    priv is_closing: bool
+    priv is_dead: bool
+    priv wants_write: bool
+    priv last_used: i64
+}
+
+/// The HTTP server that programs like `bitcoin-cli` talk to. It shares the p2p server's waits.
+pub struct Server {
+    priv listeners: Vec<i32>
+    priv users: Vec<User>
+    priv clients: Vec<Client>
+    // How long a connection can stay without asking for anything.
+    priv idle_ms: i64
+    // How many requests can wait for their answers.
+    priv queue: u64
+    /// Why calls can't be answered yet, while the node starts.
+    pub warmup: Option<str>
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Opens the listening sockets. Fails if there isn't any.
+pub fn Server.open(
+    places: [p2p.Address],
+    move users: Vec<User>,
+    idle_ms: i64,
+    queue: u64,
+    mut s: p2p.Server,
+) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let r = Server { listeners: [], users, clients: [], idle_ms, queue, warmup: .None }
+    for address in places {
+        match move try std.sys.Net.listen(address.to_socket(), std.sys.ListenOptions {}) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let raw = std.os.into_raw(move fd)
+                r.listeners.push(raw)
+                s.watch(raw, false)?
+            }
+            .Err(e) => {
+                r.close(mut s)
+                fail e
+            }
+        }
+    }
+    r
+}
+
+/// Sends what's left, if the sockets take it, and closes them.
+pub fn Server.close(mut r: Server, mut s: p2p.Server) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..r.clients.len() {
+        r.clients[k].write()
+        s.unwatch(r.clients[k].fd)
+        close_raw(r.clients[k].fd)
+    }
+    for fd in r.listeners {
+        s.unwatch(fd)
+        close_raw(fd)
+    }
+    r.clients = []
+    r.listeners = []
+}
+
+priv fn is_temporary(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn Client.read(mut c: Client) needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.fd)
+    for _ in 0..64u64 {
+        let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
+        match try std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE) {
+            .Ok(0) => {
+                c.is_dead = true
+                break
+            }
+            .Ok(_) => c.input.push_bytes(buffer),
+            .Err(e) => {
+                if !is_temporary(e) { c.is_dead = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn Client.write(mut c: Client) needs { std.sys.Net } {
+    let total = c.output.len()
+    let sent: u64 = 0
+    let fd = std.os.from_raw(c.fd)
+    while sent < total && !c.is_dead {
+        match try std.sys.Net.send_from(fd, c.output, sent) {
+            .Ok(count) => { sent += count }
+            .Err(e) => {
+                if !is_temporary(e) { c.is_dead = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    c.output.consume(sent)
+}
+
+priv fn Server.accept_all(mut r: Server, mut s: p2p.Server, listener: i32, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    while r.clients.len() < MAX_CONNECTIONS {
+        let l = std.os.from_raw(listener)
+        let next = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                if (try s.watch(raw, false)) is .Err(_) {
+                    close_raw(raw)
+                    continue
+                }
+                r.clients.push(Client {
+                    fd: raw
+                    input: std.bytes.Bytes.new()
+                    output: std.bytes.Bytes.new()
+                    work: .None
+                    keep_open: true
+                    is_closing: false
+                    is_dead: false
+                    wants_write: false
+                    last_used: now
+                })
+            }
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn error_json(code: i64, message: str) -> Json {
+    let e = Json.object()
+    e.set("code", int(code))
+    e.set("message", text(message))
+    e
+}
+
+priv fn is_new_version(call: Json) -> bool { call.get("jsonrpc") == Json.Text("2.0") }
+
+/// Wraps a result or an error in the way that the version of the call wants.
+priv fn answer(call: Json, move result: Json, move error: Json) -> Json {
+    let out = Json.object()
+    if is_new_version(call) {
+        out.set("jsonrpc", text("2.0"))
+        if error.is_null() { out.set("result", result) } else { out.set("error", error) }
+    } else {
+        out.set("result", result)
+        out.set("error", error)
+    }
+    if !has_no_id(call) { out.set("id", call.get("id")) }
+    out
+}
+
+priv fn status_of(code: i64) -> u32 {
+    match code {
+        INVALID_REQUEST => 400,
+        METHOD_NOT_FOUND => 404,
+        _ => 500,
+    }
+}
+
+/// What's wrong with the shape of a call, if anything.
+priv fn check_call(call: Json) -> Option<str> {
+    if call is .Object(_) {} else { return .Some("Invalid Request object") }
+    match call.get("jsonrpc") {
+        .Null => {}
+        .Text(v) => { if v != "1.0" && v != "2.0" { return .Some("JSON-RPC version not supported") } }
+        _ => return .Some("jsonrpc field must be a string"),
+    }
+    match call.get("method") {
+        .Null => return .Some("Missing method"),
+        .Text(_) => {}
+        _ => return .Some("Method must be a string"),
+    }
+    match call.get("params") {
+        .Null | .List(_) | .Object(_) => .None,
+        _ => .Some("Params must be an array or object"),
+    }
+}
+
+/// A call of the new version without an id doesn't want an answer.
+priv fn is_notification(call: Json) -> bool {
+    is_new_version(call) && has_no_id(call)
+}
+
+priv fn has_no_id(call: Json) -> bool {
+    let .Object(fields) = call else { return false }
+    for f in fields { if f.name == "id" { return false } }
+    true
+}
+
+priv fn Client.reply(mut c: Client, status: u32, body: str) {
+    let kind = if status == 204 { "" } else if status == 401 || status == 405 || status == 413 || status == 503 { "text/plain" } else { "application/json" }
+    write_response(mut c.output, status, kind, std.bytes.of_str(body), c.keep_open)
+    if !c.keep_open { c.is_closing = true }
+}
+
+priv fn Client.reply_error(mut c: Client, status: u32, code: i64, message: str) {
+    c.reply(status, "${answer(.Null, .Null, error_json(code, message)).to_text()}\n")
+}
+
+/// Takes the next request and gets its calls ready.
+priv fn take_request(mut c: Client, users: [User], arrival: Arrival) -> bool {
+    let next = try next_request(mut c.input)
+    let request: Request = match move next {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return false,
+        .Err(why) => {
+            c.keep_open = false
+            c.reply(if why == .TooLarge { 413 } else { 400 }, "")
+            return false
+        }
+    }
+    c.last_used = arrival.ms
+    c.keep_open = request.keep_open
+    if request.path != "/" {
+        c.reply(404, "")
+        return true
+    }
+    if request.method != "POST" {
+        c.reply(405, "JSONRPC server handles only POST requests")
+        return true
+    }
+    if !is_allowed(users, request.authorization) {
+        c.keep_open = false
+        c.reply(401, "")
+        return true
+    }
+    let .Ok(parsed) = try Json.parse(request.body) else {
+        c.reply_error(500, PARSE_ERROR, "Parse error")
+        return true
+    }
+    let is_batch = false
+    let calls: Vec<Json> = match move parsed {
+        .List(items) => {
+            is_batch = true
+            items
+        }
+        .Object(fields) => [.Object(fields)],
+        _ => {
+            c.reply_error(500, PARSE_ERROR, "Top-level object parse error")
+            return true
+        }
+    }
+    calls.reverse()
+    c.work = .Some(Work { is_empty: calls.is_empty(), calls, is_batch, answers: [], status: 200, arrival })
+    true
+}
+
+/// Answers as many calls as it can.
+priv fn run_work(
+    mut w: Work,
+    mut v: Service,
+    mut n: p2p.Node,
+    mut s: p2p.Server,
+    warmup: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets } fails { chain.ChainError } {
+    // The next call is at the end.
+    while !w.calls.is_empty() {
+        let call: Json = w.calls[w.calls.len() - 1].clone()
+        let done: Result<Json, Problem> = if check_call(call) is .Some(why) {
+            .Err(problem(INVALID_REQUEST, why))
+        } else if warmup is .Some(why) {
+            .Err(problem(-28, why.clone()))
+        } else {
+            let .Text(name) = call.get("method") else { return true }
+            try v.call(mut n, mut s, name, call.get("params"), w.arrival)
+        }
+        match move done {
+            .Ok(result) => { if !is_notification(call) { w.answers.push(answer(call, result, .Null)) } }
+            .Err(.Rpc { code, message }) => {
+                if !is_notification(call) { w.answers.push(answer(call, .Null, error_json(code, message))) }
+                if !is_new_version(call) || code == INVALID_REQUEST { w.status = status_of(code) }
+            }
+            .Err(.Chain(e)) => fail e,
+            .Err(.Wait) => {
+                // Nobody will be here to answer later.
+                if !v.is_stopping { return false }
+                w.answers.push(answer(call, .Null, error_json(NOT_CONNECTED, "Shutting down")))
+            }
+        }
+        let _ = try w.calls.pop()
+    }
+    true
+}
+
+/// Reads requests, answers them and sends the answers. Call it after each step of the p2p server.
+pub fn Server.step(mut r: Server, mut v: Service, mut n: p2p.Node, mut s: p2p.Server) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets
+} fails { chain.ChainError } {
+    let now = real_ms()
+    for k in 0..r.listeners.len() {
+        let fd = r.listeners[k]
+        r.accept_all(mut s, fd, now)
+    }
+    v.waiting = []
+    for c in r.clients {
+        let .Some(w) = c.work else { continue }
+        if w.calls.is_empty() { continue }
+        if w.calls[w.calls.len() - 1].get("method") is .Text(name) { v.waiting.push((name.clone(), w.arrival.ms)) }
+    }
+    for k in 0..r.clients.len() {
+        r.clients[k].read()
+        while !r.clients[k].is_dead && !r.clients[k].is_closing {
+            if r.clients[k].work is .None {
+                let arrival = Arrival { ms: real_ms(), tip: n.chain.tip_hash(), changes: n.pool.changes }
+                if !take_request(mut r.clients[k], r.users, arrival) { break }
+            }
+            let taken = std.mem.replace(mut r.clients[k].work, Option<Work>.None)
+            let .Some(w) = move taken else { continue }
+            if !run_work(mut w, mut v, mut n, mut s, r.warmup)? {
+                let others: u64 = 0
+                for c in r.clients { if c.work is .Some(_) { others += 1 } }
+                if others >= r.queue {
+                    r.clients[k].reply(503, "Work queue depth exceeded")
+                    continue
+                }
+                r.clients[k].work = .Some(w)
+                break
+            }
+            if w.answers.is_empty() && !w.is_batch {
+                r.clients[k].reply(204, "")
+            } else if !w.is_batch {
+                r.clients[k].reply(w.status, "${w.answers[0].to_text()}\n")
+            } else if w.answers.is_empty() && !w.is_empty {
+                r.clients[k].reply(204, "")
+            } else {
+                r.clients[k].reply(200, "${Json.List(w.answers.clone()).to_text()}\n")
+            }
+        }
+        r.clients[k].write()
+        if r.clients[k].is_closing && r.clients[k].output.is_empty() { r.clients[k].is_dead = true }
+        if r.clients[k].work is .None && r.clients[k].output.is_empty() && now - r.clients[k].last_used > r.idle_ms { r.clients[k].is_dead = true }
+        let wants_write = !r.clients[k].output.is_empty()
+        if !r.clients[k].is_dead && wants_write != r.clients[k].wants_write {
+            let _ = try s.rewatch(r.clients[k].fd, wants_write)
+            r.clients[k].wants_write = wants_write
+        }
+    }
+    let k = r.clients.len()
+    while k > 0 {
+        k -= 1
+        if !r.clients[k].is_dead { continue }
+        s.unwatch(r.clients[k].fd)
+        close_raw(r.clients[k].fd)
+        let _ = try r.clients.remove(k)
+    }
+}

@@ -1,0 +1,20 @@
+namespace mining
+
+test "a chain accepts the blocks made from its templates, before and after SegWit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, secp.Native } {
+        let params = bitcoin.Params.of(.Regtest)
+        params.segwit_height = 3
+        let pool = mempool.Pool.new(1_000_000)?
+        let c = chain.Chain.open("/node", params.clone(), chain.Options {})?
+        let now: i64 = 1_700_000_000
+        for height in 1..6u32 {
+            let t = new_template(c, pool, true, [0x51], Options {}, now + height.to_i64())
+            assert (t.block.commitment_output() is .Some(_)) == (height >= 3)
+            let tries: u64 = 1000
+            assert solve(mut t.block, params, mut tries)
+            assert (try c.submit_block(t.block, now)).is_ok()
+            assert c.height() == height
+        }
+        c.close()?
+    }
+}

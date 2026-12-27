@@ -69,6 +69,7 @@ priv fn on_compact(
     c: CompactBlock,
     now: Now,
 ) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    if !n.peers[i].gives_compact { return }
     let .Some(parent) = n.chain.index.find(c.header.prev_block) else {
         if !n.is_syncing { let _ = ask_headers_after(mut n, i, n.best_header, now) }
         return
@@ -80,7 +81,8 @@ priv fn on_compact(
     let at = match try n.chain.submit_header(c.header, now.wall) {
         .Ok(at) => at,
         .Err(.Invalid(why)) => {
-            if why != chain.Invalid.Rule(.TimeTooNew) { punish(mut n, i, "invalid header: ${why.reason()}", now) }
+            // It may have sent the block before checking it.
+            if why != chain.Invalid.Rule(.TimeTooNew) && why != chain.Invalid.KnownInvalid { punish(mut n, i, "invalid header: ${why.reason()}", now) }
             return
         }
         .Err(e) => fail e,
@@ -108,6 +110,8 @@ priv fn on_compact(
         if holders > 0 && !n.fast_peers.contains(n.peers[i].id) { return }
         if holders == MAX_SAME_BLOCK - 1 && n.peers[i].kind == Kind.Inbound { return }
     }
+    // Only the ones that we chose send them without asking.
+    if !requested && !n.fast_peers.contains(n.peers[i].id) { return }
     let made = try Partial.new(c, at, n.pool, n.extra)
     if made is .Err(e) {
         if e == PartialError.Bad { punish(mut n, i, "impossible compact block", now) } else { ask_whole(mut n, i, at, now) }
@@ -134,7 +138,10 @@ priv fn finish_partial(
     match try p.fill(given) {
         .Ok(block) => take_block(mut n, i, block, true, now)?,
         .Err(.Bad) => punish(mut n, i, "wrong transactions for a compact block", now),
-        .Err(.Unlucky) => ask_whole(mut n, i, p.at, now),
+        .Err(.Unlucky) => {
+            ask_whole(mut n, i, p.at, now)
+            n.peers[i].asked_whole = .Some(p.at)
+        }
     }
 }
 
@@ -146,6 +153,10 @@ priv fn on_block_txs(
     now: Now,
 ) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let .Some(at) = n.chain.index.find(hash) else { return }
+    if n.peers[i].asked_whole == .Some(at) {
+        punish(mut n, i, "sent the transactions of a compact block again", now)
+        return
+    }
     let .Some(p) = std.mem.replace(mut n.peers[i].partial, .None) else { return }
     if p.at != at {
         n.peers[i].partial = .Some(p)
@@ -161,6 +172,10 @@ priv fn on_get_block_txs(
     places: [u64],
     now: Now,
 ) needs { std.sys.Fs } fails { chain.ChainError } {
+    if places.is_empty() {
+        punish(mut n, i, "asked for no transactions of a block", now)
+        return
+    }
     let .Some(at) = n.chain.index.find(hash) else { return }
     if n.chain.index.entries[at.to_u64()].data is .None { return }
     if height_of(n, at) + MAX_BLOCK_TXS_DEPTH < n.chain.height() {

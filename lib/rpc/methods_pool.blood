@@ -1,0 +1,600 @@
+namespace rpc
+
+priv fn find_in_pool(n: p2p.Node, txid: bitcoin.Hash256) -> u32 fails { Problem } {
+    n.pool.find(txid) ?? fail problem(BAD_ADDRESS_OR_KEY, "Transaction not in mempool")
+}
+
+/// The chunk that a transaction is in.
+priv fn chunk_of(n: p2p.Node, id: u32) -> mempool.Chunk {
+    let cluster = n.pool.cluster_of(id)
+    let place: u64 = 0
+    while cluster.order[place] != id { place += 1 }
+    let k: u64 = 0
+    let end = cluster.chunks[0].count
+    while place >= end {
+        k += 1
+        end += cluster.chunks[k].count
+    }
+    cluster.chunks[k]
+}
+
+/// How many transactions there are, their size and what they count as paying.
+priv fn totals_of(n: p2p.Node, ids: [u32]) -> (u64, i64, i64) {
+    let size: i64 = 0
+    let fees: i64 = 0
+    for id in ids {
+        size += n.pool.entry(id).vsize()
+        fees += n.pool.entry(id).modified_fee
+    }
+    (ids.len(), size, fees)
+}
+
+/// Whether a transaction or one that it comes from says that it can be replaced (BIP125).
+priv fn says_replaceable(n: p2p.Node, id: u32) -> bool {
+    for other in n.pool.ancestors([id]) {
+        for input in n.pool.entry(other).tx.inputs { if input.sequence < 0xfffffffe { return true } }
+    }
+    false
+}
+
+priv fn describe_entry(v: Service, n: p2p.Node, id: u32) -> Json {
+    let e = n.pool.entry(id)
+    let before = totals_of(n, n.pool.ancestors([id]))
+    let after = totals_of(n, n.pool.descendants([id]))
+    let chunk = chunk_of(n, id)
+    let out = Json.object()
+    out.set("vsize_adjusted", int(e.vsize()))
+    out.set("vsize", int(e.vsize()))
+    out.set("vsize_bip141", uint_of((e.tx.weight() + 3) / 4))
+    out.set("weight", uint_of(e.tx.weight()))
+    out.set("time", int(e.time))
+    out.set("height", uint_of(e.height.to_u64()))
+    out.set("descendantcount", uint_of(after.0))
+    out.set("descendantsize", int(after.1))
+    out.set("ancestorcount", uint_of(before.0))
+    out.set("ancestorsize", int(before.1))
+    out.set("wtxid", hash_text(e.wtxid))
+    out.set("chunkweight", int(chunk.rate.size))
+    let fees = Json.object()
+    fees.set("base", amount(e.fee))
+    fees.set("modified", amount(e.modified_fee))
+    fees.set("ancestor", amount(before.2))
+    fees.set("descendant", amount(after.2))
+    fees.set("chunk", amount(chunk.rate.fee))
+    out.set("fees", fees)
+    let parents: Vec<str> = ["${n.pool.entry(p).txid}" for p in e.parents]
+    parents.sort()
+    out.set("depends", .List([text(p) for p in parents]))
+    out.set("spentby", .List([hash_text(n.pool.entry(c).txid) for c in e.children]))
+    out.set("unbroadcast", flag(n.unsent.contains(e.txid)))
+    if v.options.deprecated.contains("bip125") { out.set("bip125-replaceable", flag(says_replaceable(n, id))) }
+    out
+}
+
+priv fn getmempoolfamily(v: Service, n: p2p.Node, a: Args, up: bool) -> Json fails { Problem } {
+    let id = find_in_pool(n, a.hash(0, "txid")?)?
+    let verbose = a.flag_or(1, false)?
+    let ids = if up { n.pool.ancestors([id]) } else { n.pool.descendants([id]) }
+    let list: Vec<Json> = []
+    let all = Json.object()
+    for other in ids {
+        if other == id { continue }
+        if verbose { all.set("${n.pool.entry(other).txid}", describe_entry(v, n, other)) } else { list.push(hash_text(n.pool.entry(other).txid)) }
+    }
+    if verbose { all } else { .List(list) }
+}
+
+priv fn getmempoolcluster(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let cluster = n.pool.cluster_of(find_in_pool(n, a.hash(0, "txid")?)?)
+    let weight: i64 = 0
+    let chunks: Vec<Json> = []
+    let at: u64 = 0
+    for chunk in cluster.chunks {
+        weight += chunk.rate.size
+        let txs: Vec<Json> = []
+        for k in at..at + chunk.count { txs.push(hash_text(n.pool.entry(cluster.order[k]).txid)) }
+        at += chunk.count
+        let one = Json.object()
+        one.set("chunkfee", amount(chunk.rate.fee))
+        one.set("chunkweight", int(chunk.rate.size))
+        one.set("txs", .List(txs))
+        chunks.push(one)
+    }
+    let out = Json.object()
+    out.set("clusterweight", int(weight))
+    out.set("txcount", uint_of(cluster.order.len()))
+    out.set("chunks", .List(chunks))
+    out
+}
+
+priv fn importmempool(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    if n.is_syncing { fail problem(STILL_SYNCING, "Can only import the mempool after the block download and sync is done.") }
+    let path = a.text(0)?
+    let given = a.at(1)
+    let options = mempool.LoadOptions { times: false, deltas: false, unsent: false }
+    if !given.get("use_current_time").is_null() { options.times = !as_flag(given.get("use_current_time"))? }
+    if !given.get("apply_fee_delta_priority").is_null() { options.deltas = as_flag(given.get("apply_fee_delta_priority"))? }
+    if !given.get("apply_unbroadcast_set").is_null() { options.unsent = as_flag(given.get("apply_unbroadcast_set"))? }
+    let failed = "Unable to import mempool file, see debug log for details."
+    let bytes = std.sys.Fs.read(path) catch { _ => fail problem(MISC_ERROR, failed.clone()) }
+    n.pool.load(mut n.chain, bytes, now.wall, options, mut n.unsent) catch {
+        mempool.LoadError.Chain(e) => fail .Chain(e),
+        e => {
+            n.events.push("can't import $path: $e")
+            fail problem(MISC_ERROR, failed.clone())
+        }
+    }
+    Json.object()
+}
+
+/// How much weight there is up to each chunk, the best first, and what it pays.
+priv fn getmempoolfeeratediagram(n: p2p.Node) -> Json {
+    let rates: Vec<mempool.Rate> = []
+    let seen: Set<u32> = Set.new()
+    for id in n.pool.ids() {
+        if !seen.insert(n.pool.entry(id).cluster) { continue }
+        for chunk in n.pool.cluster_of(id).chunks { rates.push(chunk.rate) }
+    }
+    rates.sort_by { a, b => b.compare(a) }
+    let sum = mempool.Rate.ZERO
+    let points: Vec<Json> = []
+    for k in 0..rates.len() + 1 {
+        if k > 0 { sum = sum.plus(rates[k - 1]) }
+        let point = Json.object()
+        point.set("weight", int(sum.size))
+        point.set("fee", amount(sum.fee))
+        points.push(point)
+    }
+    .List(points)
+}
+
+priv fn getmempoolinfo(v: Service, mut n: p2p.Node, now: p2p.Now) -> Json {
+    let policy = n.pool.policy
+    let out = Json.object()
+    out.set("loaded", flag(v.is_loaded))
+    out.set("size", uint_of(n.pool.len()))
+    out.set("bytes", int(n.pool.total_vsize))
+    out.set("usage", uint_of(n.pool.memory()))
+    out.set("total_fee", amount(n.pool.total_fee))
+    out.set("maxmempool", uint_of(n.pool.max_memory))
+    out.set("mempoolminfee", amount(std.num.max(n.pool.floor(now.wall), policy.min_relay_rate)))
+    out.set("minrelaytxfee", amount(policy.min_relay_rate))
+    out.set("incrementalrelayfee", amount(policy.incremental_rate))
+    out.set("unbroadcastcount", uint_of(n.unsent.len()))
+    out.set("permitbaremultisig", flag(policy.bare_multisig))
+    out.set("maxdatacarriersize", uint_of(policy.max_data))
+    out.set("limitclustercount", uint_of(policy.max_cluster))
+    out.set("limitclustersize", int(policy.max_cluster_weight / 4))
+    out.set("optimal", flag(true))
+    if v.options.deprecated.contains("fullrbf") { out.set("fullrbf", flag(true)) }
+    out
+}
+
+/// The transactions in the pool, the best ones first. The ones before each are what it spends.
+priv fn best_first(n: p2p.Node) -> Vec<u32> {
+    let rows: Vec<(mempool.Rate, u32, u64, u32)> = []
+    let seen: Set<u32> = Set.new()
+    for id in n.pool.ids() {
+        if !seen.insert(n.pool.entry(id).cluster) { continue }
+        let cluster = n.pool.cluster_of(id)
+        let at: u64 = 0
+        for chunk in cluster.chunks {
+            for k in at..at + chunk.count { rows.push((chunk.rate, cluster.order[0], k, cluster.order[k])) }
+            at += chunk.count
+        }
+    }
+    rows.sort_by { a, b =>
+        let by_rate = b.0.compare(a.0)
+        if by_rate != .Equal { by_rate } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    [r.3 for r in rows]
+}
+
+priv fn getrawmempool(v: Service, n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let verbose = a.flag_or(0, false)?
+    let with_sequence = a.flag_or(1, false)?
+    if verbose {
+        if with_sequence { fail problem(BAD_PARAMETER, "Verbose results cannot contain mempool sequence values.") }
+        let all = Json.object()
+        for id in best_first(n) { all.set("${n.pool.entry(id).txid}", describe_entry(v, n, id)) }
+        return all
+    }
+    let list: Json = .List([hash_text(n.pool.entry(id).txid) for id in best_first(n)])
+    if !with_sequence { return list }
+    let out = Json.object()
+    out.set("txids", list)
+    out.set("mempool_sequence", uint_of(n.pool.changes + 1))
+    out
+}
+
+/// Fails if an object has a field that isn't in `known`, or one with another type.
+priv fn check_fields(o: Json, known: [(str, str)], needed: bool) fails { Problem } {
+    let .Object(fields) = o else { fail wrong_type(o, "object") }
+    for pair in known {
+        let value = o.get(pair.0)
+        if value.is_null() {
+            if needed { fail problem(TYPE_ERROR, "Missing ${pair.0}") }
+            continue
+        }
+        if value.type_name() != pair.1 {
+            fail problem(TYPE_ERROR, "JSON value of type ${value.type_name()} for field ${pair.0} is not of expected type ${pair.1}")
+        }
+    }
+    for f in fields {
+        let found = false
+        for pair in known { if pair.0 == f.name { found = true } }
+        if !found { fail problem(TYPE_ERROR, "Unexpected key ${f.name}") }
+    }
+}
+
+priv fn gettxspendingprevout(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let items = as_list(a.at(0))?
+    if items.is_empty() { fail problem(BAD_PARAMETER, "Invalid parameter, outputs are missing") }
+    let options = if a.has(1) { a.at(1) } else { Json.object() }
+    check_fields(options, [("mempool_only", "bool"), ("return_spending_tx", "bool")], false)?
+    let pool_only = options.get("mempool_only") != Json.Bool(false)
+    let with_tx = options.get("return_spending_tx") == Json.Bool(true)
+    let out: Vec<Json> = []
+    for item in items {
+        check_fields(item, [("txid", "string"), ("vout", "number")], true)?
+        let txid = as_hash(item.get("txid"), "txid")?
+        let index = as_i32(item.get("vout"))?
+        if index < 0 { fail problem(BAD_PARAMETER, "Invalid parameter, vout cannot be negative") }
+        let one = item.clone()
+        if n.pool.spender(bitcoin.OutPoint { txid, index: index.to_u32() }) is .Some(id) {
+            one.set("spendingtxid", hash_text(n.pool.entry(id).txid))
+            if with_tx { one.set("spendingtx", hex_text(n.pool.entry(id).tx.encode(.Include))) }
+        } else if !pool_only {
+            fail problem(MISC_ERROR, "Mempool lacks a relevant spend, and txospenderindex is unavailable.")
+        }
+        out.push(one)
+    }
+    .List(out)
+}
+
+priv fn getorphantxs(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let verbosity = a.verbosity(0, 0, false)?
+    if verbosity < 0 || verbosity > 2 { fail problem(BAD_PARAMETER, "Invalid verbosity value $verbosity") }
+    let list: Vec<Json> = []
+    for wtxid in n.downloads.orphan_ids() {
+        let .Some(tx) = n.downloads.orphan(wtxid) else { continue }
+        if verbosity == 0 {
+            list.push(hash_text(tx.txid()))
+            continue
+        }
+        let one = Json.object()
+        one.set("txid", hash_text(tx.txid()))
+        one.set("wtxid", hash_text(wtxid))
+        one.set("bytes", uint_of(tx.size(.Include)))
+        one.set("vsize", uint_of((tx.weight() + 3) / 4))
+        one.set("weight", uint_of(tx.weight()))
+        one.set("from", .List([uint_of(p) for p in n.downloads.orphan_peers(wtxid)]))
+        if verbosity == 2 { one.set("hex", hex_text(tx.encode(.Include))) }
+        list.push(one)
+    }
+    .List(list)
+}
+
+/// Whether an output burns more than `max`.
+priv fn burns_over(tx: bitcoin.Tx, max: i64) -> bool {
+    for output in tx.outputs {
+        if output.value > max && (chain.is_unspendable(output.script_pubkey) || !has_known_ops(output.script_pubkey)) { return true }
+    }
+    false
+}
+
+priv fn has_known_ops(s: [u8]) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let .Some(ins) = script.next_instruction(s, mut at) else { return false }
+        if ins.op > script.OP_CHECKSIGADD || ins.end - ins.start > script.MAX_ITEM_SIZE { return false }
+    }
+    true
+}
+
+priv const BURN_PROBLEM: str = "Unspendable output exceeds maximum configured by user (maxburnamount)"
+
+priv fn sendrawtransaction(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let max_burn: i64 = if a.has(2) { as_amount(a.at(2))? } else { 0 }
+    let tx = read_tx(a.text(0)?) ?? fail problem(BAD_ENCODING, "TX decode failed. Make sure the tx has at least one input.")
+    if burns_over(tx, max_burn) { fail problem(VERIFY_ERROR, BURN_PROBLEM.clone()) }
+    let max_rate = a.fee_rate(1)?
+    let max_fee = mempool.fee_at(max_rate, ((tx.weight() + 3) / 4).to_i64())
+    let txid = tx.txid()
+    for k in 0..tx.outputs.len() {
+        if chain_coin(mut n, bitcoin.OutPoint { txid, index: k.to_u32() })? is .Some(_) {
+            fail problem(ALREADY_IN_CHAIN, "Transaction outputs already in utxo set")
+        }
+    }
+    let is_new = n.pool.find(txid) is .None
+    if is_new {
+        if max_fee > 0 {
+            let tried = try mempool.test_accept(mut n.pool, mut n.chain, tx, now.wall)
+            let fine = accepted_or_fail(tried)?
+            if fine.fee > max_fee { fail problem(VERIFY_ERROR, "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)") }
+        }
+        let done = try n.submit_tx(tx, now)
+        let _ = accepted_or_fail(done)?
+    }
+    n.broadcast(txid, is_new)
+    hash_text(txid)
+}
+
+priv fn accepted_or_fail(r: Result<mempool.Accepted, mempool.AcceptError>) -> mempool.Accepted fails { Problem } {
+    match r {
+        .Ok(a) => a,
+        .Err(.Chain(e)) => fail .Chain(e),
+        .Err(.Refused(why)) => {
+            if why.kind == .MissingInputs { fail problem(VERIFY_ERROR, why.reason.clone()) }
+            fail problem(REJECTED, why.explain())
+        }
+    }
+}
+
+priv const MAX_PACKAGE: u64 = 25
+
+priv fn read_package(a: Args) -> Vec<bitcoin.Tx> fails { Problem } {
+    let items = as_list(a.at(0))?
+    if items.is_empty() || items.len() > MAX_PACKAGE { fail problem(BAD_PARAMETER, "Array must contain between 1 and 25 transactions.") }
+    let txs: Vec<bitcoin.Tx> = []
+    for item in items {
+        let digits = as_text(item)?
+        txs.push(read_tx(digits) ?? fail problem(BAD_ENCODING, "TX decode failed: $digits Make sure the tx has at least one input."))
+    }
+    txs
+}
+
+/// What an accepted transaction pays. `with` are the ones that it was judged with.
+priv fn describe_fees(done: mempool.Accepted, with: [Json]) -> Json {
+    let fees = Json.object()
+    fees.set("base", amount(done.fee))
+    fees.set("effective-feerate", amount(done.effective.per_thousand()))
+    fees.set("effective-includes", .List([w.clone() for w in with]))
+    fees
+}
+
+priv fn testmempoolaccept(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let items = as_list(a.at(0))?
+    if items.is_empty() || items.len() > MAX_PACKAGE { fail problem(BAD_PARAMETER, "Array must contain between 1 and 25 transactions.") }
+    let max_rate = a.fee_rate(1)?
+    let txs = read_package(a)?
+    let outcomes: Vec<mempool.Outcome> = []
+    let whole: Option<str> = .None
+    if txs.len() == 1 {
+        match try mempool.test_accept(mut n.pool, mut n.chain, txs[0], now.wall) {
+            .Ok(done) => outcomes.push(.Accepted(done)),
+            .Err(.Refused(why)) => outcomes.push(.Refused(why.clone())),
+            .Err(.Chain(e)) => fail .Chain(e),
+        }
+    } else {
+        let result = mempool.test_accept_many(mut n.pool, mut n.chain, txs, now.wall) catch { e => fail .Chain(e) }
+        if result.reason is .Some(why) { if why != "transaction failed" { whole = .Some(package_message(result)) } }
+        outcomes = result.outcomes.clone()
+    }
+    let out: Vec<Json> = []
+    let stop = false
+    for k in 0..txs.len() {
+        let one = Json.object()
+        one.set("txid", hash_text(txs[k].txid()))
+        one.set("wtxid", hash_text(txs[k].wtxid()))
+        if whole is .Some(why) { one.set("package-error", text(why)) }
+        if !stop {
+            match outcomes[k] {
+                .Accepted(done) => {
+                    let max_fee = mempool.fee_at(max_rate, done.vsize)
+                    if max_fee > 0 && done.fee > max_fee {
+                        one.set("allowed", flag(false))
+                        one.set("reject-reason", text("max-fee-exceeded"))
+                        stop = true
+                    } else {
+                        one.set("allowed", flag(true))
+                        one.set("vsize_adjusted", int(done.vsize))
+                        one.set("vsize", int(done.vsize))
+                        one.set("vsize_bip141", uint_of((txs[k].weight() + 3) / 4))
+                        one.set("fees", describe_fees(done, [hash_text(done.wtxid)]))
+                    }
+                }
+                .Refused(why) => {
+                    one.set("allowed", flag(false))
+                    if why.kind == .MissingInputs {
+                        one.set("reject-reason", text("missing-inputs"))
+                    } else {
+                        one.set("reject-reason", text(why.reason))
+                        one.set("reject-details", text(why.explain()))
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(one)
+    }
+    .List(out)
+}
+
+priv fn package_message(r: mempool.PackageResult) -> str {
+    let reason = r.reason ?? "success"
+    if r.detail.is_empty() { reason.clone() } else { "$reason, ${r.detail}" }
+}
+
+/// Whether the last one spends every other, and those don't spend each other.
+priv fn is_tree(txs: [bitcoin.Tx]) -> bool {
+    let last = txs.len() - 1
+    let ids = [tx.txid() for tx in txs]
+    for i in 0..last {
+        let spent = false
+        for input in txs[last].inputs { if input.prevout.txid == ids[i] { spent = true } }
+        if !spent { return false }
+        for input in txs[i].inputs { if ids.contains(input.prevout.txid) { return false } }
+    }
+    true
+}
+
+priv fn submitpackage(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let items = as_list(a.at(0))?
+    if items.is_empty() || items.len() > MAX_PACKAGE { fail problem(BAD_PARAMETER, "Array must contain between 1 and 25 transactions.") }
+    let max_rate = a.fee_rate(1)?
+    let max_burn: i64 = if a.has(2) { as_amount(a.at(2))? } else { 0 }
+    let txs = read_package(a)?
+    for tx in txs { if burns_over(tx, max_burn) { fail problem(VERIFY_ERROR, BURN_PROBLEM.clone()) } }
+    if txs.len() > 1 && !is_tree(txs) {
+        fail problem(VERIFY_ERROR, "package topology disallowed. not child-with-parents or parents depend on each other.")
+    }
+    let sent = n.submit_package(txs, max_rate, now) catch { e => fail .Chain(e) }
+    let result: mempool.PackageResult = sent.result
+    for tx in txs { n.broadcast(tx.txid(), false) }
+    let together: Vec<Json> = [hash_text(txs[k].wtxid()) for k in result.together]
+    let list = Json.object()
+    for k in 0..txs.len() {
+        let one = Json.object()
+        let wtxid = hash_text(txs[k].wtxid())
+        one.set("txid", hash_text(txs[k].txid()))
+        let size = uint_of((txs[k].weight() + 3) / 4)
+        match result.outcomes[k] {
+            .Accepted(done) => {
+                one.set("vsize_adjusted", int(done.vsize))
+                one.set("vsize", int(done.vsize))
+                one.set("vsize_bip141", size)
+                one.set("fees", if result.together.contains(k) { describe_fees(done, together) } else { describe_fees(done, [wtxid.clone()]) })
+            }
+            .Known => {
+                if n.pool.find(txs[k].txid()) is .Some(id) {
+                    one.set("vsize_adjusted", int(n.pool.entry(id).vsize()))
+                    one.set("vsize", int(n.pool.entry(id).vsize()))
+                    one.set("vsize_bip141", size)
+                    let fees = Json.object()
+                    fees.set("base", amount(n.pool.entry(id).fee))
+                    one.set("fees", fees)
+                }
+            }
+            .OtherWitness(other) => one.set("other-wtxid", hash_text(other)),
+            .Refused(why) => one.set("error", text(why.explain())),
+            .Unfinished => one.set("error", text("package-not-validated")),
+        }
+        list.set("${txs[k].wtxid()}", one)
+    }
+    let out = Json.object()
+    out.set("package_msg", text(package_message(result)))
+    out.set("tx-results", list)
+    let replaced: Vec<str> = ["$id" for id in sent.replaced]
+    replaced.sort()
+    out.set("replaced-transactions", .List([text(r) for r in replaced]))
+    out
+}
+
+/// The fees that the next block would have at half and at three quarters of its weight, as satoshis per 1000
+/// virtual bytes.
+priv fn pool_rates(v: Service, mut n: p2p.Node, now: p2p.Now) -> (i64, i64) {
+    let floor = std.num.max(n.pool.policy.min_relay_rate, n.pool.floor(now.wall))
+    let half: Option<i64> = .None
+    let most: Option<i64> = .None
+    let weight: i64 = 0
+    for rate in mining.template_rates(n.chain, n.pool, v.options.mining) {
+        weight += rate.size * 4
+        if weight >= 2_000_000 && half is .None { half = .Some(rate.per_thousand()) }
+        if weight >= 3_000_000 && most is .None { most = .Some(rate.per_thousand()) }
+    }
+    (half ?? floor, most ?? floor)
+}
+
+/// Why the pool can't tell what fees are needed, if the last blocks had other transactions.
+priv fn pool_health(v: Service, n: p2p.Node) -> Option<str> {
+    if !v.is_loaded { return .Some("mempool_policy: Mempool not loaded yet, no fee rate estimate available") }
+    if n.block_stats.len() < 6 { return .Some("mempool_policy: Not enough recent block data for fee rate estimation") }
+    let total: u64 = 0
+    let known: u64 = 0
+    for b in n.block_stats {
+        total += b.weight
+        known += b.known_weight
+    }
+    if total >= 4_000_000 && known * 4 < total * 3 { return .Some("mempool_policy: Mempool is unreliable for fee rate estimation") }
+    .None
+}
+
+priv const MAX_TARGET: i64 = 1008
+
+priv fn conf_target(j: Json) -> u64 fails { Problem } {
+    let target = as_i32(j)?
+    if target < 1 || target > MAX_TARGET { fail problem(BAD_PARAMETER, "Invalid conf_target, must be between 1 and $MAX_TARGET") }
+    target.to_u64()
+}
+
+priv fn estimatesmartfee(v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    let target = conf_target(a.at(0))?
+    let mode = if a.has(1) { std.text.ascii_lower_str(a.text(1)?) } else { "economical" }
+    if mode != "unset" && mode != "economical" && mode != "conservative" {
+        fail problem(BAD_PARAMETER, "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\"")
+    }
+    let options = if a.has(2) { a.at(2) } else { Json.object() }
+    check_fields(options, [("fee_rate_estimator", "string"), ("verbosity", "number")], false)?
+    let which = if options.get("fee_rate_estimator") is .Text(s) { s.clone() } else { "auto" }
+    if which != "auto" && which != "block_policy" && which != "mempool_policy" {
+        fail problem(BAD_PARAMETER, "Invalid fee_rate_estimator parameter, must be one of: \"auto\", \"block_policy\", \"mempool_policy\"")
+    }
+    let verbosity: i64 = if options.get("verbosity") is .Number(_) { as_i32(options.get("verbosity"))? } else { 1 }
+    let conservative = mode == "conservative"
+    let rate: Option<i64> = .None
+    let blocks = target
+    let why = "Insufficient data or no feerate found"
+    let used = which.clone()
+    if which != "mempool_policy" {
+        if n.fees.estimate(target, conservative) is .Some(e) {
+            rate = .Some(e.rate)
+            blocks = e.target
+            used = "block_policy"
+        } else {
+            blocks = std.num.max(2, target)
+        }
+    }
+    if which == "mempool_policy" || (which == "auto" && rate is .Some(_)) {
+        if pool_health(v, n) is .Some(reason) {
+            if which == "mempool_policy" { why = reason.clone() }
+        } else {
+            let both = pool_rates(v, mut n, now)
+            let ours = if conservative { both.0 } else { both.1 }
+            if ours < (rate ?? 0x7fffffffffffffff) {
+                rate = .Some(ours)
+                blocks = 2
+                used = "mempool_policy"
+            }
+        }
+        if which == "mempool_policy" { blocks = 2 }
+    }
+    let out = Json.object()
+    if rate is .Some(r) {
+        let least = std.num.max(n.pool.floor(now.wall), n.pool.policy.min_relay_rate)
+        out.set("feerate", amount(std.num.max(r, least)))
+        if which == "auto" { out.set("estimator", text(used)) }
+    } else {
+        out.set("errors", .List([text(why)]))
+    }
+    out.set("blocks", uint_of(blocks))
+    if verbosity >= 2 {
+        let list: Vec<Json> = []
+        for k in 0..n.block_stats.len() {
+            let b = n.block_stats[n.block_stats.len() - 1 - k]
+            let one = Json.object()
+            one.set("block_height", uint_of(b.height.to_u64()))
+            one.set("block_weight", uint_of(b.weight))
+            one.set("mempool_txs_weight", uint_of(b.known_weight))
+            list.push(one)
+        }
+        out.set("mempool_health_statistics", .List(list))
+    }
+    out
+}
+
+/// Only the rate for each horizon: the buckets behind it aren't shown.
+priv fn estimaterawfee(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let target = conf_target(a.at(0))?
+    let threshold = if a.has(1) { as_real(a.at(1))? } else { 0.95 }
+    if threshold < 0.0 || threshold > 1.0 { fail problem(BAD_PARAMETER, "Invalid threshold") }
+    let out = Json.object()
+    for row in [("short", mempool.Horizon.Short, 12u64), ("medium", mempool.Horizon.Medium, 48u64), ("long", mempool.Horizon.Long, 1008u64)] {
+        if target > row.2 { continue }
+        let rate = n.fees.raw(target, threshold, row.1)
+        let one = Json.object()
+        if rate > 0 { one.set("feerate", amount(rate)) } else { one.set("errors", .List([text("Insufficient data or no feerate found which meets threshold")])) }
+        out.set(row.0, one)
+    }
+    out
+}

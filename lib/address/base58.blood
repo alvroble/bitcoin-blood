@@ -1,0 +1,81 @@
+namespace address
+
+priv const ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// Bytes in base 58. Each zero at the start is a `1`.
+pub fn base58_encode(bytes: [u8]) -> str {
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    // Digits of the number, lowest first.
+    let digits: Vec<u8> = []
+    for b in bytes {
+        let carry = b.to_u32()
+        for k in 0..digits.len() {
+            carry += digits[k].to_u32() * 256
+            digits[k] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let alphabet = std.bytes.of_str(ALPHABET)
+    let out = std.bytes.Bytes.new()
+    for _ in 0..zeros { out.push_byte(alphabet[0]) }
+    for k in 0..digits.len() { out.push_byte(alphabet[digits[digits.len() - 1 - k].to_u64()]) }
+    text_of(out)
+}
+
+/// The text with these ASCII bytes.
+priv fn text_of(bytes: [u8]) -> str {
+    std.bytes.to_str_ascii(bytes) catch { _ => "" }
+}
+
+pub fn base58_decode(s: str) -> Option<Vec<u8>> {
+    let alphabet = std.bytes.of_str(ALPHABET)
+    let bytes: Vec<u8> = []
+    let zeros: u64 = 0
+    let started = false
+    for c in std.bytes.of_str(s) {
+        let digit: Option<u32> = .None
+        for k in 0..alphabet.len() { if alphabet[k] == c { digit = .Some(k.to_u32()) } }
+        let .Some(carry) = digit else { return .None }
+        if carry == 0 && !started {
+            zeros += 1
+            continue
+        }
+        started = true
+        for k in 0..bytes.len() {
+            carry += bytes[k].to_u32() * 58
+            bytes[k] = (carry % 256).to_u8()
+            carry = carry / 256
+        }
+        while carry > 0 {
+            bytes.push((carry % 256).to_u8())
+            carry = carry / 256
+        }
+    }
+    let out: Vec<u8> = Vec.filled(zeros, 0u8)
+    for k in 0..bytes.len() { out.push(bytes[bytes.len() - 1 - k]) }
+    .Some(out)
+}
+
+/// Base 58 with four bytes at the end that catch typing errors.
+pub fn base58check_encode(bytes: [u8]) -> str {
+    let all = bytes.to_vec()
+    let sum = bitcoin.sha256d(bytes)
+    for k in 0..4u64 { all.push(sum.bytes[k]) }
+    base58_encode(all)
+}
+
+pub fn base58check_decode(s: str) -> Option<Vec<u8>> {
+    // Longer than any address or key.
+    if s.len() > 200 { return .None }
+    let all = base58_decode(s)?
+    if all.len() < 4 { return .None }
+    let body = all[0..all.len() - 4].to_vec()
+    let sum = bitcoin.sha256d(body)
+    for k in 0..4u64 { if all[body.len() + k] != sum.bytes[k] { return .None } }
+    .Some(body)
+}

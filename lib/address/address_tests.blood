@@ -1,0 +1,60 @@
+namespace address
+
+priv fn lines(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows: Vec<Vec<str>> = []
+    for line in std.sys.Fs.read_text("lib/address/testdata/$name")?.lines() { rows.push(line.split("\t")) }
+    rows
+}
+
+priv fn network_of(chain: str) -> bitcoin.Network {
+    match chain {
+        "main" => .Mainnet,
+        "test" => .Testnet3,
+        "testnet4" => .Testnet4,
+        "signet" => .Signet,
+        _ => .Regtest,
+    }
+}
+
+test "Bitcoin Core's valid addresses give their scripts, and the scripts give them back" {
+    provide { std.sys.SystemFs } {
+        let bad: Vec<str> = []
+        let count: u64 = 0
+        for row in lines("addresses.tsv")? {
+            count += 1
+            let network = network_of(row[0])
+            let found = script_of(row[1], network)
+            if found is .Some(script) {
+                if std.enc.hex_str(script) != row[2] { bad.push("${row[1]}: other script") }
+                if address_of(script, network) != .Some(row[1].clone()) { bad.push("${row[1]}: other address") }
+            } else {
+                bad.push("${row[1]}: refused")
+            }
+            if row[3] == "1" { if script_of(std.text.ascii_upper_str(row[1]), network) != found { bad.push("${row[1]}: in capitals") } }
+        }
+        assert bad == []
+        assert count == 54
+    }
+}
+
+test "Bitcoin Core's invalid addresses are refused on every network" {
+    provide { std.sys.SystemFs } {
+        let bad: Vec<str> = []
+        for row in lines("not-addresses.txt")? {
+            for network in [bitcoin.Network.Mainnet, bitcoin.Network.Testnet3, bitcoin.Network.Signet, bitcoin.Network.Regtest] {
+                if script_of(row[0], network) is .Some(_) { bad.push(row[0].clone()) }
+            }
+        }
+        assert bad == []
+    }
+}
+
+test "base58 matches Bitcoin Core's vectors" {
+    provide { std.sys.SystemFs } {
+        for row in lines("base58.tsv")? {
+            let bytes = std.enc.hex_decode_vec(row[0])?
+            assert base58_encode(bytes) == row[1]
+            assert base58_decode(row[1]) == .Some(bytes)
+        }
+    }
+}

@@ -1,0 +1,13 @@
+/// `bitcoin-cli`: gives commands to a running node.
+Package {
+    name: "bitcoin-cli"
+    src: "."
+    entry: "cli.main"
+    caps: [.Fs, .Env, .Stdio, .Net, .Random, .Clock, .Process]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "config", caps: [.Fs] }
+        Dep { name: "p2p", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
+        Dep { name: "rpc", caps: [.Fs, .Net, .Random, .Clock, .Process], allow_ffi: true }
+    ]
+}

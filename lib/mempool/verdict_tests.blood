@@ -165,10 +165,11 @@ priv fn play(
             return ("${bitcoin.sha256d(saved)}", f[1].clone())
         }
         "restart" => {
-            let saved = p.encode()
+            let unsent: Set<bitcoin.Hash256> = Set.new()
+            let saved = p.encode(unsent)
             let again = Pool.new(300_000_000) catch { _ => fail .Io }
-            let entered = again.load(mut c, saved, now) catch { why => return ("$why", "") }
-            return ("$entered ${std.bytes.eq(again.encode(), saved)}\n${show_pool(again)}", "${p.len()} true\n${show_pool(p)}")
+            let entered = again.load(mut c, saved, now, LoadOptions {}, mut unsent) catch { why => return ("$why", "") }
+            return ("$entered ${std.bytes.eq(again.encode(Set.new()), saved)}\n${show_pool(again)}", "${p.len()} true\n${show_pool(p)}")
         }
         "pool" => {
             let lines = show_pool(p)

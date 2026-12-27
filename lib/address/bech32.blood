@@ -1,0 +1,89 @@
+namespace address
+
+priv const CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const BECH32: u32 = 1
+priv const BECH32M: u32 = 0x2bc830a3
+
+priv fn polymod(values: [u8]) -> u32 {
+    let generators: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    let sum: u32 = 1
+    for v in values {
+        let top = sum >> 25
+        sum = ((sum & 0x1ffffff) << 5) ^ v.to_u32()
+        for k in 0..5u64 { if (top >> k.to_u32()) & 1 == 1 { sum = sum ^ generators[k] } }
+    }
+    sum
+}
+
+priv fn expand(prefix: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(prefix) { out.push(c >> 5) }
+    out.push(0)
+    for c in std.bytes.of_str(prefix) { out.push(c & 31) }
+    out
+}
+
+/// Splits bits into groups of another size.
+priv fn regroup(data: [u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    let mask: u32 = (1u32 << to) - 1
+    for v in data {
+        held = ((held << from) | v.to_u32()) & 0xfff
+        bits += from
+        while bits >= to {
+            bits -= to
+            out.push(((held >> bits) & mask).to_u8())
+        }
+    }
+    if pad {
+        if bits > 0 { out.push(((held << (to - bits)) & mask).to_u8()) }
+    } else if bits >= from || (held << (to - bits)) & mask != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// The address of a witness program (BIP173 and BIP350).
+pub fn segwit_encode(prefix: str, version: u8, program: [u8]) -> str {
+    let data: Vec<u8> = [version]
+    for v in regroup(program, 8, 5, true) ?? [] { data.push(v) }
+    let all = expand(prefix)
+    all.append_copy(data)
+    for _ in 0..6u64 { all.push(0) }
+    let sum = polymod(all) ^ (if version == 0 { BECH32 } else { BECH32M })
+    for k in 0..6u32 { data.push(((sum >> (5 * (5 - k))) & 31).to_u8()) }
+    let charset = std.bytes.of_str(CHARSET)
+    let out = std.bytes.of_str("${prefix}1")
+    for v in data { out.push(charset[v.to_u64()]) }
+    text_of(out)
+}
+
+/// The version and the program of an address.
+pub fn segwit_decode(prefix: str, address: str) -> Option<(u8, Vec<u8>)> {
+    if address.len() > 90 { return .None }
+    let lower = std.text.ascii_lower_str(address)
+    // It can't mix both cases.
+    if lower != address && std.text.ascii_upper_str(address) != address { return .None }
+    let start = "${prefix}1"
+    if !lower.starts_with(start) { return .None }
+    let charset = std.bytes.of_str(CHARSET)
+    let raw = std.bytes.of_str(lower)
+    let data: Vec<u8> = []
+    for k in start.len()..raw.len() {
+        let found: Option<u8> = .None
+        for v in 0..32u64 { if charset[v] == raw[k] { found = .Some(v.to_u8()) } }
+        data.push(found?)
+    }
+    if data.len() < 8 { return .None }
+    let all = expand(prefix)
+    all.append_copy(data)
+    let sum = polymod(all)
+    let version = data[0]
+    if version > 16 || sum != (if version == 0 { BECH32 } else { BECH32M }) { return .None }
+    let program = regroup(data[1..data.len() - 6], 5, 8, false)?
+    if program.len() < 2 || program.len() > 40 { return .None }
+    if version == 0 && program.len() != 20 && program.len() != 32 { return .None }
+    .Some((version, program))
+}

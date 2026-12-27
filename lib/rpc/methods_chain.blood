@@ -1,0 +1,594 @@
+namespace rpc
+
+priv fn network_name(network: bitcoin.Network) -> str {
+    match network {
+        .Mainnet => "main",
+        .Testnet3 => "test",
+        .Testnet4 => "testnet4",
+        .Signet => "signet",
+        .Regtest => "regtest",
+    }
+}
+
+priv fn tip_bits(n: p2p.Node) -> u32 { n.chain.index.entries[n.chain.tip().to_u64()].header.bits }
+
+priv fn getblock(n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let hash = a.hash(0, "blockhash")?
+    let verbosity = a.verbosity(1, 1, true)?
+    let at = find_block(n.chain, hash)?
+    let block = read_block(n.chain, at)?
+    if verbosity <= 0 { return hex_text(block.encode(.Include)) }
+    describe_block(n.chain, at, block, verbosity)?
+}
+
+priv fn getblockhash(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let height = a.int(0)?
+    if height < 0 || height > n.chain.height().to_i64() { fail problem(BAD_PARAMETER, "Block height out of range") }
+    hash_text(n.chain.index.entries[n.chain.at_height(height.to_u32()).to_u64()].hash)
+}
+
+priv fn getblockheader(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let at = find_block(n.chain, a.hash(0, "hash")?)?
+    if !a.flag_or(1, true)? {
+        let out = std.bytes.Bytes.new()
+        n.chain.index.entries[at.to_u64()].header.write(mut out)
+        return hex_text(out)
+    }
+    describe_header(n.chain, at)
+}
+
+/// How much of the chain is here, from 0 to 1. A guess from the time of the last block.
+priv fn chain_progress(n: p2p.Node, now: p2p.Now) -> f64 {
+    let tip = n.chain.index.entries[n.chain.tip().to_u64()].header.time.to_i64()
+    let start = n.chain.index.entries[0].header.time.to_i64()
+    if n.header_height() == n.chain.height() && now.wall - tip <= 2 * 60 * 60 { return 1.0 }
+    if now.wall <= start { return 1.0 }
+    let blocks = (n.chain.height() + 1).to_f64() / (n.header_height() + 2).to_f64()
+    std.num.min(blocks, std.num.min(1.0, (tip - start).to_f64() / (now.wall - start).to_f64()))
+}
+
+priv fn getblockchaininfo(n: p2p.Node, now: p2p.Now) -> Json {
+    let tip = n.chain.tip()
+    let e = n.chain.index.entries[tip.to_u64()]
+    let out = Json.object()
+    out.set("chain", text(network_name(n.chain.params.network)))
+    out.set("blocks", uint_of(e.height.to_u64()))
+    out.set("headers", uint_of(n.header_height().to_u64()))
+    out.set("bestblockhash", hash_text(e.hash))
+    out.set("bits", bits_text(e.header.bits))
+    out.set("target", target_text(e.header.bits))
+    out.set("difficulty", real(difficulty(e.header.bits)))
+    out.set("time", uint_of(e.header.time.to_u64()))
+    out.set("mediantime", int(n.chain.index.median_time(tip)))
+    out.set("verificationprogress", real(chain_progress(n, now)))
+    out.set("initialblockdownload", flag(n.is_syncing))
+    out.set("chainwork", number_text(e.work))
+    out.set("size_on_disk", uint_of(n.chain.size_on_disk()))
+    out.set("pruned", flag(false))
+    if !n.chain.params.signet_challenge.is_empty() { out.set("signet_challenge", hex_text(n.chain.params.signet_challenge)) }
+    out.set("warnings", .List([]))
+    out
+}
+
+priv fn getchainstates(n: p2p.Node, now: p2p.Now) -> Json {
+    let e = n.chain.index.entries[n.chain.tip().to_u64()]
+    let state = Json.object()
+    state.set("blocks", uint_of(e.height.to_u64()))
+    state.set("bestblockhash", hash_text(e.hash))
+    state.set("bits", bits_text(e.header.bits))
+    state.set("target", target_text(e.header.bits))
+    state.set("difficulty", real(difficulty(e.header.bits)))
+    state.set("verificationprogress", real(chain_progress(n, now)))
+    state.set("coins_db_cache_bytes", uint_of(0))
+    state.set("coins_tip_cache_bytes", uint_of(0))
+    state.set("validated", flag(true))
+    let out = Json.object()
+    out.set("headers", uint_of(n.header_height().to_u64()))
+    out.set("chainstates", .List([state]))
+    out
+}
+
+priv fn getchaintips(n: p2p.Node) -> Json {
+    let count = n.chain.index.entries.len()
+    let is_parent: Vec<bool> = Vec.filled(count, false)
+    for at in 1..count { if !n.chain.is_active(at.to_u32()) { is_parent[n.chain.index.entries[at].parent.to_u64()] = true } }
+    let tips: Vec<u32> = [n.chain.tip()]
+    for at in 0..count { if !is_parent[at] && !n.chain.is_active(at.to_u32()) { tips.push(at.to_u32()) } }
+    tips.sort_by { a, b => n.chain.index.entries[b.to_u64()].height.cmp(n.chain.index.entries[a.to_u64()].height) }
+    let list: Vec<Json> = []
+    for at in tips {
+        let e = n.chain.index.entries[at.to_u64()]
+        let fork = n.chain.index.common_ancestor(at, n.chain.tip())
+        let status = if n.chain.is_active(at) {
+            "active"
+        } else if e.failed {
+            "invalid"
+        } else if !e.linked {
+            "headers-only"
+        } else if e.undo is .Some(_) {
+            "valid-fork"
+        } else {
+            "valid-headers"
+        }
+        let one = Json.object()
+        one.set("height", uint_of(e.height.to_u64()))
+        one.set("hash", hash_text(e.hash))
+        one.set("branchlen", uint_of((e.height - n.chain.index.entries[fork.to_u64()].height).to_u64()))
+        one.set("status", text(status))
+        list.push(one)
+    }
+    .List(list)
+}
+
+/// The transactions of a block and every one before it, or 0 if some aren't here.
+priv fn total_txs(c: chain.Chain, from: u32) -> u64 {
+    if !c.index.entries[from.to_u64()].linked { return 0 }
+    let total: u64 = 0
+    let at = from
+    loop {
+        total += c.index.entries[at.to_u64()].tx_count.to_u64()
+        if c.index.entries[at.to_u64()].height == 0 { return total }
+        at = c.index.entries[at.to_u64()].parent
+    }
+}
+
+priv fn getchaintxstats(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let last = n.chain.tip()
+    if a.has(1) {
+        last = find_block(n.chain, a.hash(1, "blockhash")?)?
+        if !n.chain.is_active(last) { fail problem(BAD_PARAMETER, "Block is not in main chain") }
+    }
+    let height = n.chain.index.entries[last.to_u64()].height.to_i64()
+    let month = 30 * 24 * 60 * 60 / n.chain.params.pow_spacing
+    let count = std.num.max(0, std.num.min(month, height - 1))
+    if a.has(0) {
+        count = a.int(0)?
+        if count < 0 || (count > 0 && count >= height) {
+            fail problem(BAD_PARAMETER, "Invalid block count: should be between 0 and the block's height - 1")
+        }
+    }
+    let first = n.chain.at_height((height - count).to_u32())
+    let time = n.chain.index.median_time(last) - n.chain.index.median_time(first)
+    let total = total_txs(n.chain, last)
+    let out = Json.object()
+    out.set("time", uint_of(n.chain.index.entries[last.to_u64()].header.time.to_u64()))
+    out.set("txcount", uint_of(total))
+    out.set("window_final_block_hash", hash_text(n.chain.index.entries[last.to_u64()].hash))
+    out.set("window_final_block_height", int(height))
+    out.set("window_block_count", int(count))
+    if count > 0 {
+        let in_window = total - total_txs(n.chain, first)
+        out.set("window_interval", int(time))
+        out.set("window_tx_count", uint_of(in_window))
+        if time > 0 { out.set("txrate", real(in_window.to_f64() / time.to_f64())) }
+    }
+    out
+}
+
+priv fn getdeploymentinfo(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let at = if a.has(0) { find_block(n.chain, a.hash(0, "blockhash")?)? } else { n.chain.tip() }
+    let e = n.chain.index.entries[at.to_u64()]
+    let p: bitcoin.Params = n.chain.params
+    let list = Json.object()
+    for pair in [
+        ("bip34", p.bip34_height),
+        ("bip66", p.bip66_height),
+        ("bip65", p.bip65_height),
+        ("csv", p.csv_height),
+        ("segwit", p.segwit_height),
+    ] {
+        let one = Json.object()
+        one.set("type", text("buried"))
+        one.set("active", flag(e.height + 1 >= pair.1))
+        one.set("height", uint_of(pair.1.to_u64()))
+        list.set(pair.0, one)
+    }
+    for rule in p.signals { list.set(rule.name, describe_signal(n.chain.index, at, rule)) }
+    let flags = chain.script_flags(e.hash, e.height, p)
+    let names: Vec<Json> = []
+    for pair in [
+        ("CHECKLOCKTIMEVERIFY", script.Flags.CHECKLOCKTIMEVERIFY),
+        ("CHECKSEQUENCEVERIFY", script.Flags.CHECKSEQUENCEVERIFY),
+        ("DERSIG", script.Flags.DERSIG),
+        ("NULLDUMMY", script.Flags.NULLDUMMY),
+        ("P2SH", script.Flags.P2SH),
+        ("TAPROOT", script.Flags.TAPROOT),
+        ("WITNESS", script.Flags.WITNESS),
+    ] { if flags.has(pair.1) { names.push(text(pair.0)) } }
+    let out = Json.object()
+    out.set("hash", hash_text(e.hash))
+    out.set("height", uint_of(e.height.to_u64()))
+    out.set("script_flags", .List(names))
+    out.set("deployments", list)
+    out
+}
+
+/// How far a rule that miners signal for has got, for the block at `at`.
+priv fn describe_signal(ix: chain.Index, at: u32, rule: bitcoin.Signal) -> Json {
+    let height = ix.entries[at.to_u64()].height
+    let now: (chain.SignalState, u32) = if height == 0 { (.Defined, 0) } else { chain.signal_state(ix, ix.entries[at.to_u64()].parent, rule) }
+    let next = chain.signal_state(ix, at, rule)
+    let counts = now.0 == .Started || now.0 == .LockedIn
+    let bip9 = Json.object()
+    if counts { bip9.set("bit", uint_of(rule.bit.to_u64())) }
+    bip9.set("start_time", int(rule.start))
+    bip9.set("timeout", int(rule.timeout))
+    bip9.set("min_activation_height", uint_of(rule.min_height.to_u64()))
+    bip9.set("status", text(now.0.name()))
+    bip9.set("since", uint_of(now.1.to_u64()))
+    bip9.set("status_next", text(next.0.name()))
+    if counts {
+        let elapsed = height % rule.period + 1
+        let marks: Vec<str> = []
+        let count: u32 = 0
+        for k in 0..elapsed {
+            let signals = chain.has_signal(ix.entries[ix.ancestor(at, height + 1 + k - elapsed).to_u64()].header.version, rule)
+            if signals { count += 1 }
+            marks.push(if signals { "#" } else { "-" })
+        }
+        let stats = Json.object()
+        stats.set("period", uint_of(rule.period.to_u64()))
+        stats.set("elapsed", uint_of(elapsed.to_u64()))
+        stats.set("count", uint_of(count.to_u64()))
+        if now.0 == .Started {
+            stats.set("threshold", uint_of(rule.threshold.to_u64()))
+            stats.set("possible", flag(rule.period - rule.threshold >= elapsed - count))
+        }
+        bip9.set("statistics", stats)
+        bip9.set("signalling", text(std.text.join(marks, "")))
+    }
+    let out = Json.object()
+    out.set("type", text("bip9"))
+    if now.0 == .Active { out.set("height", uint_of(now.1.to_u64())) } else if next.0 == .Active { out.set("height", uint_of(height.to_u64() + 1)) }
+    out.set("active", flag(next.0 == .Active))
+    out.set("bip9", bip9)
+    out
+}
+
+priv fn getblockfrompeer(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    let hash = a.hash(0, "blockhash")?
+    let peer = a.int(1)?
+    let at = n.chain.index.find(hash) ?? fail problem(MISC_ERROR, "Block header missing")
+    if n.chain.index.entries[at.to_u64()].data is .Some(_) { fail problem(MISC_ERROR, "Block already downloaded") }
+    if peer < 0 || n.find(peer.to_u64()) is .None { fail problem(MISC_ERROR, "Peer does not exist") }
+    n.fetch_block(peer.to_u64(), at, now)
+    Json.object()
+}
+
+priv fn change_chain(mut n: p2p.Node, a: Args, name: str, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let at = find_block(n.chain, a.hash(0, "blockhash")?)?
+    let done = match name {
+        "preciousblock" => try n.chain.prefer(at),
+        "reconsiderblock" => try n.chain.reconsider(at),
+        _ => {
+            if at == 0 { fail problem(DATABASE_ERROR, "can't invalidate the genesis block") }
+            try n.chain.invalidate(at)
+        }
+    }
+    if done is .Err(e) { fail .Chain(e) }
+    n.chain_changed(now) catch { e => fail .Chain(e) }
+    .Null
+}
+
+priv fn wait_for_block(v: Service, n: p2p.Node, a: Args, name: str, arrival: Arrival, now_ms: i64) -> Json fails { Problem } {
+    let k: u64 = if name == "waitfornewblock" { 0 } else { 1 }
+    let timeout: i64 = if a.has(k) { a.int(k)? } else { 0 }
+    let is_done = match name {
+        "waitforblock" => n.chain.tip_hash() == a.hash(0, "blockhash")?,
+        "waitforblockheight" => n.chain.height().to_i64() >= a.int(0)?,
+        _ => n.chain.tip_hash() != if a.has(1) { a.hash(1, "current_tip")? } else { arrival.tip },
+    }
+    if timeout < 0 { fail problem(MISC_ERROR, "Negative timeout") }
+    if !is_done && !v.is_stopping && (timeout == 0 || now_ms < arrival.ms + timeout) { fail .Wait }
+    let out = Json.object()
+    out.set("hash", hash_text(n.chain.tip_hash()))
+    out.set("height", uint_of(n.chain.height().to_u64()))
+    out
+}
+
+priv fn chain_coin(mut n: p2p.Node, outpoint: bitcoin.OutPoint) -> Option<chain.Coin> needs { std.sys.Fs } fails { Problem } {
+    n.chain.coin(outpoint) catch { e => fail .Chain(e) }
+}
+
+priv fn gettxout(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let txid = a.hash(0, "txid")?
+    let k = as_int(a.at(1))?
+    if k < 0 || k > 0xffffffff { fail problem(MISC_ERROR, "JSON integer out of range") }
+    let outpoint = bitcoin.OutPoint { txid, index: k.to_u32() }
+    let with_pool = a.flag_or(2, true)?
+    let coin: Option<chain.Coin> = .None
+    let confirmations: u32 = 0
+    if with_pool {
+        if n.pool.spender(outpoint) is .Some(_) { return .Null }
+        if n.pool.find(txid) is .Some(id) {
+            if k.to_u64() >= n.pool.entry(id).tx.outputs.len() { return .Null }
+            coin = .Some(chain.Coin { output: n.pool.entry(id).tx.outputs[k.to_u64()].clone(), height: 0, coinbase: false })
+        }
+    }
+    if coin is .None {
+        coin = chain_coin(mut n, outpoint)?
+        if coin is .Some(c) { confirmations = n.chain.height() - c.height + 1 }
+    }
+    let .Some(found) = coin else { return .Null }
+    let out = Json.object()
+    out.set("bestblock", hash_text(n.chain.tip_hash()))
+    out.set("confirmations", uint_of(confirmations.to_u64()))
+    out.set("value", amount(found.output.value))
+    out.set("scriptPubKey", describe_script(found.output.script_pubkey, n.chain.params.network, true))
+    out.set("coinbase", flag(found.coinbase))
+    out
+}
+
+priv fn gettxoutsetinfo(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let kind = if a.has(0) { a.text(0)? } else { "hash_serialized_3" }
+    if kind == "muhash" { fail problem(BAD_PARAMETER, "muhash is not supported by this node") }
+    if kind != "hash_serialized_3" && kind != "none" { fail problem(BAD_PARAMETER, "'$kind' is not a valid hash_type") }
+    if a.has(1) { fail problem(BAD_PARAMETER, "Querying specific block heights requires coinstatsindex") }
+    let count: u64 = 0
+    let txs: u64 = 0
+    let size: u64 = 0
+    let disk: u64 = 0
+    let total: i64 = 0
+    let last = bitcoin.Hash256.ZERO
+    let hasher = std.crypto.Sha256.new()
+    let row = std.bytes.Bytes.new()
+    let done = try n.chain.each_coin { outpoint, coin =>
+        count += 1
+        if outpoint.txid != last { txs += 1 }
+        last = outpoint.txid
+        let script: [u8] = coin.output.script_pubkey
+        // What Bitcoin Core counts for each one, whatever the database does.
+        size += 32 + 4 + 4 + 8 + 2 + script.len()
+        total += coin.output.value
+        row.clear()
+        coin.write(mut row)
+        disk += 37 + row.len()
+        row.clear()
+        row.push_bytes(outpoint.txid.bytes)
+        row.push_u32_le(outpoint.index)
+        row.push_u32_le(coin.height * 2 + if coin.coinbase { 1 } else { 0 })
+        row.push_u64_le(coin.output.value.to_u64())
+        bitcoin.push_sized(mut row, script)
+        hasher.update(row)
+    }
+    if done is .Err(e) { fail .Chain(e) }
+    let out = Json.object()
+    out.set("height", uint_of(n.chain.height().to_u64()))
+    out.set("bestblock", hash_text(n.chain.tip_hash()))
+    out.set("txouts", uint_of(count))
+    out.set("bogosize", uint_of(size))
+    if kind != "none" { out.set("hash_serialized_3", hash_text(bitcoin.Hash256 { bytes: std.crypto.sha256(hasher.finish()) })) }
+    out.set("total_amount", amount(total))
+    out.set("transactions", uint_of(txs))
+    out.set("disk_size", uint_of(disk))
+    out
+}
+
+priv fn scantxoutset(mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let action = a.text(0)?
+    // A scan ends before the next call, so there's never one to ask about.
+    if action == "status" { return .Null }
+    if action == "abort" { return flag(false) }
+    if action != "start" { fail problem(BAD_PARAMETER, "Invalid action '$action'") }
+    if !a.has(1) { fail problem(MISC_ERROR, "scanobjects argument is required for the start action") }
+    let scripts: Vec<Vec<u8>> = []
+    for item in as_list(a.at(1))? {
+        let given = if item is .Object(_) { item.get("desc") } else { item.clone() }
+        scripts.push(read_descriptor(as_text(given)?, n.chain.params.network)?)
+    }
+    let count: u64 = 0
+    let total: i64 = 0
+    let found: Vec<(bitcoin.OutPoint, chain.Coin)> = []
+    let done = try n.chain.each_coin { outpoint, coin =>
+        count += 1
+        let wanted = false
+        for s in scripts { if std.bytes.eq(s, coin.output.script_pubkey) { wanted = true } }
+        if wanted { found.push((outpoint, coin.clone())) }
+    }
+    if done is .Err(e) { fail .Chain(e) }
+    let height = n.chain.height()
+    let list: Vec<Json> = []
+    for pair in found {
+        let coin: chain.Coin = pair.1
+        total += coin.output.value
+        let one = Json.object()
+        one.set("txid", hash_text(pair.0.txid))
+        one.set("vout", uint_of(pair.0.index.to_u64()))
+        one.set("scriptPubKey", hex_text(coin.output.script_pubkey))
+        one.set("desc", text(describe_descriptor(coin.output.script_pubkey, n.chain.params.network)))
+        one.set("amount", amount(coin.output.value))
+        one.set("coinbase", flag(coin.coinbase))
+        one.set("height", uint_of(coin.height.to_u64()))
+        one.set("blockhash", hash_text(n.chain.index.entries[n.chain.at_height(coin.height).to_u64()].hash))
+        one.set("confirmations", uint_of((height - coin.height + 1).to_u64()))
+        list.push(one)
+    }
+    let out = Json.object()
+    out.set("success", flag(true))
+    out.set("txouts", uint_of(count))
+    out.set("height", uint_of(height.to_u64()))
+    out.set("bestblock", hash_text(n.chain.tip_hash()))
+    out.set("unspents", .List(list))
+    out.set("total_amount", amount(total))
+    out
+}
+
+/// Reads the last blocks again and checks them by themselves, and that what they spent is there.
+priv fn verifychain(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let level = if a.has(0) { a.int(0)? } else { 3 }
+    let depth = if a.has(1) { a.int(1)? } else { 6 }
+    let height = n.chain.height().to_i64()
+    if depth <= 0 || depth > height { depth = height }
+    if level < 0 { return flag(false) }
+    let _ = now
+    for k in 0..depth {
+        let at = n.chain.at_height((height - k).to_u32())
+        let block = read_block(n.chain, at)?
+        if level >= 1 { if (try bitcoin.check_block(block, n.chain.params)) is .Err(_) { return flag(false) } }
+        if level >= 2 {
+            let spent = read_spent(n.chain, at)?
+            if spent.len() + 1 != block.txs.len() { return flag(false) }
+            for i in 0..spent.len() { if spent[i].len() != block.txs[i + 1].inputs.len() { return flag(false) } }
+        }
+    }
+    flag(true)
+}
+
+priv fn median(mut list: Vec<i64>) -> i64 {
+    if list.is_empty() { return 0 }
+    list.sort()
+    let half = list.len() / 2
+    if list.len() % 2 == 0 { (list[half - 1] + list[half]) / 2 } else { list[half] }
+}
+
+/// The block that a hash or a height names.
+priv fn hash_or_height(n: p2p.Node, j: Json) -> u32 fails { Problem } {
+    if j is .Number(_) {
+        let height = as_i32(j)?
+        if height < 0 { fail problem(BAD_PARAMETER, "Target block height $height is negative") }
+        let tip = n.chain.height()
+        if height > tip.to_i64() { fail problem(BAD_PARAMETER, "Target block height $height after current tip $tip") }
+        return n.chain.at_height(height.to_u32())
+    }
+    find_block(n.chain, as_hash(j, "hash_or_height")?)?
+}
+
+/// The least of a list, or 0.
+priv fn lowest(list: [i64]) -> i64 {
+    if list.is_empty() { return 0 }
+    let best = list[0]
+    for x in list { best = std.num.min(best, x) }
+    best
+}
+
+/// The most of a list, or 0.
+priv fn highest(list: [i64]) -> i64 {
+    let best: i64 = 0
+    for x in list { best = std.num.max(best, x) }
+    best
+}
+
+priv const OUTPOINT_OVERHEAD: i64 = 40
+
+priv fn getblockstats(n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let at = hash_or_height(n, a.at(0))?
+    let wanted: Vec<str> = []
+    if a.has(1) { for item in as_list(a.at(1))? { wanted.push(as_text(item)?) } }
+    let block = read_block(n.chain, at)?
+    let e = n.chain.index.entries[at.to_u64()]
+    if e.undo is .None && e.height > 0 { fail problem(MISC_ERROR, "Undo data not available") }
+    let spent: Vec<Vec<chain.Coin>> = if e.height > 0 { read_spent(n.chain, at)? } else { [] }
+    let height = e.height
+    let is_repeat = chain.is_repeated(n.chain.index, at)
+    let fees: Vec<i64> = []
+    let rates: Vec<(i64, i64)> = []
+    let sizes: Vec<i64> = []
+    let inputs: i64 = 0
+    let outputs: i64 = 0
+    let unspent: i64 = 0
+    let total_out: i64 = 0
+    let total_fee: i64 = 0
+    let total_size: i64 = 0
+    let total_weight: i64 = 0
+    let witness_txs: i64 = 0
+    let witness_size: i64 = 0
+    let witness_weight: i64 = 0
+    let growth: i64 = 0
+    let actual_growth: i64 = 0
+    for k in 0..block.txs.len() {
+        let tx = block.txs[k]
+        outputs += tx.outputs.len().to_i64()
+        let value: i64 = 0
+        for output in tx.outputs {
+            value += output.value
+            let len = output.script_pubkey.len()
+            let size = (8 + bitcoin.size_len(len) + len).to_i64() + OUTPOINT_OVERHEAD
+            growth += size
+            if height == 0 || (is_repeat && k == 0) || chain.is_unspendable(output.script_pubkey) { continue }
+            unspent += 1
+            actual_growth += size
+        }
+        if k == 0 { continue }
+        inputs += tx.inputs.len().to_i64()
+        total_out += value
+        let size = tx.size(.Include).to_i64()
+        let weight = tx.weight().to_i64()
+        sizes.push(size)
+        total_size += size
+        total_weight += weight
+        if tx.has_witness() {
+            witness_txs += 1
+            witness_size += size
+            witness_weight += weight
+        }
+        let paid = 0 - value
+        for coin in spent[k - 1] {
+            paid += coin.output.value
+            let len = coin.output.script_pubkey.len()
+            let size = (8 + bitcoin.size_len(len) + len).to_i64() + OUTPOINT_OVERHEAD
+            growth -= size
+            actual_growth -= size
+        }
+        fees.push(paid)
+        rates.push((paid * 4 / weight, weight))
+        total_fee += paid
+    }
+    let count = (block.txs.len() - 1).to_i64()
+    let only_rates: Vec<i64> = [r.0 for r in rates]
+    let all = Json.object()
+    all.set("avgfee", int(if count > 0 { total_fee / count } else { 0 }))
+    all.set("avgfeerate", int(if total_weight > 0 { total_fee * 4 / total_weight } else { 0 }))
+    all.set("avgtxsize", int(if count > 0 { total_size / count } else { 0 }))
+    all.set("blockhash", hash_text(e.hash))
+    all.set("feerate_percentiles", rate_percentiles(mut rates, total_weight))
+    all.set("height", uint_of(height.to_u64()))
+    all.set("ins", int(inputs))
+    all.set("maxfee", int(highest(fees)))
+    all.set("maxfeerate", int(highest(only_rates)))
+    all.set("maxtxsize", int(highest(sizes)))
+    all.set("medianfee", int(median(mut fees)))
+    all.set("mediantime", int(n.chain.index.median_time(at)))
+    all.set("mediantxsize", int(median(mut sizes)))
+    all.set("minfee", int(lowest(fees)))
+    all.set("minfeerate", int(lowest(only_rates)))
+    all.set("mintxsize", int(lowest(sizes)))
+    all.set("outs", int(outputs))
+    all.set("subsidy", int(bitcoin.block_subsidy(height, n.chain.params)))
+    all.set("swtotal_size", int(witness_size))
+    all.set("swtotal_weight", int(witness_weight))
+    all.set("swtxs", int(witness_txs))
+    all.set("time", uint_of(e.header.time.to_u64()))
+    all.set("total_out", int(total_out))
+    all.set("total_size", int(total_size))
+    all.set("total_weight", int(total_weight))
+    all.set("totalfee", int(total_fee))
+    all.set("txs", uint_of(block.txs.len()))
+    all.set("utxo_increase", int(outputs - inputs))
+    all.set("utxo_size_inc", int(growth))
+    all.set("utxo_increase_actual", int(unspent - inputs))
+    all.set("utxo_size_inc_actual", int(actual_growth))
+    if wanted.is_empty() { return all }
+    let out = Json.object()
+    for name in wanted {
+        let value = all.get(name)
+        if value.is_null() { fail problem(BAD_PARAMETER, "Invalid selected statistic '$name'") }
+        if out.get(name).is_null() { out.set(name, value) }
+    }
+    out
+}
+
+/// The rates that 10, 25, 50, 75 and 90 % of the weight don't go over.
+priv fn rate_percentiles(mut rates: Vec<(i64, i64)>, total_weight: i64) -> Json {
+    if rates.is_empty() { return .List([int(0) for _ in 0..5u64]) }
+    rates.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let total = total_weight.to_f64()
+    let marks = [total / 10.0, total / 4.0, total / 2.0, total * 3.0 / 4.0, total * 9.0 / 10.0]
+    let out: Vec<Json> = []
+    let sum: i64 = 0
+    for r in rates {
+        sum += r.1
+        while out.len() < 5 && sum.to_f64() >= marks[out.len()] { out.push(int(r.0)) }
+    }
+    while out.len() < 5 { out.push(int(rates[rates.len() - 1].0)) }
+    .List(out)
+}

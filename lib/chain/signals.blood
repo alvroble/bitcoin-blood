@@ -1,0 +1,85 @@
+/// Rules that start when enough blocks signal for them (BIP9).
+namespace chain
+
+@derive(Copy, Eq, Show)
+pub enum SignalState {
+    Defined
+    Started
+    LockedIn
+    Active
+    Failed
+}
+
+pub fn SignalState.name(s: SignalState) -> str {
+    match s {
+        .Defined => "defined",
+        .Started => "started",
+        .LockedIn => "locked_in",
+        .Active => "active",
+        .Failed => "failed",
+    }
+}
+
+/// Whether a block signals for a rule: the version's top three bits are 001 and the rule's bit is on.
+pub fn has_signal(version: i32, rule: bitcoin.Signal) -> bool {
+    let bits = version.to_u32()
+    bits >> 29 == 1 && (bits >> rule.bit) & 1 == 1
+}
+
+// The last block before the period that the block after `parent` is in, or `.None` in the first one.
+priv fn period_end(ix: Index, parent: u32, period: u32) -> Option<u32> {
+    let next = ix.entries[parent.to_u64()].height + 1
+    if next < period { .None } else { .Some(ix.ancestor(parent, next - next % period - 1)) }
+}
+
+/// The state of a rule for the block after `parent`, and the height where it started.
+pub fn signal_state(ix: Index, parent: u32, rule: bitcoin.Signal) -> (SignalState, u32) {
+    let state: SignalState = .Defined
+    let since: u32 = 0
+    let .Some(last) = period_end(ix, parent, rule.period) else { return (state, since) }
+    let end = rule.period - 1
+    let last_height = ix.entries[last.to_u64()].height
+    while end <= last_height {
+        let at = ix.ancestor(last, end)
+        let time = ix.median_time(at)
+        let next: SignalState = match state {
+            .Defined => if time >= rule.start { .Started } else { .Defined },
+            .Started => {
+                if count_signals(ix, at, rule.period, rule) >= rule.threshold {
+                    .LockedIn
+                } else if time >= rule.timeout {
+                    .Failed
+                } else {
+                    .Started
+                }
+            }
+            .LockedIn => if end + 1 >= rule.min_height { .Active } else { .LockedIn },
+            other => other,
+        }
+        if next != state { since = end + 1 }
+        state = next
+        end += rule.period
+    }
+    (state, since)
+}
+
+/// How many of the `count` blocks up to `from` signal.
+priv fn count_signals(ix: Index, from: u32, count: u32, rule: bitcoin.Signal) -> u32 {
+    let sum: u32 = 0
+    let at = from
+    for _ in 0..count {
+        if has_signal(ix.entries[at.to_u64()].header.version, rule) { sum += 1 }
+        at = ix.entries[at.to_u64()].parent
+    }
+    sum
+}
+
+/// The version for the block after `parent`, with the signals for the rules that aren't active yet.
+pub fn next_version(ix: Index, parent: u32, params: bitcoin.Params) -> i32 {
+    let version: u32 = 0x20000000
+    for rule in params.signals {
+        let state = signal_state(ix, parent, rule).0
+        if state == .Started || state == .LockedIn { version = version | (1u32 << rule.bit) }
+    }
+    version.to_i32()
+}

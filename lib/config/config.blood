@@ -1,0 +1,168 @@
+/// Reads options the way that Bitcoin Core does: from the command line, and from a file with a section for
+/// each chain.
+namespace config
+
+/// The options as they were given: from the command line, from the file's part for this chain, and from
+/// the rest of the file.
+pub struct Given {
+    pub line: Vec<(str, str)>
+    pub section: Vec<(str, str)>
+    pub common: Vec<(str, str)>
+}
+
+/// The value that counts: the last on the command line, or the first in the file.
+pub fn Given.find(g: Given, name: str) -> Option<str> {
+    let last: Option<str> = .None
+    for pair in g.line { if pair.0 == name { last = .Some(pair.1.clone()) } }
+    if last is .Some(_) { return last }
+    for pair in g.section { if pair.0 == name { return .Some(pair.1.clone()) } }
+    for pair in g.common { if pair.0 == name { return .Some(pair.1.clone()) } }
+    .None
+}
+
+/// All the values. `-noNAME`, which is a 0, hides the ones in the file.
+pub fn Given.all(g: Given, name: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for pair in g.line { if pair.0 == name { list.push(pair.1.clone()) } }
+    for value in list { if value == "0" { return list } }
+    for pair in g.section { if pair.0 == name { list.push(pair.1.clone()) } }
+    for pair in g.common { if pair.0 == name { list.push(pair.1.clone()) } }
+    list
+}
+
+/// Splits `name=value`. `noNAME` says 0.
+priv fn split_option(text: str) -> (str, str) {
+    let name: str = text.clone()
+    let value = "1"
+    if (try text.split_once("=")) is .Ok(pair) {
+        name = pair.before.trim().clone()
+        value = pair.after.trim().clone()
+    }
+    if name.starts_with("no") && name != "node" {
+        name = name.strip_prefix("no") ?? ""
+        value = if value == "0" { "1" } else { "0" }
+    }
+    (name, value)
+}
+
+/// The names of a chain: the option and the file's section, the folder, and the network.
+pub fn chain_named(name: str) -> Option<(str, bitcoin.Network)> {
+    match name {
+        "main" => .Some(("main", .Mainnet)),
+        "test" | "testnet" | "testnet3" => .Some(("test", .Testnet3)),
+        "testnet4" => .Some(("testnet4", .Testnet4)),
+        "signet" => .Some(("signet", .Signet)),
+        "regtest" => .Some(("regtest", .Regtest)),
+        _ => .None,
+    }
+}
+
+/// Which chain some options choose, if they do.
+priv fn chosen_chain(options: [(str, str)]) -> Option<str> {
+    let chosen: Option<str> = .None
+    for pair in options {
+        if pair.0 == "chain" { chosen = .Some(pair.1.clone()) }
+        if pair.0 != "main" && chain_named(pair.0) is .Some(_) && pair.1 == "1" { chosen = .Some(pair.0.clone()) }
+    }
+    chosen
+}
+
+/// Reads the options in a file. Each comes with its section, or an empty one.
+priv fn read_file(text: str) -> Vec<(str, str, str)> {
+    let list: Vec<(str, str, str)> = []
+    let section = ""
+    for raw in text.split("\n") {
+        let line: str = raw.split("#")[0].trim().clone()
+        // A password can have any character.
+        if raw.trim().starts_with("rpcpassword") { line = raw.trim().clone() }
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line.replace("[", "").replace("]", "")
+            continue
+        }
+        let pair = split_option(line)
+        // `regtest.port=1` is another way to say the section.
+        if (try pair.0.split_once(".")) is .Ok(parts) {
+            if chain_named(parts.before) is .Some(_) {
+                list.push((parts.before.clone(), parts.after.clone(), pair.1))
+                continue
+            }
+        }
+        list.push((section.clone(), pair.0, pair.1))
+    }
+    list
+}
+
+// In the file, these are for mainnet unless they're in another chain's section.
+priv const OWN_TO_CHAIN: str = " addnode connect port bind rpcport rpcbind wallet "
+
+/// The port for commands that Bitcoin Core uses on each chain.
+pub fn rpc_port_of(network: bitcoin.Network) -> u16 {
+    match network {
+        .Mainnet => 8332,
+        .Testnet3 => 18332,
+        .Testnet4 => 48332,
+        .Signet => 38332,
+        .Regtest => 18443,
+    }
+}
+
+
+/// What the options say, and which chain they're for.
+pub struct Read {
+    pub given: Given
+    /// Where everything is.
+    pub base: str
+    /// The folder in it for the chain.
+    pub folder: str
+    pub network: bitcoin.Network
+    pub notes: Vec<str>
+}
+
+/// Why the options are no good, in words for the person who wrote them.
+pub struct BadOption { pub message: str }
+
+/// Reads one option of the command line.
+pub fn read_option(arg: str) -> (str, str) {
+    let text: str = arg.clone()
+    // Both `-chain` and `--chain` are fine.
+    while text.starts_with("-") { text = text.strip_prefix("-") ?? "" }
+    split_option(text)
+}
+
+/// Finds the file that goes with the command line's options and reads it. `known` has the names that can
+/// be there, with spaces around each.
+pub fn read(move line: Vec<(str, str)>, home: str, known: str) -> Read needs { std.sys.Fs } fails { BadOption } {
+    let g = Given { line, section: [], common: [] }
+    let base = "$home/.bitcoin-blood"
+    if g.find("datadir") is .Some(d) {
+        base = d.clone()
+        if !(std.sys.Fs.exists(d) catch { _ => false }) { fail BadOption { message: "Error: Specified data directory \"$d\" does not exist." } }
+    }
+    let notes: Vec<str> = []
+    let path = "$base/bitcoin.conf"
+    if g.find("conf") is .Some(p) { path = if p.starts_with("/") { p } else { "$base/$p" } }
+    let entries: Vec<(str, str, str)> = []
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => { entries = read_file(std.text.from_utf8_slice(bytes) catch { _ => fail BadOption { message: "$path isn't text" } }) }
+        .Err(_) => { if g.find("conf") is .Some(_) { fail BadOption { message: "Error: Error reading configuration file: specified config file \"$path\" could not be opened." } } }
+    }
+    let top: Vec<(str, str)> = []
+    for e in entries { if e.0.is_empty() { top.push((e.1.clone(), e.2.clone())) } }
+    let wanted = chosen_chain(g.line) ?? (chosen_chain(top) ?? "main")
+    let found = chain_named(wanted) ?? fail BadOption { message: "Error: Unknown chain $wanted." }
+    for e in entries {
+        if !known.contains(" ${e.1} ") { notes.push("ignoring ${e.1} in the file: unknown") }
+        let its = chain_named(e.0)
+        if its is .Some(c) {
+            if c.0 == found.0 { g.section.push((e.1.clone(), e.2.clone())) }
+        } else if e.0.is_empty() {
+            if found.0 != "main" && OWN_TO_CHAIN.contains(" ${e.1} ") {
+                notes.push("ignoring ${e.1}: outside of [${found.0}] it's only for the main chain")
+            } else {
+                g.common.push((e.1.clone(), e.2.clone()))
+            }
+        }
+    }
+    Read { given: g, base, folder: found.0, network: found.1, notes }
+}

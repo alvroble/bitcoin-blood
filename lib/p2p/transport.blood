@@ -5,7 +5,6 @@ namespace p2p
 pub enum TransportError {
     /// The message starts with another network's magic bytes, or isn't Bitcoin at all.
     WrongMagic
-    BadChecksum
     /// A command that isn't text.
     BadCommand
     TooLong
@@ -53,6 +52,25 @@ priv enum Stage {
     Ready
 }
 
+/// How many bytes went over a connection.
+pub struct Traffic {
+    pub total: u64
+    /// What each kind of message took.
+    pub by_command: Map<str, u64>
+    /// When the last ones did.
+    pub last: i64
+}
+
+priv fn Traffic.new() -> Traffic { Traffic { total: 0, by_command: Map.new(), last: 0 } }
+
+/// What we count messages that make no sense as, like Bitcoin Core.
+priv const OTHER: str = "*other*"
+
+priv fn count_message(mut t: Traffic, command: str, size: u64) { t.by_command.insert(command.clone(), (t.by_command.lookup(command) ?? 0) + size) }
+
+/// Both sides of an encrypted connection get the same one, so people can compare them.
+pub fn Transport.session_id(t: Transport) -> Option<[u8; 32]> { if t.cipher is .Some(c) { .Some(c.session_id) } else { .None } }
+
 /// One end of a connection: turns messages into bytes and back. It speaks the encrypted protocol
 /// (BIP324) and the older one.
 pub struct Transport {
@@ -75,6 +93,8 @@ pub struct Transport {
     priv packet: Option<u64>
     /// Whether the other side has sent anything.
     pub heard: bool
+    pub received: Traffic
+    pub sent: Traffic
 }
 
 priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
@@ -100,6 +120,8 @@ priv fn new_transport(magic: [u8; 4], stage: Stage, is_initiator: bool) -> Trans
         cipher: .None
         packet: .None
         heard: false
+        received: Traffic.new()
+        sent: Traffic.new()
     }
 }
 
@@ -143,6 +165,7 @@ pub fn Transport.is_ready(t: Transport) -> bool { t.stage == Stage.Plain || t.st
 /// Adds bytes that arrived. Call [[Transport.next]] until it has no more messages.
 pub fn Transport.receive(mut t: Transport, bytes: [u8]) {
     if !bytes.is_empty() { t.heard = true }
+    t.received.total += bytes.len()
     t.input.push_bytes(bytes)
 }
 
@@ -191,6 +214,7 @@ pub fn Transport.next(mut t: Transport) -> Option<Envelope> needs { secp.Native 
             }
         }
         t.tidy()
+        if message is .Some(m) { count_message(mut t.received, m.command, message_size(t.stage, m.command, m.payload.len())) }
         return message
     }
 }
@@ -224,27 +248,34 @@ priv fn read_command(bytes: [u8]) -> str fails { TransportError } {
     std.text.from_utf8_slice(bytes[0..len]) catch { _ => fail .BadCommand }
 }
 
+/// A message that arrived wrong, or whose name makes no sense, is as good as lost: the next one may be fine.
 priv fn Transport.next_plain(mut t: Transport) -> Option<Envelope> fails { TransportError } {
-    if t.available() < HEADER_V1 { return .None }
-    let start = t.read
-    for i in 0..4u64 {
-        if t.input.byte(start + i) != t.magic[i] { fail .WrongMagic }
+    loop {
+        if t.available() < HEADER_V1 { return .None }
+        let start = t.read
+        for i in 0..4u64 {
+            if t.input.byte(start + i) != t.magic[i] { fail .WrongMagic }
+        }
+        let size = std.bytes.load_u32_le(t.input, start + 16).to_u64()
+        if size > MAX_PAYLOAD { fail .TooLong }
+        if t.available() < HEADER_V1 + size {
+            t.input.reserve(HEADER_V1 + size - t.available())
+            return .None
+        }
+        t.read = start + HEADER_V1 + size
+        let named = try read_command(t.input.view_range(start + 4, start + 16))
+        let .Ok(command) = named else {
+            count_message(mut t.received, OTHER, HEADER_V1 + size)
+            continue
+        }
+        let payload = std.bytes.Bytes.new()
+        payload.push_bytes(t.input.view_range(start + HEADER_V1, start + HEADER_V1 + size))
+        let checksum = bitcoin.sha256d(payload)
+        let is_whole = true
+        for i in 0..4u64 { if t.input.byte(start + 20 + i) != checksum.bytes[i] { is_whole = false } }
+        if is_whole { return .Some(Envelope { command, payload }) }
+        count_message(mut t.received, OTHER, HEADER_V1 + size)
     }
-    let size = std.bytes.load_u32_le(t.input, start + 16).to_u64()
-    if size > MAX_PAYLOAD { fail .TooLong }
-    if t.available() < HEADER_V1 + size {
-        t.input.reserve(HEADER_V1 + size - t.available())
-        return .None
-    }
-    let command = read_command(t.input.view_range(start + 4, start + 16))?
-    let payload = std.bytes.Bytes.new()
-    payload.push_bytes(t.input.view_range(start + HEADER_V1, start + HEADER_V1 + size))
-    let checksum = bitcoin.sha256d(payload)
-    for i in 0..4u64 {
-        if t.input.byte(start + 20 + i) != checksum.bytes[i] { fail .BadChecksum }
-    }
-    t.read = start + HEADER_V1 + size
-    .Some(Envelope { command, payload })
 }
 
 /// Reads the other side's key, and sends the end of our random bytes and our first packet.
@@ -346,9 +377,20 @@ priv fn push_command(mut out: std.bytes.Bytes, command: str) {
     for _ in command.len()..COMMAND_SIZE { out.push_byte(0) }
 }
 
+/// The size of a message with everything around it.
+priv fn message_size(stage: Stage, command: str, payload: u64) -> u64 {
+    if stage == Stage.Plain { return HEADER_V1 + payload }
+    let has_short = false
+    for name in SHORT_NAMES { if name == command { has_short = true } }
+    PACKET_OVERHEAD + payload + if has_short { 1 } else { 1 + COMMAND_SIZE }
+}
+
 /// Adds a message to `output`, or keeps it until the encryption is ready.
 pub fn Transport.send(mut t: Transport, command: str, payload: [u8]) {
     assert command.len() <= COMMAND_SIZE && payload.len() <= MAX_PAYLOAD
+    if t.stage == Stage.Plain || t.stage == Stage.Ready {
+        count_message(mut t.sent, command, message_size(t.stage, command, payload.len()))
+    }
     if t.stage == Stage.Plain {
         t.output.push_bytes(t.magic)
         push_command(mut t.output, command)

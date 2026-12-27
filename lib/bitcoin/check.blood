@@ -156,11 +156,19 @@ pub fn legacy_sigops(script: [u8]) -> u64 {
 /// `script` package has `check_signet_signature` for it.
 pub fn check_block(block: Block, params: Params) fails { Reject } {
     if !check_pow(block.header.hash(), block.header.bits, params) { fail .HighHash }
+    check_merkle_root(block)?
+    check_block_body(block)?
+}
 
+/// Checks that the header has the block's transactions, and only once each.
+pub fn check_merkle_root(block: Block) fails { Reject } {
     let merkle = block.merkle_root()
     if merkle.root != block.header.merkle_root { fail .MerkleRootMismatch }
     if merkle.mutated { fail .DuplicateTx }
+}
 
+/// The part of [[check_block]] that isn't about the header.
+pub fn check_block_body(block: Block) fails { Reject } {
     if block.txs.is_empty() || block.size(.Strip) * WITNESS_SCALE > MAX_BLOCK_WEIGHT {
         fail .BlockLength
     }

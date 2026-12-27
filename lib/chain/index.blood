@@ -23,6 +23,8 @@ pub struct Entry {
     pub data: Option<Place> = .None
     /// What undoes the block. Only blocks that have been in the best chain have it.
     pub undo: Option<Place> = .None
+    /// How many transactions it has, or 0 until they've arrived.
+    pub tx_count: u32 = 0
     /// This block or one before it breaks a rule.
     pub failed: bool = false
     /// This block and every one before it have data.
@@ -149,4 +151,11 @@ pub fn Index.locator(ix: Index, at: u32) -> Vec<bitcoin.Hash256> {
         if out.len() > 10 { step *= 2 }
         next = ix.ancestor(next, if height > step { height - step } else { 0 })
     }
+}
+
+/// Takes out the entry that was added last.
+priv fn remove_last(mut ix: Index) {
+    let last = ix.entries.len() - 1
+    let _ = ix.by_hash.remove(ix.entries[last].hash)
+    ix.entries.truncate(last)
 }

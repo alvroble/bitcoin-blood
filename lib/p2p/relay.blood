@@ -1,6 +1,8 @@
 /// Transactions that go from node to node.
 namespace p2p
 
+priv const BLOCKS_IN_STATS: u64 = 6
+priv const RESEND_INTERVAL: i64 = 10 * MIN_MS
 priv const INBOUND_INV_INTERVAL: i64 = 5 * SECOND
 priv const OUTBOUND_INV_INTERVAL: i64 = 2 * SECOND
 // How many transactions to announce at once: 14 per second, and more when many wait.
@@ -12,7 +14,7 @@ priv const MAX_EXTRA_TXS: u64 = 100
 
 /// Whether we said to a peer that we take transactions from it.
 priv fn takes_txs(n: Node, i: u64) -> bool {
-    n.config.relay_txs && n.peers[i].kind != Kind.BlocksOnly && n.peers[i].kind != Kind.Feeler
+    (n.config.relay_txs || n.peers[i].may_relay) && n.peers[i].kind != Kind.BlocksOnly && n.peers[i].kind != Kind.Feeler
 }
 
 /// A random time with this average, so that nobody can tell when we got something.
@@ -28,9 +30,9 @@ priv fn wtxid_peers(n: Node) -> bool {
 /// Notes who to ask for a transaction, and when.
 priv fn want_tx(mut n: Node, peer: u64, hash: bitcoin.Hash256, by_witness: bool, now: Now) {
     let .Some(i) = n.find(peer) else { return }
-    let first = n.peers[i].kind != Kind.Inbound
-    let delay = n.downloads.delay(peer, first, by_witness, wtxid_peers(n))
-    n.downloads.announced(peer, hash, by_witness, first, now.ms + delay)
+    let first = n.peers[i].kind != Kind.Inbound || n.peers[i].is_trusted
+    let delay = n.downloads.delay(peer, first, n.peers[i].may_relay, by_witness, wtxid_peers(n))
+    n.downloads.announced(peer, hash, by_witness, first, n.peers[i].may_relay, now.ms + delay)
 }
 
 /// Asks for the parents of a transaction that we don't have. Peers only have to know them by txid.
@@ -77,7 +79,10 @@ priv fn keep_extra(mut n: Node, tx: bitcoin.Tx) {
 priv fn note_removed(mut n: Node) {
     let removed = n.pool.take_removed()
     n.fees.left(removed)
-    for r in removed { keep_extra(mut n, r.tx) }
+    for r in removed {
+        let _ = n.unsent.remove(r.txid)
+        keep_extra(mut n, r.tx)
+    }
 }
 
 /// A transaction is in the pool now: tells everyone.
@@ -102,6 +107,52 @@ pub fn Node.submit_tx(
     }
     note_removed(mut n)
     done?
+}
+
+/// Announces a transaction in the pool to everyone. If it's new here, it does it again later until some peer
+/// asks for it.
+pub fn Node.broadcast(mut n: Node, txid: bitcoin.Hash256, is_new: bool) {
+    if n.pool.find(txid) is .None { return }
+    if is_new { let _ = n.unsent.insert(txid) }
+    announce_to_all(mut n, txid)
+}
+
+priv fn announce_to_all(mut n: Node, txid: bitcoin.Hash256) {
+    for i in 0..n.peers.len() {
+        if n.peers[i].is_ready && n.peers[i].wants_txs && !n.peers[i].to_announce.contains(txid) { n.peers[i].to_announce.push(txid) }
+    }
+}
+
+/// What happened to a package, and what left the pool for it.
+pub struct Submitted {
+    pub result: mempool.PackageResult
+    pub replaced: Vec<bitcoin.Hash256>
+}
+
+/// Tries to put a transaction and its parents in the pool. See [[mempool.accept_package]].
+pub fn Node.submit_package(
+    mut n: Node,
+    txs: [bitcoin.Tx],
+    max_rate: i64,
+    now: Now,
+) -> Submitted needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
+    note_removed(mut n)
+    let result = mempool.accept_package(mut n.pool, mut n.chain, txs, now.wall, max_rate)?
+    for k in 0..result.outcomes.len() {
+        if result.outcomes[k] is .Accepted(a) {
+            if !n.is_syncing { if n.pool.find(a.txid) is .Some(id) { n.fees.entered(n.pool.entry(id)) } }
+            entered(mut n, txs[k], a.txid, a.wtxid)
+        }
+    }
+    let removed = n.pool.take_removed()
+    n.fees.left(removed)
+    let replaced: Vec<bitcoin.Hash256> = []
+    for r in removed {
+        if r.why == mempool.Removal.Replaced { replaced.push(r.txid) }
+        let _ = n.unsent.remove(r.txid)
+        keep_extra(mut n, r.tx)
+    }
+    Submitted { result, replaced }
 }
 
 /// Remembers not to ask again for a transaction that was refused.
@@ -207,7 +258,11 @@ priv fn on_tx(
     n.peers[i].known_txs.insert(if n.peers[i].wtxid_relay { wtxid } else { txid })
     n.downloads.answered(peer, txid)
     if wtxid != txid { n.downloads.answered(peer, wtxid) }
-    if n.downloads.has(n.pool, wtxid, true, false) { return }
+    if n.downloads.has(n.pool, wtxid, true, false) {
+        // Someone we trust may want everyone to hear about it again.
+        if n.peers[i].permissions.contains("forcerelay") && n.pool.find(txid) is .Some(_) { announce_to_all(mut n, txid) }
+        return
+    }
     if n.downloads.too_cheap.has(wtxid) {
         try_with_child(mut n, peer, tx, txid, now)?
     } else {
@@ -251,6 +306,7 @@ priv fn serve_tx(mut n: Node, i: u64, item: Inventory, mut missing: Vec<Inventor
         missing.push(item)
         return 0
     }
+    let _ = n.unsent.remove(tx.txid())
     let bytes = tx.encode(if item.kind == INV_TX { .Strip } else { .Include })
     let size = bytes.len()
     send(mut n, i, "tx", bytes)
@@ -258,6 +314,17 @@ priv fn serve_tx(mut n: Node, i: u64, item: Inventory, mut missing: Vec<Inventor
 }
 
 /// Follows the chain with everything that depends on it.
+priv fn count_block(mut n: Node, height: u32, block: bitcoin.Block, removed: [mempool.Removed]) {
+    let stats = BlockStats { height, weight: 0, known_weight: 0 }
+    for k in 1..block.txs.len() { stats.weight += block.txs[k].weight() }
+    for r in removed {
+        let _ = n.unsent.remove(r.txid)
+        if r.why == mempool.Removal.Mined { stats.known_weight += r.tx.weight() }
+    }
+    if n.block_stats.len() >= BLOCKS_IN_STATS { let _ = try n.block_stats.remove(0) }
+    n.block_stats.push(stats)
+}
+
 priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fails { chain.ChainError } {
     let steps = n.chain.take_steps()
     if steps.is_empty() { return }
@@ -278,6 +345,7 @@ priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fa
                 let removed = n.pool.take_removed()
                 n.fees.left(removed)
                 n.fees.block_connected(height, removed)
+                count_block(mut n, height, block, removed)
                 n.downloads.block_connected(block)
                 n.last_block_txs.clear()
                 for tx in block.txs {
@@ -303,13 +371,19 @@ priv fn follow_chain(mut n: Node, now: Now) needs { std.sys.Fs, secp.Native } fa
 
 /// Asks for transactions, and tells peers about ours and what they have to pay.
 priv fn tick_txs(mut n: Node, now: Now) {
+    if now.ms >= n.next_resend {
+        n.next_resend = now.ms + RESEND_INTERVAL + random_delay(mut n, RESEND_INTERVAL / 4)
+        for txid in n.unsent.items() {
+            announce_to_all(mut n, txid)
+        }
+    }
     let asks = n.downloads.due(n.pool, now.ms)
     for i in 0..n.peers.len() {
         if !n.peers[i].is_ready { continue }
         let list: Vec<Inventory> = []
         for ask in asks {
             if ask.peer != n.peers[i].id { continue }
-            list.push(Inventory { kind: if ask.by_witness { INV_WTX } else { INV_TX | INV_WITNESS }, hash: ask.hash })
+            list.push(Inventory { kind: if ask.by_witness { INV_WTX } else if n.peers[i].services & NODE_WITNESS != 0 { INV_TX | INV_WITNESS } else { INV_TX }, hash: ask.hash })
             if list.len() == INV_MAX {
                 send(mut n, i, "getdata", encode_inventory(list))
                 list = []
@@ -317,7 +391,7 @@ priv fn tick_txs(mut n: Node, now: Now) {
         }
         if !list.is_empty() { send(mut n, i, "getdata", encode_inventory(list)) }
         send_fee_filter(mut n, i, now)
-        if !n.peers[i].wants_txs || now.ms < n.peers[i].next_inv { continue }
+        if !n.peers[i].wants_txs || (now.ms < n.peers[i].next_inv && !n.peers[i].is_trusted) { continue }
         if n.peers[i].kind == Kind.Inbound {
             if now.ms >= n.next_inbound_inv { n.next_inbound_inv = now.ms + random_delay(mut n, INBOUND_INV_INTERVAL) }
             n.peers[i].next_inv = n.next_inbound_inv
@@ -383,16 +457,18 @@ priv fn announce_txs(mut n: Node, i: u64) {
 
 /// Rounds a rate to one of a few values, so that it doesn't tell this node from others.
 priv fn round_rate(mut n: Node, rate: i64) -> i64 {
+    if rate <= 0 { return 0 }
     let before = 0.0
     let next = (mempool.MIN_RELAY_RATE / 2).to_f64()
     while next <= 10_000_000.0 && next < rate.to_f64() {
         before = next
         next = next * 1.1
     }
-    if rate > 0 && (next > 10_000_000.0 || n.random.below(3) != 0) { before.to_i64() } else { next.to_i64() }
+    if next > 10_000_000.0 || n.random.below(3) != 0 { before.to_i64() } else { next.to_i64() }
 }
 
 priv fn send_fee_filter(mut n: Node, i: u64, now: Now) {
+    if n.peers[i].permissions.contains("forcerelay") { return }
     if !takes_txs(n, i) || n.peers[i].version < FEE_FILTER_VERSION { return }
     let rate = n.pool.floor(now.wall)
     if n.is_syncing {
@@ -403,7 +479,7 @@ priv fn send_fee_filter(mut n: Node, i: u64, now: Now) {
     }
     let sent = n.peers[i].fee_sent
     if now.ms >= n.peers[i].next_fee_filter {
-        let shown = std.num.max(round_rate(mut n, rate), mempool.MIN_RELAY_RATE)
+        let shown = std.num.max(round_rate(mut n, rate), n.pool.policy.min_relay_rate)
         if shown != sent {
             send(mut n, i, "feefilter", encode_nonce(shown.cast_unsigned()))
             n.peers[i].fee_sent = shown

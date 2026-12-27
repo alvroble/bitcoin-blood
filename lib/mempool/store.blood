@@ -3,7 +3,8 @@ namespace mempool
 priv const STORE_VERSION: u64 = 1
 
 /// Every transaction in the pool, in the format of Bitcoin Core's `mempool.dat`, version 1.
-pub fn Pool.encode(p: Pool) -> std.bytes.Bytes {
+/// `unsent` are the ones that nobody has asked for yet.
+pub fn Pool.encode(p: Pool, unsent: Set<bitcoin.Hash256>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(STORE_VERSION)
     out.push_u64_le(p.len())
@@ -20,8 +21,8 @@ pub fn Pool.encode(p: Pool) -> std.bytes.Bytes {
         out.push_bytes(txid.bytes)
         out.push_u64_le(p.delta(txid).cast_unsigned())
     }
-    // The ones that nobody has asked for yet, which we don't keep.
-    bitcoin.push_size(mut out, 0)
+    bitcoin.push_size(mut out, unsent.len())
+    for txid in unsent.items() { out.push_bytes(txid.bytes) }
     out
 }
 
@@ -42,13 +43,25 @@ pub enum LoadError {
     Chain(chain.ChainError)
 }
 
+/// How much to believe of what a file says about its transactions.
+pub struct LoadOptions {
+    /// When they entered.
+    pub times: bool = true
+    /// What they count as paying besides the fee.
+    pub deltas: bool = true
+    /// Which ones nobody has asked for.
+    pub unsent: bool = true
+}
+
 /// Puts back what [[Pool.encode]] wrote, except what's too old or no longer fits. Returns how many
-/// transactions entered.
+/// transactions entered, and adds to `unsent` the ones among them that nobody had asked for.
 pub fn Pool.load(
     mut p: Pool,
     mut c: chain.Chain,
     bytes: [u8],
     now: i64,
+    options: LoadOptions,
+    mut unsent: Set<bitcoin.Hash256>,
 ) -> u64 needs { std.sys.Fs, secp.Native } fails { LoadError } {
     let d = bitcoin.Decoder.new(bytes)
     if read_i64(mut d)? != STORE_VERSION.to_i64() { fail .Version }
@@ -57,9 +70,10 @@ pub fn Pool.load(
     for _ in 0..count {
         let tx = bitcoin.Tx.read(mut d) catch { e => fail .Decode(e) }
         let time = read_i64(mut d)?
+        if !options.times { time = now }
         let delta = read_i64(mut d)?
-        if delta != 0 { p.prioritise(tx.txid(), delta) }
-        if time <= now - EXPIRY { continue }
+        if delta != 0 && options.deltas { p.prioritise(tx.txid(), delta) }
+        if time <= now - p.policy.expiry { continue }
         match try check_one(mut p, mut c, tx, now, Mode {}) {
             .Ok(ready) => {
                 enter(mut p, c, ready, time, false)
@@ -73,7 +87,13 @@ pub fn Pool.load(
     let deltas = d.read_size() catch { e => fail .Decode(e) }
     for _ in 0..deltas {
         let txid = d.read_hash() catch { e => fail .Decode(e) }
-        p.prioritise(txid, read_i64(mut d)?)
+        let delta = read_i64(mut d)?
+        if options.deltas { p.prioritise(txid, delta) }
+    }
+    let waiting = d.read_size() catch { e => fail .Decode(e) }
+    for _ in 0..waiting {
+        let txid = d.read_hash() catch { e => fail .Decode(e) }
+        if options.unsent && p.find(txid) is .Some(_) { let _ = unsent.insert(txid) }
     }
     entered
 }

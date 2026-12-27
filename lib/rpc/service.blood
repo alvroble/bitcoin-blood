@@ -1,0 +1,239 @@
+namespace rpc
+
+/// What the methods need to know about how the node runs.
+pub struct Options {
+    /// Where the node keeps everything.
+    pub dir: str = ""
+    pub log_path: str = ""
+    pub mining: mining.Options = mining.Options {}
+    /// Connections that we open are encrypted if the other side can.
+    pub encrypt: bool = true
+    /// Old parts of the answers that someone still wants.
+    pub deprecated: Vec<str> = []
+    /// Whether to keep an index of transactions.
+    pub index_txs: bool = false
+}
+
+/// What the methods keep between calls.
+pub struct Service {
+    pub options: Options
+    /// Someone asked the node to stop.
+    pub is_stopping: bool
+    /// The transactions from the last time are back in the pool.
+    pub is_loaded: bool
+    /// The last block in the index of transactions, and the tip when it had them all.
+    pub indexed_height: u32
+    pub indexed_tip: Option<u32>
+    // The calls that wait for something, and since when.
+    priv waiting: Vec<(str, i64)>
+    priv started: i64
+    // The last block template, and what it was made from.
+    priv template: Option<mining.Template>
+    priv template_tip: bitcoin.Hash256
+    priv template_changes: u64
+    priv template_time: i64
+    // The weight and the number of transactions of the last template.
+    priv last_template: Option<(i64, u64)>
+}
+
+pub fn Service.new(move options: Options) -> Service needs { std.sys.Clock } {
+    Service {
+        options
+        is_stopping: false
+        is_loaded: false
+        indexed_height: 0
+        indexed_tip: .None
+        waiting: []
+        started: real_ms()
+        template: .None
+        template_tip: bitcoin.Hash256.ZERO
+        template_changes: 0
+        template_time: 0
+        last_template: .None
+    }
+}
+
+/// The time for waits and limits, which `setmocktime` doesn't change.
+priv fn real_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// When a call came, for the methods that wait.
+@derive(Copy)
+pub struct Arrival {
+    pub ms: i64
+    pub tip: bitcoin.Hash256
+    pub changes: u64
+}
+
+/// Runs a method. Fails with `.Wait` if there's no answer yet.
+pub fn Service.call(
+    mut v: Service,
+    mut n: p2p.Node,
+    mut s: p2p.Server,
+    name: str,
+    params: Json,
+    arrival: Arrival,
+) -> Json needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, secp.Native, p2p.Sockets
+} fails { Problem } {
+    let method: Option<Method> = .None
+    for m in methods() { if m.name == name { method = .Some(m.clone()) } }
+    let .Some(m) = method else { fail problem(METHOD_NOT_FOUND, "Method not found") }
+    let a = check_params(m, params)?
+    let now = s.now()
+    match name {
+        "getbestblockhash" => hash_text(n.chain.tip_hash()),
+        "getblock" => getblock(n, a)?,
+        "getblockchaininfo" => getblockchaininfo(n, now),
+        "getblockcount" => uint_of(n.chain.height().to_u64()),
+        "getblockfrompeer" => getblockfrompeer(mut n, a, now)?,
+        "getblockhash" => getblockhash(n, a)?,
+        "getblockheader" => getblockheader(n, a)?,
+        "getblockstats" => getblockstats(n, a)?,
+        "getchainstates" => getchainstates(n, now),
+        "getchaintips" => getchaintips(n),
+        "getchaintxstats" => getchaintxstats(n, a)?,
+        "getdeploymentinfo" => getdeploymentinfo(n, a)?,
+        "getdifficulty" => real(difficulty(tip_bits(n))),
+        "gettxout" => gettxout(mut n, a)?,
+        "gettxoutproof" => gettxoutproof(v, mut n, a)?,
+        "gettxoutsetinfo" => gettxoutsetinfo(mut n, a)?,
+        "scantxoutset" => scantxoutset(mut n, a)?,
+        "verifychain" => verifychain(mut n, a, now)?,
+        "verifytxoutproof" => verifytxoutproof(n, a)?,
+        "preciousblock" | "invalidateblock" | "reconsiderblock" => change_chain(mut n, a, name, now)?,
+        "waitforblock" | "waitforblockheight" | "waitfornewblock" => wait_for_block(v, n, a, name, arrival, real_ms())?,
+        "getmempoolancestors" => getmempoolfamily(v, n, a, true)?,
+        "getmempooldescendants" => getmempoolfamily(v, n, a, false)?,
+        "getmempoolcluster" => getmempoolcluster(n, a)?,
+        "getmempoolentry" => describe_entry(v, n, find_in_pool(n, a.hash(0, "txid")?)?),
+        "getmempoolfeeratediagram" => getmempoolfeeratediagram(n),
+        "getmempoolinfo" => getmempoolinfo(v, mut n, now),
+        "getrawmempool" => getrawmempool(v, n, a)?,
+        "gettxspendingprevout" => gettxspendingprevout(n, a)?,
+        "importmempool" => importmempool(mut n, a, now)?,
+        "savemempool" => {
+            let path = "${v.options.dir}/mempool.dat"
+            std.sys.Fs.write_atomic(path, n.pool.encode(n.unsent)) catch { _ => fail problem(MISC_ERROR, "Unable to dump mempool to disk") }
+            let out = Json.object()
+            out.set("filename", text(path))
+            out
+        }
+        "getorphantxs" => getorphantxs(n, a)?,
+        "sendrawtransaction" => sendrawtransaction(mut n, a, now)?,
+        "submitpackage" => submitpackage(mut n, a, now)?,
+        "testmempoolaccept" => testmempoolaccept(mut n, a, now)?,
+        "createrawtransaction" => createrawtransaction(n, a)?,
+        "decoderawtransaction" => decoderawtransaction(n, a)?,
+        "decodescript" => decodescript(n, a)?,
+        "getrawtransaction" => getrawtransaction(v, mut n, a)?,
+        "estimatesmartfee" => estimatesmartfee(v, mut n, a, now)?,
+        "estimaterawfee" => estimaterawfee(n, a)?,
+        "getblocktemplate" => getblocktemplate(mut v, mut n, a, arrival, real_ms(), now)?,
+        "getmininginfo" => getmininginfo(v, n, now)?,
+        "getnetworkhashps" => real(network_hashes(n, a.int_or(0, 120)?, a.int_or(1, -1)?)?),
+        "getprioritisedtransactions" => getprioritisedtransactions(n),
+        "prioritisetransaction" => prioritisetransaction(mut n, a)?,
+        "submitblock" => submitblock(mut n, a, now)?,
+        "submitheader" => submitheader(mut n, a, now)?,
+        "generateblock" => generateblock(mut v, mut n, a, now)?,
+        "generatetoaddress" => {
+            let .Some(script) = address.script_of(a.text(1)?, n.chain.params.network) else {
+                fail problem(BAD_ADDRESS_OR_KEY, "Error: Invalid address")
+            }
+            generate(mut v, mut n, script, a.int(0)?, a.int_or(2, 1_000_000)?, now)?
+        }
+        "generatetodescriptor" => {
+            let script = read_descriptor(a.text(1)?, n.chain.params.network)?
+            generate(mut v, mut n, script, a.int(0)?, a.int_or(2, 1_000_000)?, now)?
+        }
+        "generate" => fail problem(METHOD_NOT_FOUND, "generate\n\nhas been replaced by the -generate cli option. Refer to -help for more information.\n"),
+        "addconnection" => addconnection(v, mut n, mut s, a)?,
+        "addnode" => addnode(v, mut n, mut s, a)?,
+        "addpeeraddress" => addpeeraddress(mut n, a, now)?,
+        "disconnectnode" => disconnectnode(mut n, a, now)?,
+        "getaddednodeinfo" => getaddednodeinfo(n, s, a)?,
+        "getconnectioncount" => uint_of(n.peers.len()),
+        "getnettotals" => getnettotals(s),
+        "getnetworkinfo" => getnetworkinfo(v, n),
+        "getpeerinfo" => getpeerinfo(n, s, now),
+        "listbanned" => .List([]),
+        "clearbanned" => .Null,
+        "ping" => {
+            n.ping_all(now)
+            .Null
+        }
+        "sendmsgtopeer" => sendmsgtopeer(mut n, a)?,
+        "getmemoryinfo" => getmemoryinfo(n),
+        "getrpcinfo" => getrpcinfo(v, name),
+        "help" => help_or_fail(a)?,
+        "logging" => Json.object(),
+        "stop" => {
+            v.is_stopping = true
+            text("Bitcoin Blood stopping")
+        }
+        "uptime" => int((real_ms() - v.started) / 1000),
+        "getindexinfo" => {
+            let out = Json.object()
+            if v.options.index_txs && (!a.has(0) || a.text(0)? == "txindex") {
+                let one = Json.object()
+                one.set("synced", flag(v.indexed_height == n.chain.height()))
+                one.set("best_block_height", uint_of(v.indexed_height.to_u64()))
+                out.set("txindex", one)
+            }
+            out
+        }
+        "getdescriptorinfo" => getdescriptorinfo(n, a)?,
+        "validateaddress" => validateaddress(n, a)?,
+        "echo" | "echojson" => .List(a.values.clone()),
+        "syncwithvalidationinterfacequeue" => .Null,
+        "setmocktime" => {
+            only_regtest(n, name)?
+            let time = as_int(a.at(0))?
+            if time < 0 || time > 0xffffffff {
+                fail problem(BAD_PARAMETER, "Mocktime must be in the range [0, 4294967295], not $time.")
+            }
+            s.set_time(if time == 0 { Option<i64>.None } else { .Some(time) })
+            .Null
+        }
+        "mockscheduler" => {
+            only_regtest(n, name)?
+            let seconds = as_int(a.at(0))?
+            if seconds <= 0 || seconds > 3600 { fail problem(MISC_ERROR, "delta_time must be between 1 and 3600 seconds (1 hr)") }
+            s.skip(seconds)
+            .Null
+        }
+        _ => fail problem(METHOD_NOT_FOUND, "Method not found"),
+    }
+}
+
+priv fn only_regtest(n: p2p.Node, name: str) fails { Problem } {
+    if n.chain.params.network != bitcoin.Network.Regtest { fail problem(MISC_ERROR, "$name is for regression testing (-regtest mode) only") }
+}
+
+priv fn help_or_fail(a: Args) -> Json fails { Problem } { text(help(if a.has(0) { a.text(0)? } else { "" })) }
+
+priv fn getmemoryinfo(n: p2p.Node) -> Json {
+    let locked = Json.object()
+    for name in ["used", "free", "total", "locked", "chunks_used", "chunks_free"] { locked.set(name, uint_of(0)) }
+    let out = Json.object()
+    out.set("locked", locked)
+
+    out
+}
+
+priv fn getrpcinfo(v: Service, name: str) -> Json needs { std.sys.Clock } {
+    let command = Json.object()
+    command.set("method", text(name))
+    command.set("duration", uint_of(0))
+    let out = Json.object()
+    let commands: Vec<Json> = [command]
+    for other in v.waiting {
+        let one = Json.object()
+        one.set("method", text(other.0))
+        one.set("duration", int((real_ms() - other.1) * 1000))
+        commands.push(one)
+    }
+    out.set("active_commands", .List(commands))
+    out.set("logpath", text(v.options.log_path))
+    out
+}

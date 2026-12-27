@@ -1,0 +1,69 @@
+namespace rpc
+
+priv fn echo(text: str) -> Option<str> {
+    match try Json.parse(std.bytes.of_str(text)) {
+        .Ok(j) => .Some(j.to_text()),
+        .Err(_) => .None,
+    }
+}
+
+test "JSON comes back as it was, and broken JSON doesn't" {
+    for good in ["null", "true", "[]", "{}", "[1,-2.50,\"a\\\"b\"]", "{\"a\":{\"b\":[null]},\"c\":0.00000001}"] { assert echo(good) == .Some(good.clone()) }
+    assert echo(" { \"a\" : [ 1 , 2 ] } ") == .Some("{\"a\":[1,2]}")
+    assert echo("\"\\u00e1\\ud83d\\ude00\"") == .Some("\"á😀\"")
+    let taken: Vec<str> = []
+    for bad in ["", "[1,]", "{\"a\"}", "01", "1.", "nul", "\"a", "[1] 2", "\"\\ud83d\"", "+1"] { if echo(bad) is .Some(_) { taken.push(bad.clone()) } }
+    assert taken == []
+    // Nobody can use up our stack.
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100_000 { deep.push_byte(0x5b) }
+    assert (try Json.parse(deep)).is_err()
+}
+
+test "amounts are exact" {
+    assert read_amount("0.00000001") == .Some(1)
+    assert read_amount("20999999.9769") == .Some(2_099_999_997_690_000)
+    assert read_amount("1e-8") == .Some(1)
+    assert read_amount("0.1e1") == .Some(100_000_000)
+    for bad in ["0.000000001", "-1", "21000001", "1e20", "", "x", "1e-9"] { assert read_amount(bad) is .None }
+}
+
+priv fn requests(text: str) -> Vec<str> {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(std.bytes.of_str(text))
+    let out: Vec<str> = []
+    loop {
+        match try next_request(mut input) {
+            .Ok(.Some(r)) => out.push("${r.method} ${r.path} ${std.bytes.to_str_ascii(r.body) ?? "?"} ${r.keep_open}"),
+            .Ok(.None) => return out,
+            .Err(e) => {
+                out.push("$e")
+                return out
+            }
+        }
+    }
+}
+
+test "HTTP requests arrive whole, one after another" {
+    let one = "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]"
+    assert requests("$one$one") == ["POST / [] true", "POST / [] true"]
+    assert requests("POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n[]") == []
+    assert requests("POST /x HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n1\r\n]\r\n0\r\n\r\n") == ["POST /x [] false"]
+    assert requests("nonsense\r\n\r\n").len() == 1
+    assert requests("POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n") == ["BadRequest.TooLarge"]
+}
+
+priv fn login(pair: str) -> Option<str> { .Some("Basic ${std.enc.base64_str(std.bytes.of_str(pair), std.enc.Base64.Standard)}") }
+
+test "only users with their password get in" {
+    // The example in Bitcoin Core's functional tests.
+    let line = "rt:93648e835a54c573682c2eb19f882535$$7681e9c5b74bdd85e78166031d2058e1069b3ed7ed967c93fc63abba06f31144"
+    let users: Vec<User> = [User.Plain { name: "ana", password: "a:b" }]
+    users.push(User.parse(line) ?? User.Plain { name: "", password: "" })
+    assert is_allowed(users, login("ana:a:b"))
+    assert is_allowed(users, login("rt:cA773lm788buwYe4g4WT+05pKyNruVKjQ25x3n0DQcM="))
+    for bad in ["ana:a", "rt:x", "ana", ":", ""] { assert !is_allowed(users, login(bad)) }
+    assert !is_allowed(users, .None)
+    assert !is_allowed([], login(":"))
+    assert User.parse("rt:nothing") is .None
+}

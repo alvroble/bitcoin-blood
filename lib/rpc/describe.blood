@@ -1,0 +1,229 @@
+/// Transactions and blocks as JSON.
+namespace rpc
+
+priv fn kind_text(kind: mempool.ScriptKind) -> str {
+    match kind {
+        .Unknown => "nonstandard",
+        .Anchor => "anchor",
+        .Key => "pubkey",
+        .KeyHash => "pubkeyhash",
+        .ScriptHash => "scripthash",
+        .Multisig { needed: _, keys: _ } => "multisig",
+        .Data => "nulldata",
+        .WitnessKeyHash => "witness_v0_keyhash",
+        .WitnessScriptHash => "witness_v0_scripthash",
+        .Taproot => "witness_v1_taproot",
+        .WitnessUnknown => "witness_unknown",
+    }
+}
+
+priv const OP_NAMES: str = "NOP VER IF NOTIF VERIF VERNOTIF ELSE ENDIF VERIFY RETURN TOALTSTACK FROMALTSTACK 2DROP 2DUP 3DUP 2OVER 2ROT 2SWAP IFDUP DEPTH DROP DUP NIP OVER PICK ROLL ROT SWAP TUCK CAT SUBSTR LEFT RIGHT SIZE INVERT AND OR XOR EQUAL EQUALVERIFY RESERVED1 RESERVED2 1ADD 1SUB 2MUL 2DIV NEGATE ABS NOT 0NOTEQUAL ADD SUB MUL DIV MOD LSHIFT RSHIFT BOOLAND BOOLOR NUMEQUAL NUMEQUALVERIFY NUMNOTEQUAL LESSTHAN GREATERTHAN LESSTHANOREQUAL GREATERTHANOREQUAL MIN MAX WITHIN RIPEMD160 SHA1 SHA256 HASH160 HASH256 CODESEPARATOR CHECKSIG CHECKSIGVERIFY CHECKMULTISIG CHECKMULTISIGVERIFY NOP1 CHECKLOCKTIMEVERIFY CHECKSEQUENCEVERIFY NOP4 NOP5 NOP6 NOP7 NOP8 NOP9 NOP10 CHECKSIGADD"
+
+priv fn op_name(op: u8, names: [str]) -> str {
+    if op == script.OP_1NEGATE { return "-1" }
+    if op == script.OP_RESERVED { return "OP_RESERVED" }
+    if op >= script.OP_1 && op <= script.OP_16 { return "${op - script.OP_1 + 1}" }
+    let k = op.to_u64() - script.OP_NOP.to_u64()
+    if op == 0xff { "OP_INVALIDOPCODE" } else if k < names.len() { "OP_${names[k]}" } else { "OP_UNKNOWN" }
+}
+
+/// The type at the end of a signature, if that's what the bytes are.
+priv fn signature_type(data: [u8]) -> Option<str> {
+    if data.len() < 9 || !script.is_strict_der(data) { return .None }
+    match data[data.len() - 1] {
+        0x01 => .Some("ALL"),
+        0x02 => .Some("NONE"),
+        0x03 => .Some("SINGLE"),
+        0x81 => .Some("ALL|ANYONECANPAY"),
+        0x82 => .Some("NONE|ANYONECANPAY"),
+        0x83 => .Some("SINGLE|ANYONECANPAY"),
+        _ => .None,
+    }
+}
+
+priv fn assembly(s: [u8], signatures: bool) -> str {
+    let out: Vec<str> = []
+    let names = OP_NAMES.split(" ")
+    let at: u64 = 0
+    while at < s.len() {
+        let .Some(ins) = script.next_instruction(s, mut at) else {
+            out.push("[error]")
+            break
+        }
+        let data = s[ins.start..ins.end]
+        if ins.op > script.OP_PUSHDATA4 {
+            out.push(op_name(ins.op, names))
+        } else if data.len() <= 4 {
+            out.push("${script.decode_number(data, false, 4) catch { _ => 0i64 }}")
+        } else {
+            let kind: Option<str> = if signatures && !chain.is_unspendable(s) { signature_type(data) } else { .None }
+            if kind is .Some(name) { out.push("${std.enc.hex_str(data[0..data.len() - 1])}[$name]") } else { out.push(std.enc.hex_str(data)) }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn describe_script(s: [u8], network: bitcoin.Network, with_hex: bool) -> Json {
+    let out = Json.object()
+    out.set("asm", text(assembly(s, false)))
+    out.set("desc", text(describe_descriptor(s, network)))
+    if with_hex { out.set("hex", hex_text(s)) }
+    if address.address_of(s, network) is .Some(a) { out.set("address", text(a)) }
+    out.set("type", text(kind_text(mempool.script_kind(s))))
+    out
+}
+
+/// What to say about a transaction besides what it contains.
+priv struct TxView {
+    priv network: bitcoin.Network
+    priv with_hex: bool = true
+    /// What it spends, if it's known.
+    priv spent: Option<Vec<chain.Coin>> = .None
+    /// Also show `spent`, and not only the fee.
+    priv with_spent: bool = false
+}
+
+priv fn describe_tx(tx: bitcoin.Tx, how: TxView, mut out: Json) {
+    out.set("txid", hash_text(tx.txid()))
+    out.set("hash", hash_text(tx.wtxid()))
+    out.set("version", uint_of(tx.version.to_u64()))
+    out.set("size", uint_of(tx.size(.Include)))
+    out.set("vsize", uint_of((tx.weight() + 3) / 4))
+    out.set("weight", uint_of(tx.weight()))
+    out.set("locktime", uint_of(tx.lock_time.to_u64()))
+    let total_in: i64 = 0
+    let total_out: i64 = 0
+    let inputs: Vec<Json> = []
+    for k in 0..tx.inputs.len() {
+        let input = tx.inputs[k]
+        let one = Json.object()
+        if tx.is_coinbase() {
+            one.set("coinbase", hex_text(input.script_sig))
+        } else {
+            one.set("txid", hash_text(input.prevout.txid))
+            one.set("vout", uint_of(input.prevout.index.to_u64()))
+            let sig = Json.object()
+            sig.set("asm", text(assembly(input.script_sig, true)))
+            sig.set("hex", hex_text(input.script_sig))
+            one.set("scriptSig", sig)
+        }
+        if !input.witness.is_empty() { one.set("txinwitness", .List([hex_text(item) for item in input.witness])) }
+        if how.spent is .Some(coins) {
+            total_in += coins[k].output.value
+            if how.with_spent {
+                let before = Json.object()
+                before.set("generated", flag(coins[k].coinbase))
+                before.set("height", uint_of(coins[k].height.to_u64()))
+                before.set("value", amount(coins[k].output.value))
+                before.set("scriptPubKey", describe_script(coins[k].output.script_pubkey, how.network, true))
+                one.set("prevout", before)
+            }
+        }
+        one.set("sequence", uint_of(input.sequence.to_u64()))
+        inputs.push(one)
+    }
+    out.set("vin", .List(inputs))
+    let outputs: Vec<Json> = []
+    for k in 0..tx.outputs.len() {
+        total_out += tx.outputs[k].value
+        let one = Json.object()
+        one.set("value", amount(tx.outputs[k].value))
+        one.set("n", uint_of(k))
+        one.set("scriptPubKey", describe_script(tx.outputs[k].script_pubkey, how.network, true))
+        outputs.push(one)
+    }
+    out.set("vout", .List(outputs))
+    if how.spent is .Some(_) { out.set("fee", amount(total_in - total_out)) }
+    if how.with_hex { out.set("hex", hex_text(tx.encode(.Include))) }
+}
+
+priv fn bits_text(bits: u32) -> Json {
+    let digits = std.enc.hex_str([(bits >> 24).to_u8(), (bits >> 16 & 0xff).to_u8(), (bits >> 8 & 0xff).to_u8(), (bits & 0xff).to_u8()])
+    .Text(digits)
+}
+
+priv fn number_text(n: uint.U256) -> Json { .Text("${bitcoin.Hash256 { bytes: n.to_le_bytes() }}") }
+
+priv fn target_text(bits: u32) -> Json { number_text(bitcoin.expand_bits(bits).value) }
+
+/// How much harder than the easiest one that mainnet allows.
+priv fn difficulty(bits: u32) -> f64 {
+    let value = 65535.0 / (bits & 0xffffff).to_f64()
+    let shift = (bits >> 24).to_u64()
+    while shift < 29 {
+        value *= 256.0
+        shift += 1
+    }
+    while shift > 29 {
+        value /= 256.0
+        shift -= 1
+    }
+    value
+}
+
+priv fn describe_header(c: chain.Chain, at: u32) -> Json {
+    let e = c.index.entries[at.to_u64()]
+    let out = Json.object()
+    let next: Option<u32> = if c.is_active(at) && e.height < c.height() { .Some(c.at_height(e.height + 1)) } else { .None }
+    let confirmations = if c.is_active(at) { (c.height() - e.height).to_i64() + 1 } else { -1i64 }
+    out.set("hash", hash_text(e.hash))
+    out.set("confirmations", int(confirmations))
+    out.set("height", uint_of(e.height.to_u64()))
+    out.set("version", int(e.header.version.to_i64()))
+    out.set("versionHex", bits_text(e.header.version.to_u32()))
+    out.set("merkleroot", hash_text(e.header.merkle_root))
+    out.set("time", uint_of(e.header.time.to_u64()))
+    out.set("mediantime", int(c.index.median_time(at)))
+    out.set("nonce", uint_of(e.header.nonce.to_u64()))
+    out.set("bits", bits_text(e.header.bits))
+    out.set("target", target_text(e.header.bits))
+    out.set("difficulty", real(difficulty(e.header.bits)))
+    out.set("chainwork", number_text(e.work))
+    out.set("nTx", uint_of(e.tx_count.to_u64()))
+    if e.height > 0 { out.set("previousblockhash", hash_text(e.header.prev_block)) }
+    if next is .Some(n) { out.set("nextblockhash", hash_text(c.index.entries[n.to_u64()].hash)) }
+    out
+}
+
+priv fn describe_block(c: chain.Chain, at: u32, block: bitcoin.Block, verbosity: i64) -> Json needs { std.sys.Fs } fails { Problem } {
+    let out = describe_header(c, at)
+    out.set("strippedsize", uint_of(block.size(.Strip)))
+    out.set("size", uint_of(block.size(.Include)))
+    out.set("weight", uint_of(block.weight()))
+    let first = Json.object()
+    first.set("version", uint_of(block.txs[0].version.to_u64()))
+    first.set("locktime", uint_of(block.txs[0].lock_time.to_u64()))
+    first.set("sequence", uint_of(block.txs[0].inputs[0].sequence.to_u64()))
+    first.set("coinbase", hex_text(block.txs[0].inputs[0].script_sig))
+    if !block.txs[0].inputs[0].witness.is_empty() { first.set("witness", hex_text(block.txs[0].inputs[0].witness[0])) }
+    out.set("coinbase_tx", first)
+    let txs: Vec<Json> = []
+    if verbosity == 1 {
+        for tx in block.txs { txs.push(hash_text(tx.txid())) }
+    } else {
+        let spent: Option<Vec<Vec<chain.Coin>>> = .None
+        if c.index.entries[at.to_u64()].undo is .Some(_) { spent = .Some(read_spent(c, at)?) }
+        for k in 0..block.txs.len() {
+            let coins: Option<Vec<chain.Coin>> = .None
+            if k > 0 { if spent is .Some(all) { coins = .Some(all[k - 1].clone()) } }
+            let one = Json.object()
+            describe_tx(block.txs[k], TxView { network: c.params.network, spent: coins, with_spent: verbosity >= 3 }, mut one)
+            txs.push(one)
+        }
+    }
+    out.set("tx", .List(txs))
+    out
+}
+
+priv fn read_spent(c: chain.Chain, at: u32) -> Vec<Vec<chain.Coin>> needs { std.sys.Fs } fails { Problem } {
+    c.read_spent(at) catch { e => fail .Chain(e) }
+}
+
+priv fn read_block(c: chain.Chain, at: u32) -> bitcoin.Block needs { std.sys.Fs } fails { Problem } {
+    if c.index.entries[at.to_u64()].data is .None { fail problem(MISC_ERROR, "Block not available (not fully downloaded)") }
+    c.read_block(at) catch { e => fail .Chain(e) }
+}
+
+priv fn find_block(c: chain.Chain, hash: bitcoin.Hash256) -> u32 fails { Problem } {
+    c.index.find(hash) ?? fail problem(BAD_ADDRESS_OR_KEY, "Block not found")
+}

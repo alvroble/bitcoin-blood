@@ -1,0 +1,365 @@
+namespace rpc
+
+/// How many hashes it takes to find a block, for the best chain up to `height` and the blocks before it.
+priv fn network_hashes(n: p2p.Node, count: i64, height: i64) -> f64 fails { Problem } {
+    if count < -1 || count == 0 { fail problem(BAD_PARAMETER, "Invalid nblocks. Must be a positive number or -1.") }
+    if height < -1 || height > n.chain.height().to_i64() { fail problem(BAD_PARAMETER, "Block does not exist at specified height") }
+    let last = if height < 0 { n.chain.height() } else { height.to_u32() }
+    if last == 0 { return 0.0 }
+    let blocks = if count == -1 { (last % n.chain.params.period()).to_i64() + 1 } else { count }
+    blocks = std.num.min(blocks, last.to_i64())
+    let first = last - blocks.to_u32()
+    let least = entry_at(n, last).header.time
+    let most = least
+    for h in first..last {
+        least = std.num.min(least, entry_at(n, h).header.time)
+        most = std.num.max(most, entry_at(n, h).header.time)
+    }
+    if least == most { return 0.0 }
+    to_real(entry_at(n, last).work.wrapping_sub(entry_at(n, first).work)) / (most - least).to_f64()
+}
+
+priv fn entry_at(n: p2p.Node, height: u32) -> view chain.Entry from { n } { n.chain.index.entries[n.chain.at_height(height).to_u64()] }
+
+priv fn to_real(n: uint.U256) -> f64 {
+    let sum: f64 = 0.0
+    let bytes = n.to_le_bytes()
+    for k in 0..32u64 { sum = sum * 256.0 + bytes[31 - k].to_f64() }
+    sum
+}
+
+priv fn getmininginfo(v: Service, n: p2p.Node, now: p2p.Now) -> Json fails { Problem } {
+    let bits = tip_bits(n)
+    let out = Json.object()
+    out.set("blocks", uint_of(n.chain.height().to_u64()))
+    if v.last_template is .Some(last) {
+        out.set("currentblockweight", int(last.0))
+        out.set("currentblocktx", uint_of(last.1))
+    }
+    out.set("bits", bits_text(bits))
+    out.set("difficulty", real(difficulty(bits)))
+    out.set("target", target_text(bits))
+    out.set("networkhashps", real(network_hashes(n, 120, -1)?))
+    out.set("pooledtx", uint_of(n.pool.len()))
+    out.set("blockmintxfee", amount(v.options.mining.min_rate))
+    out.set("chain", text(network_name(n.chain.params.network)))
+    let time = std.num.max(mining.min_time(n.chain, n.chain.tip()), now.wall).to_u32()
+    let next_bits = chain.next_bits(n.chain.index, n.chain.tip(), time, n.chain.params)
+    let next = Json.object()
+    next.set("height", uint_of(n.chain.height().to_u64() + 1))
+    next.set("bits", bits_text(next_bits))
+    next.set("difficulty", real(difficulty(next_bits)))
+    next.set("target", target_text(next_bits))
+    out.set("next", next)
+    if !n.chain.params.signet_challenge.is_empty() { out.set("signet_challenge", hex_text(n.chain.params.signet_challenge)) }
+    out.set("warnings", .List([]))
+    out
+}
+
+priv fn getprioritisedtransactions(n: p2p.Node) -> Json {
+    let out = Json.object()
+    for pair in n.pool.priorities() {
+        let one = Json.object()
+        one.set("fee_delta", int(pair.1))
+        let found = n.pool.find(pair.0)
+        one.set("in_mempool", flag(found is .Some(_)))
+        if found is .Some(id) { one.set("modified_fee", int(n.pool.entry(id).modified_fee)) }
+        out.set("${pair.0}", one)
+    }
+    out
+}
+
+priv fn prioritisetransaction(mut n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let txid = a.hash(0, "txid")?
+    let delta = as_int(a.at(2))?
+    if a.has(1) && as_real(a.at(1))? != 0.0 {
+        fail problem(BAD_PARAMETER, "Priority is no longer supported, dummy argument to prioritisetransaction must be 0.")
+    }
+    if n.pool.find(txid) is .Some(id) {
+        if !n.pool.policy.accept_nonstandard && mempool.dust_count(n.pool.entry(id).tx, n.pool.policy.dust_rate) > 0 {
+            fail problem(BAD_PARAMETER, "Priority is not supported for transactions with dust outputs.")
+        }
+    }
+    n.pool.prioritise(txid, delta)
+    flag(true)
+}
+
+priv fn decode_block(digits: str) -> bitcoin.Block fails { Problem } {
+    let bytes = from_hex(digits) ?? fail problem(BAD_ENCODING, "Block decode failed")
+    bitcoin.Block.decode(bytes) catch { _ => fail problem(BAD_ENCODING, "Block decode failed") }
+}
+
+priv fn submitblock(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let block = decode_block(a.text(0)?)?
+    // Miners can leave out the only witness that the coinbase can have.
+    if n.chain.index.find(block.header.prev_block) is .Some(parent) {
+        let height = n.chain.index.entries[parent.to_u64()].height + 1
+        if height >= n.chain.params.segwit_height && block.commitment_output() is .Some(_) && !block.txs.is_empty() {
+            if !block.txs[0].has_witness() && !block.txs[0].inputs.is_empty() { block.txs[0].inputs[0].witness = [Vec.filled(32, 0u8)] }
+        }
+    }
+    let wrong = n.submit_block(block, now) catch { e => fail .Chain(e) }
+    if wrong is .Some(why) { text(why) } else { .Null }
+}
+
+priv fn submitheader(mut n: p2p.Node, a: Args, now: p2p.Now) -> Json fails { Problem } {
+    let bytes = from_hex(a.text(0)?) ?? fail problem(BAD_ENCODING, "Block header decode failed")
+    let d = bitcoin.Decoder.new(bytes)
+    let header = bitcoin.BlockHeader.read(mut d) catch { _ => fail problem(BAD_ENCODING, "Block header decode failed") }
+    if n.chain.index.find(header.prev_block) is .None {
+        fail problem(VERIFY_ERROR, "Must submit previous header (${header.prev_block}) first")
+    }
+    n.submit_header(header, now) catch {
+        chain.ChainError.Invalid(why) => fail problem(VERIFY_ERROR, why.reason()),
+        e => fail .Chain(e),
+    }
+    .Null
+}
+
+/// Makes a template and remembers its size for `getmininginfo`.
+priv fn make_template(mut v: Service, n: p2p.Node, use_pool: bool, script: [u8], now: p2p.Now) -> mining.Template {
+    let t = mining.new_template(n.chain, n.pool, use_pool, script, v.options.mining, now.wall)
+    v.last_template = .Some((t.weight, t.fees.len()))
+    t
+}
+
+/// The first transaction of a block that spends something that isn't there.
+priv fn find_unfunded(mut n: p2p.Node, block: bitcoin.Block) -> Option<bitcoin.Hash256> needs { std.sys.Fs } fails { Problem } {
+    let made: Set<bitcoin.OutPoint> = Set.new()
+    let spent: Set<bitcoin.OutPoint> = Set.new()
+    for tx in block.txs {
+        let txid = tx.txid()
+        if !tx.is_coinbase() {
+            for input in tx.inputs {
+                let exists = made.contains(input.prevout) || chain_coin(mut n, input.prevout)? is .Some(_)
+                if !exists || !spent.insert(input.prevout) { return .Some(txid) }
+            }
+        }
+        for k in 0..tx.outputs.len() { let _ = made.insert(bitcoin.OutPoint { txid, index: k.to_u32() }) }
+    }
+    .None
+}
+
+priv fn mine(mut n: p2p.Node, mut block: bitcoin.Block, mut tries: u64, submit: bool, now: p2p.Now) -> bool needs {
+    std.sys.Fs, secp.Native
+} fails { Problem } {
+    if !mining.solve(mut block, n.chain.params, mut tries) { return false }
+    if !submit { return true }
+    let wrong = n.submit_block(block, now) catch { e => fail .Chain(e) }
+    if wrong is .Some(why) { if why != "inconclusive" {
+        n.events.push("our own block is wrong: $why")
+        fail problem(INTERNAL_ERROR, "ProcessNewBlock, block not accepted")
+    } }
+    true
+}
+
+priv fn generate(
+    mut v: Service,
+    mut n: p2p.Node,
+    script: [u8],
+    count: i64,
+    max_tries: i64,
+    now: p2p.Now,
+) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let hashes: Vec<Json> = []
+    let tries = std.num.max(0, max_tries).to_u64()
+    for _ in 0..std.num.max(0, count) {
+        let t = make_template(mut v, n, true, script, now)
+        if !mine(mut n, mut t.block, mut tries, true, now)? { break }
+        hashes.push(hash_text(t.block.header.hash()))
+    }
+    .List(hashes)
+}
+
+priv fn generateblock(mut v: Service, mut n: p2p.Node, a: Args, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let to = a.text(0)?
+    let script: Vec<u8> = if address.script_of(to, n.chain.params.network) is .Some(s) {
+        s
+    } else {
+        read_descriptor(to, n.chain.params.network) catch { _ => fail problem(BAD_ADDRESS_OR_KEY, "Error: Invalid address or descriptor") }
+    }
+    let txs: Vec<bitcoin.Tx> = []
+    for item in as_list(a.at(1))? {
+        let given = as_text(item)?
+        let txid = if given.len() == 64 { (try bitcoin.Hash256.parse(given)).ok() } else { Option<bitcoin.Hash256>.None }
+        if txid is .Some(hash) {
+            let id = n.pool.find(hash) ?? fail problem(BAD_ADDRESS_OR_KEY, "Transaction $given not in mempool.")
+            txs.push(n.pool.entry(id).tx.clone())
+        } else {
+            txs.push(read_tx(given) ?? fail problem(BAD_ENCODING, "Transaction decode failed for $given. Make sure the tx has at least one input."))
+        }
+    }
+    let submit = a.flag_or(2, true)?
+    let t = make_template(mut v, n, false, script, now)
+    let block = t.block.clone()
+    for tx in txs { block.txs.push(tx.clone()) }
+    if n.chain.height() + 1 >= n.chain.params.segwit_height {
+        mining.commit(mut block)
+    } else {
+        block.header.merkle_root = block.merkle_root().root
+    }
+    n.chain.test_block(block, now.wall, true) catch {
+        chain.ChainError.Invalid(why) => {
+            let detail = ""
+            if why == chain.Invalid.Rule(.InputsMissing) {
+                if find_unfunded(mut n, block)? is .Some(txid) { detail = ", CheckTxInputs: inputs missing/spent in transaction $txid" }
+            }
+            fail problem(VERIFY_ERROR, "TestBlockValidity failed: ${why.reason()}$detail")
+        }
+        e => fail .Chain(e),
+    }
+    let tries: u64 = 1_000_000
+    if !mine(mut n, mut block, mut tries, submit, now)? { fail problem(MISC_ERROR, "Failed to make block.") }
+    let out = Json.object()
+    out.set("hash", hash_text(block.header.hash()))
+    if !submit { out.set("hex", hex_text(block.encode(.Include))) }
+    out
+}
+
+/// Whether a block that someone wants to mine would be fine.
+priv fn check_proposal(mut n: p2p.Node, request: Json, now: p2p.Now) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let .Text(digits) = request.get("data") else { fail problem(TYPE_ERROR, "Missing data String key for proposal") }
+    let block = decode_block(digits)?
+    if n.chain.index.find(block.header.hash()) is .Some(at) {
+        let e = n.chain.index.entries[at.to_u64()]
+        return text(if e.failed { "duplicate-invalid" } else if e.undo is .Some(_) || e.height == 0 { "duplicate" } else { "duplicate-inconclusive" })
+    }
+    if block.header.prev_block != n.chain.tip_hash() { return text("inconclusive-not-best-prevblk") }
+    match try n.chain.test_block(block, now.wall, true) {
+        .Ok(_) => .Null,
+        .Err(.Invalid(why)) => text(why.reason()),
+        .Err(e) => fail .Chain(e),
+    }
+}
+
+priv const LONG_POLL_FIRST: i64 = 60_000
+
+priv fn ascii(bytes: [u8]) -> str { std.bytes.to_str_ascii(bytes) catch { _ => "" } }
+
+/// Whether it's time to answer a request that waits for something new.
+priv fn long_poll_is_over(v: Service, n: p2p.Node, id: Json, arrival: Arrival, now_ms: i64) -> bool fails { Problem } {
+    let tip = arrival.tip
+    let changes = v.template_changes
+    if id is .Text(given) {
+        let bytes = std.bytes.of_str(given)
+        let end = std.num.min(64, bytes.len())
+        tip = as_hash(.Text(ascii(bytes[0..end])), "longpollid")?
+        changes = ascii(bytes[end..bytes.len()]).parse_u64() catch { _ => 0 }
+    }
+    if n.chain.tip_hash() != tip { return true }
+    let waited = now_ms - arrival.ms
+    if waited < LONG_POLL_FIRST { return false }
+    n.pool.changes != changes
+}
+
+priv fn getblocktemplate(
+    mut v: Service,
+    mut n: p2p.Node,
+    a: Args,
+    arrival: Arrival,
+    now_ms: i64,
+    now: p2p.Now,
+) -> Json needs { std.sys.Fs, secp.Native } fails { Problem } {
+    let request = a.at(0)
+    let mode = match request.get("mode") {
+        .Text(s) => s.clone(),
+        .Null => "template",
+        _ => fail problem(BAD_PARAMETER, "Invalid mode"),
+    }
+    if mode == "proposal" { return check_proposal(mut n, request, now)? }
+    if mode != "template" { fail problem(BAD_PARAMETER, "Invalid mode") }
+    let rules: Vec<str> = []
+    if request.get("rules") is .List(items) { for item in items { rules.push(as_text(item)?) } }
+    let network = n.chain.params.network
+    if network == bitcoin.Network.Mainnet {
+        if n.peers.is_empty() { fail problem(NOT_CONNECTED, "Bitcoin Blood is not connected!") }
+        if n.is_syncing { fail problem(STILL_SYNCING, "Bitcoin Blood is in initial sync and waiting for blocks...") }
+    }
+    let poll_id = request.get("longpollid")
+    if !poll_id.is_null() { if !long_poll_is_over(v, n, poll_id, arrival, now_ms)? { fail .Wait } }
+    let is_signet = network == bitcoin.Network.Signet
+    if is_signet && !rules.contains("signet") {
+        fail problem(BAD_PARAMETER, "getblocktemplate must be called with the signet rule set (call with {\"rules\": [\"segwit\", \"signet\"]})")
+    }
+    if !rules.contains("segwit") {
+        fail problem(BAD_PARAMETER, "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})")
+    }
+    let tip = n.chain.tip_hash()
+    let is_old = v.template is .None || v.template_tip != tip
+        || (v.template_changes != n.pool.changes && now.wall - v.template_time > 5)
+    if is_old {
+        v.template_tip = tip
+        v.template_changes = n.pool.changes
+        v.template_time = now.wall
+        // Anyone can spend this one: whoever mines puts their own.
+        v.template = .Some(make_template(mut v, n, true, [script.OP_1], now))
+    }
+    let .Some(t) = v.template else { fail .Wait }
+    let height = n.chain.height() + 1
+    let header = t.block.header
+    let first_time = mining.min_time(n.chain, n.chain.tip())
+    let time = std.num.max(header.time, std.num.max(first_time, now.wall).to_u32())
+    let bits = if n.chain.params.min_difficulty_blocks {
+        chain.next_bits(n.chain.index, n.chain.tip(), time, n.chain.params)
+    } else {
+        header.bits
+    }
+    let has_segwit = height >= n.chain.params.segwit_height
+    let scale: u64 = if has_segwit { 1 } else { 4 }
+    let places: Map<bitcoin.Hash256, u64> = Map.new()
+    let txs: Vec<Json> = []
+    for k in 1..t.block.txs.len() {
+        let tx = t.block.txs[k]
+        let txid = tx.txid()
+        let depends: Vec<Json> = []
+        for input in tx.inputs { if places.lookup(input.prevout.txid) is .Some(place) { depends.push(uint_of(place)) } }
+        places.insert(txid, k)
+        let one = Json.object()
+        one.set("data", hex_text(tx.encode(.Include)))
+        one.set("txid", hash_text(txid))
+        one.set("hash", hash_text(tx.wtxid()))
+        one.set("depends", .List(depends))
+        one.set("fee", int(t.fees[k - 1]))
+        one.set("sigops", uint_of(t.sigops[k - 1] / scale))
+        one.set("weight", uint_of(tx.weight()))
+        txs.push(one)
+    }
+    let active: Vec<Json> = [text("csv")]
+    if has_segwit {
+        active.push(text("!segwit"))
+        active.push(text("taproot"))
+    }
+    if is_signet { active.push(text("!signet")) }
+    let waiting = Json.object()
+    for rule in n.chain.params.signals {
+        match chain.signal_state(n.chain.index, n.chain.tip(), rule).0 {
+            .Started | .LockedIn => waiting.set(rule.name, uint_of(rule.bit.to_u64())),
+            .Active => active.push(text(rule.name)),
+            _ => {}
+        }
+    }
+    let out = Json.object()
+    out.set("capabilities", .List([text("proposal")]))
+    out.set("version", int(header.version.to_i64()))
+    out.set("rules", .List(active))
+    out.set("vbavailable", waiting)
+    out.set("vbrequired", uint_of(0))
+    out.set("previousblockhash", hash_text(tip))
+    out.set("transactions", .List(txs))
+    out.set("coinbaseaux", Json.object())
+    out.set("coinbasevalue", int(t.block.txs[0].outputs[0].value))
+    out.set("longpollid", text("$tip${v.template_changes}"))
+    out.set("target", target_text(bits))
+    out.set("mintime", int(first_time))
+    out.set("mutable", .List([text("time"), text("transactions"), text("prevblock")]))
+    out.set("noncerange", text("00000000ffffffff"))
+    out.set("sigoplimit", uint_of(bitcoin.MAX_BLOCK_SIGOPS_COST / scale))
+    out.set("sizelimit", uint_of(4_000_000 / scale))
+    if has_segwit { out.set("weightlimit", uint_of(bitcoin.MAX_BLOCK_WEIGHT)) }
+    out.set("curtime", uint_of(time.to_u64()))
+    out.set("bits", bits_text(bits))
+    out.set("height", uint_of(height.to_u64()))
+    if is_signet { out.set("signet_challenge", hex_text(n.chain.params.signet_challenge)) }
+    if t.block.commitment_output() is .Some(k) { out.set("default_witness_commitment", hex_text(t.block.txs[0].outputs[k].script_pubkey)) }
+    out
+}

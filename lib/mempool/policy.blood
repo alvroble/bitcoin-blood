@@ -9,16 +9,35 @@ priv const MAX_SCRIPT_SIG: u64 = 1650
 priv const MAX_SIGOPS_COST: u64 = bitcoin.MAX_BLOCK_SIGOPS_COST / 5
 priv const MAX_LEGACY_SIGOPS: u64 = 2500
 priv const MAX_P2SH_SIGOPS: u64 = 15
-priv const WEIGHT_PER_SIGOP: u64 = 20
 priv const MAX_DUST_OUTPUTS: u64 = 1
-priv const DUST_RATE: i64 = 3000
 priv const MAX_WITNESS_ITEMS: u64 = 100
 priv const MAX_WITNESS_ITEM: u64 = 80
 priv const MAX_WITNESS_SCRIPT: u64 = 3600
-priv const MAX_DATA: u64 = MAX_TX_WEIGHT / bitcoin.WITNESS_SCALE
 priv const ANNEX_TAG: u8 = 0x50
 priv const TAPSCRIPT_LEAF: u8 = 0xc0
 // For `MAX_STACK_SIZE` see the interpreter: a script can't have more items at once.
+
+/// What the person who runs the node can choose. The defaults are Bitcoin Core's.
+@derive(Copy)
+pub struct Policy {
+    /// The least to pay, in satoshis per 1000 virtual bytes, to enter the pool.
+    pub min_relay_rate: i64 = MIN_RELAY_RATE
+    /// What a replacement has to pay on top of what it replaces.
+    pub incremental_rate: i64 = INCREMENTAL_RATE
+    /// The rate that decides which outputs cost more to spend than they're worth.
+    pub dust_rate: i64 = 3000
+    /// The most bytes in outputs that only carry data.
+    pub max_data: u64 = 100_000
+    pub bare_multisig: bool = true
+    /// What a signature operation counts as, at least. In weight units, because their cost is scaled too.
+    pub bytes_per_sigop: u64 = 20
+    /// Take transactions that others won't pass on.
+    pub accept_nonstandard: bool = false
+    /// How long a transaction can wait, in seconds.
+    pub expiry: i64 = 1_209_600
+    pub max_cluster: u64 = MAX_CLUSTER
+    pub max_cluster_weight: i64 = MAX_CLUSTER_WEIGHT
+}
 
 /// What kind of output a script makes.
 @derive(Copy, Eq, Show)
@@ -94,33 +113,36 @@ priv fn multisig_kind(s: [u8]) -> Option<ScriptKind> {
 }
 
 /// Whether an output is worth less than what it costs to spend.
-pub fn is_dust(output: bitcoin.TxOut) -> bool {
+pub fn is_dust(output: bitcoin.TxOut, rate: i64) -> bool {
     if chain.is_unspendable(output.script_pubkey) { return false }
     let len = output.script_pubkey.len()
     let size = 8 + bitcoin.size_len(len) + len
     size += if script.witness_version(output.script_pubkey) is .Some(_) { 67 } else { 148 }
-    output.value < fee_at(DUST_RATE, size.to_i64())
+    output.value < fee_at(rate, size.to_i64())
 }
 
-pub fn dust_count(tx: bitcoin.Tx) -> u64 {
+pub fn dust_count(tx: bitcoin.Tx, rate: i64) -> u64 {
     let count: u64 = 0
-    for output in tx.outputs { if is_dust(output) { count += 1 } }
+    for output in tx.outputs { if is_dust(output, rate) { count += 1 } }
     count
 }
 
 /// Bitcoin Core's name for what isn't standard in a transaction, looking at it alone.
-pub fn nonstandard_reason(tx: bitcoin.Tx) -> Option<str> {
+pub fn nonstandard_reason(tx: bitcoin.Tx, policy: Policy) -> Option<str> {
     if tx.version < 1 || tx.version > 3 { return .Some("version") }
     if tx.weight() > MAX_TX_WEIGHT { return .Some("tx-size") }
     for input in tx.inputs {
         if input.script_sig.len() > MAX_SCRIPT_SIG { return .Some("scriptsig-size") }
         if !script.is_push_only(input.script_sig) { return .Some("scriptsig-not-pushonly") }
     }
-    let data_left = MAX_DATA
+    let data_left = policy.max_data
     for output in tx.outputs {
         match script_kind(output.script_pubkey) {
             .Unknown => return .Some("scriptpubkey"),
-            .Multisig { keys, .. } => { if keys > 3 { return .Some("scriptpubkey") } }
+            .Multisig { keys, .. } => {
+                if keys > 3 { return .Some("scriptpubkey") }
+                if !policy.bare_multisig { return .Some("bare-multisig") }
+            }
             .Data => {
                 let size = output.script_pubkey.len()
                 if size > data_left { return .Some("datacarrier") }
@@ -129,7 +151,7 @@ pub fn nonstandard_reason(tx: bitcoin.Tx) -> Option<str> {
             _ => {}
         }
     }
-    if dust_count(tx) > MAX_DUST_OUTPUTS { return .Some("dust") }
+    if dust_count(tx, policy.dust_rate) > MAX_DUST_OUTPUTS { return .Some("dust") }
     .None
 }
 
@@ -160,26 +182,28 @@ priv fn redeem_script(script_sig: [u8]) -> Option<Vec<u8>> {
     .Some(items[items.len() - 1].clone())
 }
 
-/// Whether the outputs that a transaction spends are of kinds we know and cheap to check.
-pub fn inputs_are_standard(tx: bitcoin.Tx, spent: [chain.Coin]) -> bool {
+/// Why the outputs that a transaction spends aren't of kinds we know and cheap to check, if they aren't.
+pub fn nonstandard_input(tx: bitcoin.Tx, spent: [chain.Coin]) -> Option<str> {
     let sigops: u64 = 0
     for i in 0..tx.inputs.len() {
         let output: [u8] = spent[i].output.script_pubkey
         sigops += script.count_sigops(tx.inputs[i].script_sig)
         sigops += if script.is_p2sh(output) { script.p2sh_sigops(tx.inputs[i].script_sig, output) } else { script.count_sigops(output) }
-        if sigops > MAX_LEGACY_SIGOPS { return false }
+        if sigops > MAX_LEGACY_SIGOPS { return .Some("non-witness sigops exceed bip54 limit") }
     }
     for i in 0..tx.inputs.len() {
         match script_kind(spent[i].output.script_pubkey) {
-            .Unknown | .WitnessUnknown => return false,
+            .Unknown => return .Some("input $i script unknown"),
+            .WitnessUnknown => return .Some("input $i witness program is undefined"),
             .ScriptHash => {
-                let .Some(redeem) = redeem_script(tx.inputs[i].script_sig) else { return false }
-                if script.count_sigops(redeem) > MAX_P2SH_SIGOPS { return false }
+                let .Some(redeem) = redeem_script(tx.inputs[i].script_sig) else { return .Some("input $i P2SH redeemscript missing") }
+                let count = script.count_sigops(redeem)
+                if count > MAX_P2SH_SIGOPS { return .Some("p2sh redeemscript sigops exceed limit (input $i: $count > $MAX_P2SH_SIGOPS)") }
             }
             _ => {}
         }
     }
-    true
+    .None
 }
 
 /// Whether the witnesses are within the usual sizes.
@@ -225,8 +249,8 @@ priv fn spends_witness(tx: bitcoin.Tx, spent: [chain.Coin]) -> bool {
 }
 
 /// The weight for fees: a transaction with many signature operations counts as a larger one.
-pub fn adjusted_weight(weight: u64, sigops_cost: u64) -> i64 {
-    std.num.max(weight, sigops_cost * WEIGHT_PER_SIGOP).to_i64()
+pub fn Policy.adjusted_weight(p: Policy, weight: u64, sigops_cost: u64) -> i64 {
+    std.num.max(weight, sigops_cost * p.bytes_per_sigop).to_i64()
 }
 
 /// Rounds a weight up to virtual bytes.

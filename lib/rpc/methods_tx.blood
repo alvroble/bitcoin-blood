@@ -1,0 +1,238 @@
+namespace rpc
+
+priv fn find_indexed(mut n: p2p.Node, txid: bitcoin.Hash256) -> Option<(u32, u64)> needs { std.sys.Fs } fails { Problem } {
+    n.chain.find_tx(txid) catch { e => fail .Chain(e) }
+}
+
+priv fn getrawtransaction(v: Service, mut n: p2p.Node, a: Args) -> Json needs { std.sys.Fs } fails { Problem } {
+    let txid = a.hash(0, "parameter 1")?
+    if txid == n.chain.index.entries[0].header.merkle_root {
+        fail problem(BAD_ADDRESS_OR_KEY, "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved")
+    }
+    let verbosity = a.verbosity(1, 0, true)?
+    let found: Option<bitcoin.Tx> = .None
+    let out = Json.object()
+    let spent: Option<Vec<chain.Coin>> = .None
+    let place: Option<u32> = .None
+    if a.has(2) {
+        let hash = a.hash(2, "parameter 3")?
+        let at = n.chain.index.find(hash) ?? fail problem(BAD_ADDRESS_OR_KEY, "Block hash not found")
+        if n.chain.index.entries[at.to_u64()].data is .None { fail problem(MISC_ERROR, "Block not available") }
+        let block = read_block(n.chain, at)?
+        for k in 0..block.txs.len() {
+            if block.txs[k].txid() != txid { continue }
+            found = .Some(block.txs[k].clone())
+            if k > 0 && verbosity >= 2 && n.chain.index.entries[at.to_u64()].undo is .Some(_) { spent = .Some(read_spent(n.chain, at)?[k - 1].clone()) }
+        }
+        place = .Some(at)
+        if found is .None {
+            fail problem(BAD_ADDRESS_OR_KEY, "No such transaction found in the provided block. Use gettransaction for wallet transactions.")
+        }
+        out.set("in_active_chain", flag(n.chain.is_active(at)))
+    } else if n.pool.find(txid) is .Some(id) {
+        found = .Some(n.pool.entry(id).tx.clone())
+        out.set("vsize_adjusted", int(n.pool.entry(id).vsize()))
+    } else if v.options.index_txs {
+        if find_indexed(mut n, txid)? is .Some(known) {
+            let at = known.0
+            let block = read_block(n.chain, at)?
+            found = .Some(block.txs[known.1].clone())
+            if known.1 > 0 && verbosity >= 2 && n.chain.index.entries[at.to_u64()].undo is .Some(_) {
+                spent = .Some(read_spent(n.chain, at)?[known.1 - 1].clone())
+            }
+            place = .Some(at)
+        }
+    }
+    let .Some(tx) = found else {
+        if v.options.index_txs {
+            let why = if v.indexed_height < n.chain.height() {
+                "No such mempool transaction. Blockchain transactions are still in the process of being indexed"
+            } else {
+                "No such mempool or blockchain transaction"
+            }
+            fail problem(BAD_ADDRESS_OR_KEY, "$why. Use gettransaction for wallet transactions.")
+        }
+        fail problem(BAD_ADDRESS_OR_KEY, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.")
+    }
+    if verbosity <= 0 { return hex_text(tx.encode(.Include)) }
+    describe_tx(tx, TxView { network: n.chain.params.network, spent, with_spent: verbosity >= 2 }, mut out)
+    if place is .Some(at) {
+        let e = n.chain.index.entries[at.to_u64()]
+        out.set("blockhash", hash_text(e.hash))
+        if n.chain.is_active(at) {
+            out.set("confirmations", uint_of((n.chain.height() - e.height + 1).to_u64()))
+            out.set("time", uint_of(e.header.time.to_u64()))
+            out.set("blocktime", uint_of(e.header.time.to_u64()))
+        } else {
+            out.set("confirmations", uint_of(0))
+        }
+    }
+    out
+}
+
+priv fn decoderawtransaction(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let bytes = from_hex(a.text(0)?) ?? fail problem(BAD_ENCODING, "TX decode failed")
+    let found: Option<bitcoin.Tx> = .None
+    if a.flag_or(1, true)? { found = (try bitcoin.Tx.decode(bytes)).ok() }
+    // Without inputs, a transaction looks like the start of one with witness data.
+    if found is .None && !(a.has(1) && a.flag_or(1, true)?) { found = (try bitcoin.Tx.decode_plain(bytes)).ok() }
+    let .Some(tx) = found else { fail problem(BAD_ENCODING, "TX decode failed") }
+    let out = Json.object()
+    describe_tx(tx, TxView { network: n.chain.params.network, with_hex: false }, mut out)
+    out
+}
+
+priv fn push_bytes_script(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(script.OP_RETURN)
+    script.push_data(mut out, data)
+    out
+}
+
+priv fn read_outputs(n: p2p.Node, given: Json) -> Vec<bitcoin.TxOut> fails { Problem } {
+    let fields: Vec<Field> = []
+    match given {
+        .Object(list) => { fields = list.clone() }
+        .List(items) => {
+            for item in items {
+                let .Object(list) = item else { fail problem(BAD_PARAMETER, "Invalid parameter, key-value pair not an object as expected") }
+                if list.len() != 1 { fail problem(BAD_PARAMETER, "Invalid parameter, key-value pair must contain exactly one key") }
+                fields.push(list[0].clone())
+            }
+        }
+        .Null => fail problem(BAD_PARAMETER, "Invalid parameter, output argument must be non-null"),
+        _ => fail wrong_type(given, "array"),
+    }
+    let outputs: Vec<bitcoin.TxOut> = []
+    let has_data = false
+    for f in fields {
+        if f.name == "data" {
+            if has_data { fail problem(BAD_PARAMETER, "Invalid parameter, duplicate key: data") }
+            has_data = true
+            let digits = match f.value {
+                .Text(s) => s.clone(),
+                .Number(s) => s.clone(),
+                _ => "",
+            }
+            let data = as_bytes(.Text(digits), "Data")?
+            outputs.push(bitcoin.TxOut { value: 0, script_pubkey: std.bytes.Bytes.into_vec(push_bytes_script(data)) })
+            continue
+        }
+        let value = as_amount(f.value)?
+        let script_pubkey = address.script_of(f.name, n.chain.params.network) ?? fail problem(BAD_ADDRESS_OR_KEY, "Invalid Bitcoin address: ${f.name}")
+        for other in outputs {
+            if other.script_pubkey == script_pubkey { fail problem(BAD_PARAMETER, "Invalid parameter, duplicated address: ${f.name}") }
+        }
+        outputs.push(bitcoin.TxOut { value, script_pubkey })
+    }
+    outputs
+}
+
+priv fn createrawtransaction(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let lock_time = a.int_or(2, 0)?
+    if lock_time < 0 || lock_time > 0xffffffff { fail problem(BAD_PARAMETER, "Invalid parameter, locktime out of range") }
+    let version = a.int_or(4, 2)?
+    if version < 1 || version > 3 { fail problem(BAD_PARAMETER, "Invalid parameter, version out of range(1~3)") }
+    let replaceable = a.flag_or(3, true)?
+    let inputs: Vec<bitcoin.TxIn> = []
+    let signals = false
+    for item in as_list(a.at(0))? {
+        if item is .Object(_) {} else { fail wrong_type(item, "object") }
+        if item.get("txid").is_null() { fail problem(BAD_PARAMETER, "txid must be hexadecimal string (not '')") }
+        let txid = as_hash(item.get("txid"), "txid")?
+        if item.get("vout") is .Number(_) {} else { fail problem(BAD_PARAMETER, "Invalid parameter, missing vout key") }
+        let index = as_i32(item.get("vout"))?
+        if index < 0 { fail problem(BAD_PARAMETER, "Invalid parameter, vout cannot be negative") }
+        let sequence: i64 = if replaceable { 0xfffffffd } else if lock_time > 0 { 0xfffffffe } else { 0xffffffff }
+        if item.get("sequence") is .Number(_) {
+            sequence = as_int(item.get("sequence"))?
+            if sequence < 0 || sequence > 0xffffffff { fail problem(BAD_PARAMETER, "Invalid parameter, sequence number is out of range") }
+        }
+        if sequence <= 0xfffffffd { signals = true }
+        inputs.push(bitcoin.TxIn { prevout: bitcoin.OutPoint { txid, index: index.to_u32() }, sequence: sequence.to_u32() })
+    }
+    let outputs = read_outputs(n, a.at(1))?
+    if a.has(3) && replaceable && !inputs.is_empty() && !signals {
+        fail problem(BAD_PARAMETER, "Invalid parameter combination: Sequence number(s) contradict replaceable option")
+    }
+    hex_text((bitcoin.Tx { version: version.to_u32(), inputs, outputs, lock_time: lock_time.to_u32() }).encode(.Include))
+}
+
+/// The address of a script that goes inside P2SH.
+priv fn in_script_hash(inner: [u8], network: bitcoin.Network) -> Json {
+    text(address.address_of(script_of_parts([[0xa9, 0x14], bitcoin.hash160(inner), [0x87]]), network) ?? "")
+}
+
+priv fn decodescript(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let s: Vec<u8> = if a.text(0)?.is_empty() { [] } else { as_bytes(a.at(0), "argument")? }
+    let network = n.chain.params.network
+    let out = describe_script(s, network, false)
+    let kind = mempool.script_kind(s)
+    let wraps = match kind {
+        .Data | .ScriptHash | .WitnessUnknown | .Taproot | .Anchor => false,
+        _ => has_known_ops(s) && !chain.is_unspendable(s),
+    }
+    let at: u64 = 0
+    while script.next_instruction(s, mut at) is .Some(ins) { if ins.op == script.OP_CHECKSIGADD || script.is_op_success(ins.op) { wraps = false } }
+    if !wraps { return out }
+    out.set("p2sh", in_script_hash(s, network))
+    let witness: Option<Vec<u8>> = match kind {
+        .Key => if s.len() == 35 { .Some(script_of_parts([[0x00, 0x14], bitcoin.hash160(s[1..34])])) } else { .None },
+        .KeyHash => .Some(script_of_parts([[0x00, 0x14], s[3..23]])),
+        .WitnessKeyHash | .WitnessScriptHash => .None,
+        .Multisig { needed: _, keys: _ } => if has_short_keys(s) { .Some(script_of_parts([[0x00, 0x20], std.crypto.sha256(s)])) } else { .None },
+        _ => .Some(script_of_parts([[0x00, 0x20], std.crypto.sha256(s)])),
+    }
+    if witness is .Some(w) {
+        let inner = describe_script(w, network, true)
+        inner.set("p2sh-segwit", in_script_hash(w, network))
+        out.set("segwit", inner)
+    }
+    out
+}
+
+/// Whether all the keys of a multisig script are compressed.
+priv fn has_short_keys(s: [u8]) -> bool {
+    let at: u64 = 0
+    while script.next_instruction(s, mut at) is .Some(ins) { if ins.end - ins.start > 33 { return false } }
+    true
+}
+
+priv fn validateaddress(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let given = a.text(0)?
+    let out = Json.object()
+    let .Some(s) = address.script_of(given, n.chain.params.network) else {
+        out.set("isvalid", flag(false))
+        out.set("error_locations", .List([]))
+        out.set("error", text("Invalid or unsupported Segwit (Bech32) or Base58 encoding."))
+        return out
+    }
+    out.set("isvalid", flag(true))
+    out.set("address", text(address.address_of(s, n.chain.params.network) ?? given))
+    out.set("scriptPubKey", hex_text(s))
+    let version = script.witness_version(s)
+    let kind = mempool.script_kind(s)
+    let is_script = kind == .ScriptHash || kind == .WitnessScriptHash || kind == .Taproot || kind == .Anchor
+    if kind != .WitnessUnknown { out.set("isscript", flag(is_script)) }
+    out.set("iswitness", flag(version is .Some(_)))
+    if version is .Some(number) {
+        if kind != .Anchor {
+            out.set("witness_version", uint_of(number.to_u64()))
+            out.set("witness_program", hex_text(s[2..s.len()]))
+        }
+    }
+    out
+}
+
+priv fn getdescriptorinfo(n: p2p.Node, a: Args) -> Json fails { Problem } {
+    let given = a.text(0)?
+    let body = without_checksum(given)?
+    let _ = read_descriptor(body, n.chain.params.network)?
+    let out = Json.object()
+    out.set("descriptor", text(with_checksum(body)))
+    out.set("checksum", text(descriptor_checksum(body) ?? ""))
+    out.set("isrange", flag(false))
+    out.set("issolvable", flag(!body.starts_with("raw(") && !body.starts_with("addr(")))
+    out.set("hasprivatekeys", flag(false))
+    out
+}

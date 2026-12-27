@@ -1,0 +1,24 @@
+namespace config
+
+test "options split like Bitcoin Core's" {
+    assert read_option("-port=1") == ("port", "1")
+    assert split_option("listen") == ("listen", "1")
+    assert split_option("nolisten") == ("listen", "0")
+    assert split_option("nolisten=0") == ("listen", "1")
+}
+
+test "a file has comments, sections and names with a section" {
+    let found = read_file("a=1 # why\n#b=2\n[regtest]\nport=3\nrpcpassword=x#y\ntest.port=4\n")
+    assert found == [("", "a", "1"), ("regtest", "port", "3"), ("regtest", "rpcpassword", "x#y"), ("test", "port", "4")]
+}
+
+test "the last on the command line wins, and then the first in the file" {
+    let g = Given { line: [("a", "1"), ("a", "2")], section: [("a", "3"), ("b", "4"), ("b", "5")], common: [("b", "6"), ("c", "7")] }
+    assert g.find("a") == .Some("2")
+    assert g.find("b") == .Some("4")
+    assert g.find("c") == .Some("7")
+    assert g.find("d") is .None
+    assert g.all("b") == ["4", "5", "6"]
+    g.line = [("b", "0"), ("b", "8")]
+    assert g.all("b") == ["0", "8"]
+}

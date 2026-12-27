@@ -210,39 +210,47 @@ priv fn mine_with(parent: bitcoin.BlockHeader, height: u32, txs: [bitcoin.Tx]) -
 priv fn compact_blocks(mut n: Node, blocks: [bitcoin.Block]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, secp.Native } fails { chain.ChainError } {
     let bad: Vec<str> = []
     for id in 1..4u64 { meet(mut n, id, .Inbound, at(0))? }
+    // Only peers that gave us a new block can send compact ones without being asked.
+    let start = mine(blocks[109].header, 111, 1, REWARD)
+    give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(start, 4)), at(0))?
+    check(mut bad, n.chain.height() == 110 && n.fast_peers.is_empty(), "takes a compact block that it didn't ask for")
+    n.output = []
+    give_block(mut n, 1, start, at(0))?
+    check(mut bad, heard(mut n, "sendcmpct").len() == 1 && n.fast_peers == [1], "the fast peer is preferred")
+    // Peer 2 has it too, so what comes next fits.
+    give(mut n, 2, "headers", encode_headers([start.header.clone()]), at(0))?
     let known = spend(blocks[0].txs[0], 1000)
     let unknown = spend(blocks[1].txs[0], 1000)
     give_tx(mut n, 1, known, at(0))?
 
     // Peer 2 wants blocks at once. Everything is in the pool, so nobody asks anything.
     give(mut n, 2, "sendcmpct", encode_send_compact(true), at(0))?
-    let first = mine_with(blocks[109].header, 111, [known.clone()])
+    let first = mine_with(start.header, 112, [known.clone()])
     n.output = []
     give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(first, 5)), at(1000))?
     check(mut bad, heard(mut n, "cmpctblock") == [(2u64, 0u32, first.header.hash())], "sent on before connecting it")
     while n.has_work { n.connect_blocks(100, at(1000))? }
-    check(mut bad, n.chain.height() == 111, "complete: ${n.chain.height()}")
+    check(mut bad, n.chain.height() == 112, "complete: ${n.chain.height()}")
     check(mut bad, n.pool.len() == 0, "the pool follows")
-    check(mut bad, heard(mut n, "sendcmpct").len() == 1 && n.fast_peers == [1], "the fast peer is preferred")
 
     // One transaction is missing.
-    let next = mine_with(first.header, 112, [unknown])
+    let next = mine_with(first.header, 113, [unknown])
     give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(next, 6)), at(2000))?
     check(mut bad, heard(mut n, "getblocktxn") == [(1u64, 1u32, next.header.hash())], "asks for what's missing")
     // A wrong one: the block doesn't fit, so it asks for all of it.
     give(mut n, 1, "blocktxn", encode_blocktxn(next.header.hash(), [known.clone()]), at(2000))?
     check(mut bad, heard(mut n, "getdata") == [(1u64, INV_BLOCK | INV_WITNESS, next.header.hash())], "asks for the whole block")
     give_block(mut n, 1, next, at(2000))?
-    check(mut bad, n.chain.height() == 112, "whole block: ${n.chain.height()}")
+    check(mut bad, n.chain.height() == 113, "whole block: ${n.chain.height()}")
 
     // The missing one comes.
     let third = spend(known, 1000)
-    let last = mine_with(next.header, 113, [third.clone()])
+    let last = mine_with(next.header, 114, [third.clone()])
     give(mut n, 1, "cmpctblock", encode_compact(CompactBlock.of(last, 7)), at(3000))?
     n.output = []
     give(mut n, 1, "blocktxn", encode_blocktxn(last.header.hash(), [third]), at(3000))?
     while n.has_work { n.connect_blocks(100, at(3000))? }
-    check(mut bad, n.chain.height() == 113, "filled: ${n.chain.height()}")
+    check(mut bad, n.chain.height() == 114, "filled: ${n.chain.height()}")
     check(mut bad, n.in_flight.len() == 0, "nothing left to wait for")
 
     // Others can ask us in the same way.

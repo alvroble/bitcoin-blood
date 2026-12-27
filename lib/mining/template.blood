@@ -1,0 +1,198 @@
+namespace mining
+
+priv const MAX_FAILURES: u64 = 1000
+priv const ALMOST_FULL: i64 = 4000
+priv const MAX_TIMEWARP: i64 = 600
+
+/// What the person who mines can choose.
+@derive(Copy)
+pub struct Options {
+    pub max_weight: i64 = 4_000_000
+    /// Left free for the header and the coinbase.
+    pub reserved_weight: i64 = 8000
+    /// The least that a chunk has to pay, in satoshis per 1000 virtual bytes.
+    pub min_rate: i64 = 1
+    /// The block's version, for tests.
+    pub version: Option<i32> = .None
+}
+
+/// A block that only lacks proof of work.
+pub struct Template {
+    pub block: bitcoin.Block
+    /// What each transaction pays, and its signature operations. The coinbase isn't in these lists.
+    pub fees: Vec<i64>
+    pub sigops: Vec<u64>
+    pub weight: i64
+}
+
+/// The earliest time that the block after `parent` can have.
+pub fn min_time(c: chain.Chain, parent: u32) -> i64 {
+    let time = c.index.median_time(parent) + 1
+    let height = c.index.entries[parent.to_u64()].height + 1
+    let period = c.params.period()
+    let last = c.index.entries[parent.to_u64()].header.time.to_i64()
+    if height % period == 0 { time = std.num.max(time, last - MAX_TIMEWARP) }
+    if height % period == period - 1 {
+        let first = c.index.ancestor(parent, height + 1 - period)
+        time = std.num.max(time, c.index.entries[first.to_u64()].header.time.to_i64())
+    }
+    time
+}
+
+/// A chunk that could go in the block: the cluster, where the chunk starts and how long it is.
+priv struct Offer {
+    priv cluster: u64
+    priv start: u64
+    priv chunk: u64
+    priv rate: mempool.Rate
+    // The first in the cluster, to choose between equal rates. The chunks of a cluster stay together.
+    priv txid: bitcoin.Hash256
+}
+
+/// The best transactions for the next block. Each cluster gives its chunks in order, best first.
+priv fn select(p: mempool.Pool, c: chain.Chain, options: Options) -> (Vec<u32>, i64) {
+    let clusters: Vec<mempool.Cluster> = []
+    let seen: Set<u32> = Set.new()
+    for id in p.ids() { if seen.insert(p.entry(id).cluster) { clusters.push(p.cluster_of(id)) } }
+    let offers: Vec<Offer> = []
+    for k in 0..clusters.len() {
+        let start: u64 = 0
+        for n in 0..clusters[k].chunks.len() {
+            offers.push(Offer {
+                cluster: k
+                start
+                chunk: n
+                rate: clusters[k].chunks[n].rate
+                txid: p.entry(clusters[k].order[0]).txid
+            })
+            start += clusters[k].chunks[n].count
+        }
+    }
+    offers.sort_by { a, b =>
+        let by_rate = b.rate.compare(a.rate)
+        if by_rate != .Equal {
+            by_rate
+        } else if a.cluster == b.cluster {
+            a.chunk.cmp(b.chunk)
+        } else {
+            a.txid.cmp(b.txid)
+        }
+    }
+    let picked: Vec<u32> = []
+    let weight = options.reserved_weight
+    let sigops: u64 = 400
+    let failures: u64 = 0
+    let closed: Set<u64> = Set.new()
+    let height = c.height() + 1
+    let time = c.index.median_time(c.tip())
+    for offer in offers {
+        if closed.contains(offer.cluster) { continue }
+        let vsize = mempool.vsize_of(offer.rate.size)
+        if (mempool.Rate { fee: offer.rate.fee, size: vsize }).compare(mempool.Rate { fee: options.min_rate, size: 1000 }) == .Less { break }
+        let count = clusters[offer.cluster].chunks[offer.chunk].count
+        let more_weight: i64 = 0
+        let more_sigops: u64 = 0
+        let final_txs = true
+        for k in offer.start..offer.start + count {
+            let e = p.entry(clusters[offer.cluster].order[k])
+            more_weight += e.weight
+            more_sigops += e.sigops
+            if !chain.is_final(e.tx, height, time) { final_txs = false }
+        }
+        if weight + more_weight >= options.max_weight || sigops + more_sigops >= bitcoin.MAX_BLOCK_SIGOPS_COST || !final_txs {
+            let _ = closed.insert(offer.cluster)
+            failures += 1
+            if failures > MAX_FAILURES && weight + ALMOST_FULL > options.max_weight { break }
+            continue
+        }
+        failures = 0
+        weight += more_weight
+        sigops += more_sigops
+        for k in offer.start..offer.start + count { picked.push(clusters[offer.cluster].order[k]) }
+    }
+    (picked, weight)
+}
+
+/// Makes a block that follows the tip. `pool` can be `.None` for one with only a coinbase, which pays to
+/// `script`.
+pub fn new_template(c: chain.Chain, p: mempool.Pool, use_pool: bool, script: [u8], options: Options, now: i64) -> Template {
+    let parent = c.tip()
+    let height = c.height() + 1
+    let picked: (Vec<u32>, i64) = if use_pool { select(p, c, options) } else { ([], options.reserved_weight) }
+    let fees: Vec<i64> = []
+    let sigops: Vec<u64> = []
+    let txs: Vec<bitcoin.Tx> = []
+    let reward = bitcoin.block_subsidy(height, c.params)
+    let script_sig = chain.height_push(height)
+    if height <= 16 { script_sig.push(0) }
+    for id in picked.0 {
+        let e = p.entry(id)
+        reward += e.fee
+        fees.push(e.fee)
+        sigops.push(e.sigops)
+    }
+    txs.push(bitcoin.Tx {
+        version: 2
+        inputs: [bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig, sequence: 0xfffffffe }]
+        outputs: [bitcoin.TxOut { value: reward, script_pubkey: script.to_vec() }]
+        lock_time: height - 1
+    })
+    for id in picked.0 { txs.push(p.entry(id).tx.clone()) }
+    let time = std.num.max(min_time(c, parent), now).to_u32()
+    let block = bitcoin.Block {
+        header: bitcoin.BlockHeader {
+            version: options.version ?? chain.next_version(c.index, parent, c.params)
+            prev_block: c.tip_hash()
+            merkle_root: bitcoin.Hash256.ZERO
+            time
+            bits: chain.next_bits(c.index, parent, time, c.params)
+            nonce: 0
+        }
+        txs
+    }
+    if height >= c.params.segwit_height { commit(mut block) } else { block.header.merkle_root = block.merkle_root().root }
+    Template { block, fees, sigops, weight: picked.1 }
+}
+
+/// Puts the witness commitment in the coinbase, in place of any that it has, and the Merkle root in the
+/// header.
+pub fn commit(mut block: bitcoin.Block) {
+    if block.commitment_output() is .Some(old) { let _ = try block.txs[0].outputs.remove(old) }
+    block.txs[0].inputs[0].witness = [Vec.filled(32, 0u8)]
+    let script: Vec<u8> = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]
+    let sum = bitcoin.sha256d_pair(block.witness_root(), bitcoin.Hash256.ZERO)
+    for b in sum.bytes { script.push(b) }
+    block.txs[0].outputs.push(bitcoin.TxOut { value: 0, script_pubkey: script })
+    block.header.merkle_root = block.merkle_root().root
+}
+
+/// Looks for proof of work. Returns whether it found it before `tries` ran out.
+pub fn solve(mut block: bitcoin.Block, params: bitcoin.Params, mut tries: u64) -> bool {
+    loop {
+        if bitcoin.check_pow(block.header.hash(), block.header.bits, params) { return true }
+        if tries == 0 || block.header.nonce == 0xffffffff { return false }
+        block.header.nonce += 1
+        tries -= 1
+    }
+}
+
+/// The rates of the chunks that the next block would have, best first. The sizes are in virtual bytes.
+pub fn template_rates(c: chain.Chain, p: mempool.Pool, options: Options) -> Vec<mempool.Rate> {
+    let inside: Set<u32> = Set.new()
+    for id in select(p, c, options).0 { let _ = inside.insert(id) }
+    let rates: Vec<mempool.Rate> = []
+    let seen: Set<u32> = Set.new()
+    for id in p.ids() {
+        if !seen.insert(p.entry(id).cluster) { continue }
+        let cluster = p.cluster_of(id)
+        let at: u64 = 0
+        for chunk in cluster.chunks {
+            if inside.contains(cluster.order[at]) {
+                rates.push(mempool.Rate { fee: chunk.rate.fee, size: mempool.vsize_of(chunk.rate.size) })
+            }
+            at += chunk.count
+        }
+    }
+    rates.sort_by { a, b => b.compare(a) }
+    rates
+}

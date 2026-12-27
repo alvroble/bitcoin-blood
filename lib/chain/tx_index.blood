@@ -1,0 +1,66 @@
+/// Where each transaction of the best chain is, for whoever wants to look them up by id. Nothing else
+/// needs it, so it's optional and only [[Chain.index_txs]] makes it grow.
+namespace chain
+
+priv const KEY_TX: u8 = 0x74 // t
+priv const KEY_TXS_TIP: [u8; 1] = [0x58]
+// After a crash the index can be ahead of the chain. Going back this far covers any reorganization.
+priv const REINDEX_DEPTH: u32 = 1000
+
+priv fn tx_key(txid: bitcoin.Hash256) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(33)
+    key.push_byte(KEY_TX)
+    key.push_bytes(txid.bytes)
+    key
+}
+
+/// The height of the last block that both the index and the best chain have, if there's an index.
+priv fn indexed_height(mut c: Chain) -> Option<u32> needs { std.sys.Fs } fails { ChainError } {
+    let .Some(raw) = get(mut c.db, KEY_TXS_TIP)? else { return .None }
+    if raw.len() != 36 { fail .Corrupt }
+    let hash = bitcoin.Hash256.ZERO
+    for k in 0..32u64 { hash.bytes[k] = raw[k] }
+    let height = std.bytes.load_u32_le(raw, 32)
+    let .Some(found) = c.index.find(hash) else {
+        let shared = std.num.min(height, c.height())
+        return .Some(shared - std.num.min(shared, REINDEX_DEPTH))
+    }
+    let at = found
+    while !c.is_active(at) { at = c.index.entries[at.to_u64()].parent }
+    .Some(c.index.entries[at.to_u64()].height)
+}
+
+/// Adds up to `max` blocks to the index, and returns the height that it has reached.
+pub fn Chain.index_txs(mut c: Chain, max: u32) -> u32 needs { std.sys.Fs } fails { ChainError } {
+    let from = indexed_height(mut c)? ?? 0
+    let to = std.num.min(c.height(), from + max)
+    if to == from { return from }
+    let batch = kv.WriteBatch.new()
+    for height in from + 1..to + 1 {
+        let at = c.at_height(height)
+        let block = c.read_block(at)?
+        for k in 0..block.txs.len() {
+            let value = std.bytes.Bytes.with_capacity(36)
+            value.push_bytes(c.index.entries[at.to_u64()].hash.bytes)
+            value.push_u32_le(k.to_u32())
+            batch.put(tx_key(block.txs[k].txid()), value)
+        }
+    }
+    let end = std.bytes.Bytes.with_capacity(36)
+    end.push_bytes(c.index.entries[c.at_height(to).to_u64()].hash.bytes)
+    end.push_u32_le(to)
+    batch.put(KEY_TXS_TIP, end)
+    write_state(c.dir, mut c.db, batch)?
+    to
+}
+
+/// The block that has a transaction and its place there, if the index knows. The block may have left the
+/// best chain.
+pub fn Chain.find_tx(mut c: Chain, txid: bitcoin.Hash256) -> Option<(u32, u64)> needs { std.sys.Fs } fails { ChainError } {
+    let .Some(raw) = get(mut c.db, tx_key(txid))? else { return .None }
+    if raw.len() != 36 { fail .Corrupt }
+    let hash = bitcoin.Hash256.ZERO
+    for k in 0..32u64 { hash.bytes[k] = raw[k] }
+    let .Some(at) = c.index.find(hash) else { return .None }
+    .Some((at, std.bytes.load_u32_le(raw, 32).to_u64()))
+}
