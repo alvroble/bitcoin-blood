@@ -4,7 +4,7 @@ A port of Bitcoin to [Blood](https://github.com/anomalyco/blood). The goal is a 
 Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core v32.2.
 
 > **Don't use it with real money.** Blood is in pre-alpha, its cryptography isn't audited, and this project
-> hasn't synced any public network yet.
+> has only synced one public network, signet, and not mainnet.
 
 ## Status
 
@@ -13,7 +13,7 @@ Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core
 | 1 | Formats, hashes, Merkle trees, proof of work and the rules that don't depend on the chain | Done |
 | 2 | Script and signatures (ECDSA, Schnorr, SegWit and Taproot) | Done |
 | 3 | Chain state: headers, UTXO set, reorganizations and disk | Done |
-| 4 | P2P network and initial sync | Code done. Signet and testnet4 still have to be synced |
+| 4 | P2P network and initial sync | Code done. Signet synced; testnet4 still has to be synced |
 | 5 | Mempool and relay | Done |
 | 6 | RPC and mining | Done |
 | 7 | Wallet: keys, descriptors, PSBT, coin selection and signing | Done, without miniscript or MuSig2 |
@@ -90,8 +90,11 @@ What it doesn't do, or does differently:
 ### Sync a public network
 
 The test that closes phase 4 is to download and validate signet and testnet4 from the first block. The one
-that closes phase 8 is mainnet. They are ready but **haven't finished yet**: they need a computer that can
-reach the Bitcoin network.
+that closes phase 8 is mainnet. They need a computer that can reach the Bitcoin network.
+
+**Signet passed** on 2026-12-27: every script checked from the first block to 320000, with the same block hash
+and the same unspent outputs as Bitcoin Core. It took 51 minutes on a MacBook Air (M1, 16 GB) and 24 GB of
+disk. **Testnet4 and mainnet haven't been run yet.**
 
 ```sh
 tools/sync-test.sh signet /path/with/space
