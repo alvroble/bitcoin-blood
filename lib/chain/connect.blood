@@ -137,6 +137,8 @@ priv fn connect_txs(
         }
     }
 
+    if threads != 1 { load_coins(mut coins, db, block)? }
+
     let fees: i64 = 0
     let sigops: u64 = 0
     for t in 0..block.txs.len() {

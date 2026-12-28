@@ -1,0 +1,14 @@
+/// `bench`: makes a chain of full blocks and measures how fast it's validated.
+Package {
+    name: "bench"
+    src: "."
+    entry: "bench.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bitcoin" }
+        Dep { name: "chain", allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "mining", allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "script", allow_ffi: true }
+        Dep { name: "secp", allow_ffi: true }
+    ]
+}

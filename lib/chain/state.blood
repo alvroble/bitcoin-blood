@@ -27,6 +27,17 @@ priv fn write_state(dir: str, mut db: kv.KvDb, batch: kv.WriteBatch) needs { std
 }
 
 priv fn open_state(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { ChainError } {
+    let db = open_or_repair(dir)?
+    // Has the system bring the tables to memory as they're read. Otherwise `kv` asks it for every step of every
+    // search, which takes about ten times longer, and `load_coins` couldn't look coins up in other threads.
+    if (try db.remap_tables()) is .Err(e) {
+        db.close_quiet()
+        fail from_kv(e)
+    }
+    db
+}
+
+priv fn open_or_repair(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { ChainError } {
     match try kv.KvDb.open_with(state_path(dir), CONFIG) {
         .Ok(db) => return db,
         .Err(.Corrupt) => {}
@@ -50,6 +61,6 @@ priv fn drop_last_batch(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, 
 
 /// Merges some tables of the database, which makes it smaller and faster to read. Returns whether there was
 /// something to merge.
-priv fn tidy_state(mut db: kv.KvDb) -> bool needs { std.sys.Fs } fails { ChainError } {
+priv fn tidy_state(mut db: kv.KvDb) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { ChainError } {
     db.compact_step() catch { e => fail from_kv(e) }
 }

@@ -1,0 +1,174 @@
+namespace bench
+
+// The chain: blocks that only mature a coinbase, blocks that split it, and blocks with ordinary payments.
+priv const MATURE: u32 = 101
+priv const SPLIT_OUTPUTS: u64 = 30_000
+priv const PAY_TXS: u64 = 2_600
+priv const KEYS: u64 = 64
+priv const START_TIME: u32 = 1_700_000_000
+
+priv struct Key {
+    priv secret: [u8; 32]
+    priv key: Vec<u8>
+    priv script: Vec<u8>
+}
+
+priv struct Owned {
+    priv at: bitcoin.OutPoint
+    priv value: i64
+    priv key: u64
+}
+
+priv fn make_keys() -> Vec<Key> needs { secp.Native } {
+    let keys: Vec<Key> = []
+    for i in 0..KEYS {
+        let secret = std.crypto.sha256(std.bytes.of_str("bench $i"))
+        let key = secp.key_of(secret, true) ?? []
+        let script = std.bytes.Bytes.new()
+        script.push_byte(0)
+        script.push_byte(20)
+        script.push_bytes(bitcoin.hash160(key))
+        keys.push(Key { secret, key, script: std.bytes.Bytes.into_vec(move script) })
+    }
+    keys
+}
+
+priv fn sign(mut tx: bitcoin.Tx, spent: [Owned], keys: [Key]) needs { secp.Native } {
+    let outputs = [bitcoin.TxOut { value: o.value, script_pubkey: keys[o.key].script.clone() } for o in spent]
+    let data = script.TxData.new(tx, move outputs)
+    let witnesses: Vec<Vec<Vec<u8>>> = []
+    for i in 0..spent.len() {
+        let k = spent[i].key
+        let code = std.bytes.Bytes.new()
+        code.push_bytes(b"\x76\xa9\x14")
+        code.push_bytes(keys[k].script[2..22])
+        code.push_bytes(b"\x88\xac")
+        let sig = secp.ecdsa_sign(keys[k].secret, script.segwit_sighash(tx, data, i, code, 1)) ?? []
+        sig.push(1)
+        witnesses.push([sig, keys[k].key.clone()])
+    }
+    for i in 0..spent.len() { tx.inputs[i].witness = witnesses[i].clone() }
+}
+
+priv fn make_chain(path: str, pays: u32, splits: u32) needs { std.sys.Fs, std.sys.Stdio, secp.Native } fails { std.sys.IoError } {
+    let params = bitcoin.Params.of(.Regtest)
+    let keys = make_keys()
+    let out = std.bytes.Bytes.new()
+    let prev = params.genesis_hash
+    let coins: Vec<Owned> = []
+    let bases: Vec<Owned> = []
+    let turn: u64 = 0
+    for height in 1..MATURE + splits + pays + 1 {
+        let base = bitcoin.TxIn { prevout: bitcoin.OutPoint.NULL, script_sig: chain.height_push(height) }
+        base.script_sig.push(0)
+        base.witness = [Vec.filled(32, 0u8)]
+        let subsidy = bitcoin.block_subsidy(height, params)
+        let txs: Vec<bitcoin.Tx> = [bitcoin.Tx { version: 2, inputs: [base], outputs: [bitcoin.TxOut { value: subsidy, script_pubkey: keys[0].script.clone() }], lock_time: 0 }]
+        if height > MATURE && height <= MATURE + splits {
+            let from = bases[(height - MATURE - 1).to_u64()]
+            let tx = bitcoin.Tx { version: 2, inputs: [bitcoin.TxIn { prevout: from.at }], outputs: [], lock_time: 0 }
+            let value = from.value / SPLIT_OUTPUTS.to_i64()
+            for i in 0..SPLIT_OUTPUTS { tx.outputs.push(bitcoin.TxOut { value, script_pubkey: keys[i % KEYS].script.clone() }) }
+            sign(mut tx, [Owned { at: from.at, value: from.value, key: 0 }], keys)
+            let txid = tx.txid()
+            for i in 0..SPLIT_OUTPUTS { coins.push(Owned { at: bitcoin.OutPoint { txid, index: i.to_u32() }, value, key: i % KEYS }) }
+            txs.push(tx)
+        } else if height > MATURE {
+            for _ in 0..PAY_TXS {
+                // Coins from all over the set, as in the real chain.
+                let spent: Vec<Owned> = []
+                for _ in 0..2u64 {
+                    turn = turn * 6_364_136_223 % 1_000_000_007 + 12_345
+                    let i = turn % coins.len()
+                    spent.push(coins[i].clone())
+                    let last: Option<Owned> = try coins.pop()
+                    if last is .Some(l) { if i < coins.len() { coins[i] = l } }
+                }
+                let total = spent[0].value + spent[1].value
+                let to = turn % KEYS
+                let tx = bitcoin.Tx {
+                    version: 2
+                    inputs: [bitcoin.TxIn { prevout: s.at } for s in spent]
+                    outputs: [
+                        bitcoin.TxOut { value: total / 2, script_pubkey: keys[to].script.clone() }
+                        bitcoin.TxOut { value: total - total / 2, script_pubkey: keys[(to + 1) % KEYS].script.clone() }
+                    ]
+                    lock_time: 0
+                }
+                sign(mut tx, spent, keys)
+                let txid = tx.txid()
+                coins.push(Owned { at: bitcoin.OutPoint { txid, index: 0 }, value: total / 2, key: to })
+                coins.push(Owned { at: bitcoin.OutPoint { txid, index: 1 }, value: total - total / 2, key: (to + 1) % KEYS })
+                txs.push(tx)
+            }
+        }
+        let header = bitcoin.BlockHeader { version: 0x20000000, prev_block: prev, merkle_root: bitcoin.Hash256.ZERO, time: START_TIME + height, bits: 0x207fffff, nonce: 0 }
+        let block = bitcoin.Block { header, txs }
+        mining.commit(mut block)
+        block.header.merkle_root = block.merkle_root().root
+        let tries: u64 = 1000
+        assert mining.solve(mut block, params, mut tries)
+        prev = block.header.hash()
+        bases.push(Owned { at: bitcoin.OutPoint { txid: block.txs[0].txid(), index: 0 }, value: subsidy, key: 0 })
+        let raw = block.encode(.Include)
+        out.push_u32_le(raw.len().to_u32())
+        out.push_bytes(raw)
+    }
+    std.sys.Fs.write_durable(path, out, .Stable)?
+    std.sys.Stdio.eprintln("${out.len() / 1_000_000} MB, ${coins.len()} coins")
+}
+
+priv fn us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+
+priv fn measure(path: str, dir: str, cache: u64, splits: u32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, secp.Native } fails { std.sys.IoError, chain.ChainError, bitcoin.DecodeError } {
+    let raw = std.sys.Fs.read(path)?
+    let c = chain.Chain.open(dir, bitcoin.Params.of(.Regtest), chain.Options { cache_limit: cache })?
+    let at: u64 = 0
+    let height: u32 = 0
+    let decode = 0i64
+    let store = 0i64
+    let connect = 0i64
+    let result: Result<(), chain.ChainError> = .Ok(())
+    while at < raw.len() {
+        let size = std.bytes.load_u32_le(raw, at).to_u64()
+        height += 1
+        if height == MATURE + splits + 1 {
+            std.sys.Stdio.eprintln("before: decode $decode, store $store, connect $connect us")
+            decode = 0i64
+            store = 0i64
+            connect = 0i64
+        }
+        let a = us()
+        let block = bitcoin.Block.decode(raw[at + 4..at + 4 + size]) catch { _ => break }
+        let b = us()
+        let stored = try c.store_block(block, START_TIME.to_i64() + 100_000)
+        if stored is .Err(e) { std.sys.Stdio.eprintln("block $height: $e") }
+        let d = us()
+        result = match try c.advance(8) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+        connect += us() - d
+        store += d - b
+        decode += b - a
+        at += 4 + size
+    }
+    std.sys.Stdio.eprintln("height ${c.height()} of $height, tip ${c.tip_hash()}")
+    let n = (height - MATURE - splits).to_i64()
+    std.sys.Stdio.eprintln("us a block: decode ${decode / n}, store ${store / n}, connect ${connect / n}, all ${(decode + store + connect) / n}")
+    let end = us()
+    c.close()?
+    std.sys.Stdio.eprintln("close ${us() - end} us")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks, secp.Native } {
+        let args = std.os.args()
+        if args.len() == 4 && args[0] == "make" {
+            let pays = args[2].parse_u64() catch { _ => 40 }
+            if (try make_chain(args[1], pays.to_u32(), (args[3].parse_u64() catch { _ => 40 }).to_u32())) is .Err(e) { std.sys.Stdio.eprintln("$e") }
+        } else if args.len() == 5 && args[0] == "run" {
+            let cache = args[3].parse_u64() catch { _ => 450 }
+            let done: Option<()> = try measure(args[1], args[2], cache * 1024 * 1024, (args[4].parse_u64() catch { _ => 40 }).to_u32())
+            if done is .None { std.sys.Stdio.eprintln("failed") }
+        }
+        0
+    }
+}

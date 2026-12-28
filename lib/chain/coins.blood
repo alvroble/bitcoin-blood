@@ -53,11 +53,63 @@ priv fn find_coin(mut c: Coins, mut db: kv.KvDb, outpoint: bitcoin.OutPoint) -> 
     if c.slots.get_view(outpoint) is .Some(slot) { return slot.coin.clone() }
     let bytes = db.get(coin_key(outpoint)) catch { e => fail from_kv(e) }
     let .Some(raw) = bytes else { return .None }
+    let coin = read_coin(raw)?
+    put_slot(mut c, outpoint, Slot { coin: .Some(coin.clone()), stored: true, dirty: false })
+    .Some(coin)
+}
+
+priv fn read_coin(raw: [u8]) -> Coin fails { ChainError } {
     let d = bitcoin.Decoder.new(raw)
     let coin = Coin.read(mut d) catch { _ => fail .Corrupt }
     if d.remaining() != 0 { fail .Corrupt }
-    put_slot(mut c, outpoint, Slot { coin: .Some(coin.clone()), stored: true, dirty: false })
-    .Some(coin)
+    coin
+}
+
+// How many coins a thread looks up at a time.
+priv const COINS_AT_ONCE: u64 = 32
+
+/// Brings the coins that a block spends to the cache, in as many threads as the computer has cores. The ones
+/// that aren't in the database are left for [[find_coin]] to deal with.
+priv fn load_coins(mut c: Coins, db: kv.KvDb, block: bitcoin.Block) needs { std.tasks.Tasks } fails { ChainError } {
+    let missing: Vec<bitcoin.OutPoint> = []
+    for t in 1..block.txs.len() {
+        for input in block.txs[t].inputs {
+            if c.slots.get_view(input.prevout) is .None { missing.push(input.prevout) }
+        }
+    }
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    while start < missing.len() {
+        starts.push(start)
+        start += COINS_AT_ONCE
+    }
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, |from: u64| -> Result<Vec<Option<Coin>>, ChainError> {
+        let to = std.num.min(from + COINS_AT_ONCE, missing.len())
+        // The tables are in memory (see `open_state`), so this never asks the system for anything.
+        provide { std.sys.Fs.Empty } { try look_up_coins(db, missing[from..to]) }
+    })
+    for k in 0..parts.len() {
+        let found = match parts[k] {
+            .Ok(found) => found.clone(),
+            .Err(e) => fail e,
+        }
+        for i in 0..found.len() {
+            if found[i] is .Some(coin) {
+                put_slot(mut c, missing[starts[k] + i], Slot { coin: .Some(coin.clone()), stored: true, dirty: false })
+            }
+        }
+    }
+}
+
+priv fn look_up_coins(db: kv.KvDb, outpoints: [bitcoin.OutPoint]) -> Vec<Option<Coin>> needs { std.sys.Fs } fails { ChainError } {
+    let with = kv.Lookup.new()
+    let raw = std.bytes.Bytes.new()
+    let coins = Vec.with_capacity<Option<Coin>>(outpoints.len())
+    for outpoint in outpoints {
+        let found = db.look_up(coin_key(outpoint), mut with, mut raw) catch { e => fail from_kv(e) }
+        coins.push(if found { .Some(read_coin(raw)?) } else { .None })
+    }
+    coins
 }
 
 /// Adds an unspent output. `fresh` says that the database can't have one there already.
@@ -94,18 +146,34 @@ priv fn save_coins(c: Coins, mut batch: kv.WriteBatch) {
     }
 }
 
-/// Call it once the database has what [[save_coins]] gave it. Over `limit` bytes, the cache starts
-/// again from empty.
-priv fn coins_saved(mut c: Coins, limit: u64) {
+// How many blocks back [[coins_saved]] tells coins apart by age.
+priv const AGES: u64 = 10_000
+
+/// Call it once the database has what [[save_coins]] gave it, with the height of the tip. Over `limit` bytes,
+/// only the newest coins stay, up to half of that: most coins that are spent were made not long before.
+priv fn coins_saved(mut c: Coins, limit: u64, height: u32) {
+    let kept_ages: u64 = std.u64.MAX
     if c.size > limit {
-        c.slots.clear()
-        c.size = 0
-        return
+        let sizes = Vec.filled(AGES, 0u64)
+        let slots = c.slots.values_view()
+        for i in 0..slots.len() {
+            if slots[i].coin is .Some(coin) {
+                let age = coin_age(coin, height)
+                if age < AGES { sizes[age] += slot_size(slots[i]) }
+            }
+        }
+        kept_ages = 0
+        let size: u64 = 0
+        while kept_ages < AGES && size + sizes[kept_ages] <= limit / 2 {
+            size += sizes[kept_ages]
+            kept_ages += 1
+        }
     }
     let gone: u64 = 0
     c.slots.retain { _, slot =>
-        if slot.coin is .None { gone += SLOT_SIZE }
-        slot.coin is .Some(_)
+        let stays = if slot.coin is .Some(coin) { coin_age(coin, height) < kept_ages } else { false }
+        if !stays { gone += slot_size(slot) }
+        stays
     }
     c.size -= gone
     let slots = c.slots.values_view_mut()
@@ -113,4 +181,9 @@ priv fn coins_saved(mut c: Coins, limit: u64) {
         slots[i].dirty = false
         slots[i].stored = true
     }
+}
+
+/// How many blocks ago a coin was made. One from a block that was undone since can be over the tip.
+priv fn coin_age(coin: Coin, height: u32) -> u64 {
+    if coin.height > height { 0 } else { (height - coin.height).to_u64() }
 }

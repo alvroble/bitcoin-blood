@@ -66,3 +66,30 @@ test "nothing can spend OP_RETURN outputs or scripts over 10,000 bytes" {
     assert !is_unspendable(Vec.filled(10_000, 0x51u8))
     assert is_unspendable(Vec.filled(10_001, 0x51u8))
 }
+
+test "a full cache keeps the newest coins" {
+    provide { std.sys.Random.Live } {
+        let coins = new_coins()?
+        for h in 1..101u32 {
+            let outpoint = bitcoin.OutPoint { txid: bitcoin.Hash256.ZERO, index: h }
+            add_coin(mut coins, outpoint, coin([], 1, h, false), true)
+        }
+        let full = coins.size
+        // Under the limit, all stay, except what was spent.
+        coins_saved(mut coins, full, 100)
+        assert coins.size == full
+        spend_coin(mut coins, bitcoin.OutPoint { txid: bitcoin.Hash256.ZERO, index: 100 })
+        coins_saved(mut coins, full, 100)
+        assert coins.slots.len() == 99 && coins.size == 99 * SLOT_SIZE
+
+        coins_saved(mut coins, 40 * SLOT_SIZE, 100)
+        assert coins.slots.len() == 20 && coins.size == 20 * SLOT_SIZE
+        for h in 1..101u32 {
+            let slot = coins.slots.get_view(bitcoin.OutPoint { txid: bitcoin.Hash256.ZERO, index: h })
+            assert (slot is .Some(_)) == (h >= 80 && h < 100)
+            if slot is .Some(s) { assert s.stored && !s.dirty }
+        }
+        coins_saved(mut coins, 0, 100)
+        assert coins.slots.is_empty() && coins.size == 0
+    }
+}

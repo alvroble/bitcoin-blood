@@ -1,0 +1,35 @@
+/// Point lookups that only read the handle, so many threads can make them at once.
+namespace kv
+
+/// What one thread needs to look keys up in a [[KvDb]] that others are reading too.
+pub struct Lookup {
+    priv cache: BlockCache,
+    priv verified: Vec<u64>,
+    priv scratch: std.bytes.Bytes,
+    priv blob_scratch: std.bytes.Bytes,
+}
+
+pub fn Lookup.new() -> Lookup {
+    Lookup {
+        cache: block_cache_new(0u64),
+        // Without room for any bit, every block is checked each time it's read.
+        verified: Vec.new<u64>(),
+        scratch: std.bytes.Bytes.new(),
+        blob_scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// The latest value of `key` in `out`, or `false`. Same answer as [[KvDb.get_into]].
+pub fn KvDb.look_up(db: KvDb, key: [u8], mut with: Lookup, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let snap_seq: u64 = db.manifest.next_seq - 1u64
+    if db.lvl_ready && db.lvl_ver == db.manifest.version_id {
+        return db_probe_fast_into(
+            db.mem, db.manifest, db.tables.view_linear(), db.lvl_slots.view_of(), db.lvl_off, db.lvl_max,
+            db.blobs.view_linear(), db.blob_slots, key, snap_seq, mut with.cache, false, mut with.verified, mut with.scratch, mut with.blob_scratch, mut out,
+        )?
+    }
+    db_probe_into_indexed(
+        db.mem, db.manifest, db.tables.view_linear(), db.slots, db.blobs.view_linear(), db.blob_slots, key, snap_seq,
+        mut with.cache, false, mut with.verified, mut with.scratch, mut with.blob_scratch, mut out,
+    )?
+}

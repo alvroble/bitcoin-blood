@@ -330,7 +330,7 @@ pub fn Chain.save(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
     batch.put(KEY_GENESIS, c.params.genesis_hash.bytes)
     write_state(c.dir, mut c.db, batch)?
     c.dirty = Set.new()
-    coins_saved(mut c.coins, c.options.cache_limit)
+    coins_saved(mut c.coins, c.options.cache_limit, c.height())
 }
 
 priv fn write_end(mut batch: kv.WriteBatch, key: [u8], end: (u32, u32)) {
@@ -761,7 +761,7 @@ pub fn Chain.size_on_disk(c: Chain) -> u64 {
 
 /// Merges some tables of the database, when there is nothing more urgent. Returns whether there may be more
 /// to do.
-pub fn Chain.tidy(mut c: Chain) -> bool needs { std.sys.Fs } fails { ChainError } { tidy_state(mut c.db)? }
+pub fn Chain.tidy(mut c: Chain) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { ChainError } { tidy_state(mut c.db)? }
 
 /// The height that the chain will have once every stored block is connected, if they are all good.
 pub fn Chain.goal_height(c: Chain) -> u32 {

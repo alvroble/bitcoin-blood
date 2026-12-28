@@ -1,0 +1,144 @@
+/// Merging tables in many threads. The keys are split in parts of about one output table each. A thread merges
+/// a part in memory, and then the calling thread writes the tables that came out.
+namespace kv
+
+// How far apart the keys are that can start a part, in bytes of input. There are 8 in each output table.
+priv const CUT_EVERY: u64 = 2_097_152u64
+
+/// The keys from `lo`, or from the first one, to before `hi`, or to the last one.
+priv struct MergePart {
+    priv lo: Option<Vec<u8>>,
+    priv hi: Option<Vec<u8>>,
+}
+
+/// Same result as [[merge_tables_vec]], except for where one output table ends and the next one starts.
+priv fn merge_tables_wide(
+    dir: str, opts: Config, mut st: ManifestState, tables: [OpenTable],
+    in_ids: Vec<u32>, dst_level: u8, oldest_snap: u64, is_bottom: bool,
+) -> (Vec<SstFileMeta>, Vec<OpenTable>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let slots: Vec<u64> = Vec.with_capacity<u64>(in_ids.len())
+    let no_index: std.Map<u32, u64> = std.Map.new<u32, u64>()
+    let mapped: bool = true
+    for id in in_ids {
+        let slot: u64 = lookup_table_slot(tables, no_index, id)?
+        if !(tables[slot].backing.kind is TableBackingKind.Mapped) { mapped = false }
+        slots.push(slot)
+    }
+    let parts: Vec<MergePart> = if mapped { plan_parts(tables, slots, opts.target_file_bytes)? } else { Vec.new<MergePart>() }
+    let width: u64 = std.tasks.Tasks.width()
+    if parts.len() < 2u64 || width < 2u64 {
+        return merge_tables_into(dir, opts, mut st, tables, in_ids.view_of(), dst_level, oldest_snap, is_bottom)?
+    }
+    let s_opts: SstOptions = sst_opts_for_level(opts, dst_level)
+    let metas: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+    let out: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let merged: Option<Error> = try {
+        // What is merged but not written takes memory, so it's a few parts at a time.
+        let from: u64 = 0u64
+        while from < parts.len() {
+            let to: u64 = std.num.min(from + 2u64 * width, parts.len())
+            let built = std.tasks.par_map_dynamic(parts[from..to], 1u64, |part: MergePart| -> Result<Option<BuiltSst>, Error> {
+                // Mapped tables are read without asking the system for anything.
+                provide { std.sys.Fs.Empty } {
+                    try merge_part(tables, slots, part, s_opts, opts.target_file_bytes, oldest_snap, is_bottom)
+                }
+            })
+            for result in move built {
+                let .Some(table) = result? else { continue }
+                let (meta, open) = persist_built_sst(dir, st.alloc_id()?, dst_level, move table)?
+                metas.push(move meta)
+                out.push_linear(move open)
+            }
+            from = to
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    if merged is .Some(error) {
+        close_all_tables(move out)
+        for i in 0u64..metas.len() { fs_remove_quiet(sst_file_path(dir, metas[i].id)) }
+        fail error
+    }
+    (metas, out)
+}
+
+/// Splits what is in some tables in parts that take about `target` bytes each.
+priv fn plan_parts(tables: [OpenTable], slots: Vec<u64>, target: u64) -> Vec<MergePart> fails { Error } {
+    let step: u64 = std.num.min(CUT_EVERY, std.num.max(target / 8u64, 1u64))
+    let cuts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for slot in slots {
+        let s: [u8] = tables[slot].backing.map.view_of()
+        let meta: TableMeta = tables[slot].meta
+        let (rows_base, fence_base, _end) = checked_index_layout(s.len, meta, meta.block_count.to_u64())?
+        // The first block starts at 0, so no part starts there.
+        let next: u64 = step
+        for i in 0u64..meta.block_count.to_u64() {
+            let row: BlockIndexRow = decode_row_at(s, rows_base + i * BLOCK_INDEX_ROW_LEN, meta.filter_off)?
+            if row.block_off < next { continue }
+            next = row.block_off + step
+            let at: u64 = fence_base + row.fence_off.to_u64()
+            if !fits_to(s.len, at, 4u64) { fail Error.Corrupt }
+            let len: u64 = std.bytes.load_u32_le(s, at).to_u64()
+            if !fits_to(s.len, at + 4u64, len) { fail Error.Corrupt }
+            cuts.push(owned_vec(s[at + 4u64..at + 4u64 + len]))
+        }
+    }
+    cuts.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a.view_of(), b.view_of()) })
+    let each: u64 = std.num.max(target / step, 1u64)
+    let parts: Vec<MergePart> = Vec.new<MergePart>()
+    let lo: Option<Vec<u8>> = .None
+    let i: u64 = each
+    while i < cuts.len() {
+        // Several tables can have a block that starts with the same key.
+        let is_new: bool = if lo is .Some(prev) { std.bytes.cmp(prev.view_of(), cuts[i].view_of()) is std.Ordering.Less } else { true }
+        if is_new {
+            parts.push(MergePart { lo: lo.clone(), hi: .Some(owned_vec(cuts[i].view_of())) })
+            lo = .Some(owned_vec(cuts[i].view_of()))
+        }
+        i += each
+    }
+    parts.push(MergePart { lo, hi: .None })
+    parts
+}
+
+/// Merges one part into a table in memory. `.None` if nothing is left of it.
+priv fn merge_part(
+    tables: [OpenTable], slots: Vec<u64>, part: MergePart, s_opts: SstOptions, target: u64,
+    oldest_snap: u64, is_bottom: bool,
+) -> Option<BuiltSst> needs { std.sys.Fs } fails { Error } {
+    let cursors: Vec<SstCursor> = Vec.with_capacity<SstCursor>(slots.len())
+    let entries: u64 = 0u64
+    for slot in slots {
+        let it: TableIter = TableIter.new_raw()
+        if part.lo is .Some(lo) {
+            table_iter_seek_parts(mut it, tables[slot].backing, tables[slot].meta, lo.view_of())?
+        } else {
+            table_iter_seek_first_parts(mut it, tables[slot].backing, tables[slot].meta)?
+        }
+        entries = sat_add_u64(entries, tables[slot].meta.entries)
+        if it.valid() { cursors.push(SstCursor { table_slot: slot, it }) }
+    }
+    let filter: MvccFilter = mvcc_filter_new(oldest_snap, is_bottom)
+    let out: SstBuilder = SstBuilder.with_capacity(s_opts, target + target / 4u64, std.num.min(entries, target / 64u64))?
+    let use_heap: bool = cursors.len() > SST_HEAP_MAX_LINEAR
+    let heap: Vec<u64> = if use_heap { sst_heap_build(cursors.view_of()) } else { Vec.new<u64>() }
+    loop {
+        let best: u64 = if use_heap {
+            if heap.is_empty() { cursors.len() } else { heap[0u64] }
+        } else {
+            pick_min_sst_cursor(cursors.view_of())
+        }
+        if best >= cursors.len() { break }
+        if part.hi is .Some(hi) {
+            if !(std.bytes.cmp(cursors[best].it.key_view(), hi.view_of()) is std.Ordering.Less) { break }
+        }
+        let seq: u64 = cursors[best].it.seq()
+        let kind: ValueKind = cursors[best].it.kind()
+        let (keep, _same) = mvcc_filter_keep_info(mut filter, cursors[best].it.key_view(), seq, kind)
+        if keep { out.add(cursors[best].it.key_view(), seq, kind, cursors[best].it.val_view())? }
+        let slot: u64 = cursors[best].table_slot
+        table_iter_next_parts(mut cursors[best].it, tables[slot].backing, tables[slot].meta)?
+        if use_heap { sst_heap_refresh_root(mut heap, cursors.view_of()) }
+    }
+    if out.entries() == 0u64 { return .None }
+    .Some(out.finish_built())
+}
