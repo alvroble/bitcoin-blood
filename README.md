@@ -3,8 +3,8 @@
 A port of Bitcoin to [Blood](https://github.com/anomalyco/blood). The goal is a node that validates the
 Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core v32.2.
 
-> **Don't use it with real money.** Blood is in pre-alpha, its cryptography isn't audited, and this project
-> has only synced test networks, signet and testnet4, and not mainnet.
+> **Don't use it with real money.** Blood is in pre-alpha, its cryptography isn't audited, and nobody
+> has reviewed this project.
 
 ## Status
 
@@ -17,7 +17,7 @@ Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core
 | 5 | Mempool and relay | Done |
 | 6 | RPC and mining | Done |
 | 7 | Wallet: keys, descriptors, PSBT, coin selection and signing | Done, without miniscript or MuSig2 |
-| 8 | Mainnet: performance, pruning, reindexing and fuzzing against Bitcoin Core | Code done. Mainnet still has to be synced |
+| 8 | Mainnet: performance, pruning, reindexing and fuzzing against Bitcoin Core | Done |
 
 Signatures are checked with `libsecp256k1`, the same C library that Bitcoin Core uses. Its code is in
 `lib/secp/vendor`, so there's nothing to install. Everything else is written in Blood.
@@ -89,17 +89,15 @@ What it doesn't do, or does differently:
 
 ### Sync a public network
 
-The test that closes phase 4 is to download and validate signet and testnet4 from the first block. The one
-that closes phase 8 is mainnet. They need a computer that can reach the Bitcoin network.
-
-**Signet and testnet4 passed** on 2026-12-27, on a MacBook Air (M1, 16 GB). Every script was checked from the
-first block, and the block hash and the unspent outputs are the same as Bitcoin Core's. **Mainnet hasn't been
-run yet.**
+This downloads and validates a network from the first block, with every script checked. It needs a computer
+that can reach the Bitcoin network. **Signet, testnet4 and mainnet passed** on 2026-12-27 and 28, on a MacBook
+Air (M1, 16 GB): the block hash and the unspent outputs are the same as Bitcoin Core's.
 
 | Network | Up to block | Time | Space used |
 |---|---|---|---|
 | signet | 320000 | 51 minutes | 24 GB |
 | testnet4 | 150000 | 37 minutes | 14 GB |
+| mainnet, with `-prune=550` | 965000 | 31 hours | 12 GB, and about 770 GB of download |
 
 ```sh
 tools/sync-test.sh signet /path/with/space
