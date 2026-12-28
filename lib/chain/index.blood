@@ -4,7 +4,8 @@ namespace chain
 @derive(Copy, Eq, Show)
 pub struct Place {
     pub file: u32
-    pub offset: u32
+    // What undoes the blocks of one file can take over 4 GiB, if they spend enough big scripts.
+    pub offset: u64
     pub size: u32
 }
 

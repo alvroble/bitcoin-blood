@@ -85,16 +85,18 @@ priv const KEY_PRUNED: [u8; 1] = [0x50]
 
 priv fn write_place(mut out: std.bytes.Bytes, place: Option<Place>) {
     let p = place ?? Place { file: NO_FILE, offset: 0, size: 0 }
-    out.push_u32_le(p.file)
-    out.push_u32_le(p.offset)
+    // The offset's highest bits go over the file's number, which never gets that far.
+    out.push_u32_le(p.file | ((p.offset >> 32) << 24).to_u32())
+    out.push_u32_le((p.offset & 0xffffffff).to_u32())
     out.push_u32_le(p.size)
 }
 
 priv fn read_place(mut d: bitcoin.Decoder) -> Option<Place> fails { bitcoin.DecodeError } {
     let file = d.read_u32()?
-    let offset = d.read_u32()?
+    let offset = d.read_u32()?.to_u64()
     let size = d.read_u32()?
-    if file == NO_FILE { .None } else { .Some(Place { file, offset, size }) }
+    if file == NO_FILE { return .None }
+    .Some(Place { file: file & 0xffffff, offset: offset | ((file >> 24).to_u64() << 32), size })
 }
 
 /// An entry as the database has it. The rest follows from its place in the tree.
@@ -324,7 +326,9 @@ pub fn Chain.save(mut c: Chain) needs { std.sys.Fs } fails { ChainError } {
     for at in c.dirty.items_view() {
         batch.put(entry_key(c.index.entries[at.to_u64()].hash), write_entry(c.index.entries[at.to_u64()]))
     }
-    write_end(mut batch, KEY_BLOCKS_END, files_end(c.blocks))
+    let (last, size) = files_end(c.blocks)
+    // Files with blocks are never over the limit, which fits.
+    write_end(mut batch, KEY_BLOCKS_END, (last, size.to_u32()))
     if c.has_pruned { batch.put(KEY_PRUNED, [1]) }
     batch.put(KEY_TIP, c.index.entries[c.tip().to_u64()].hash.bytes)
     batch.put(KEY_GENESIS, c.params.genesis_hash.bytes)

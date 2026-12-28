@@ -94,19 +94,19 @@ pub fn Chain.import_file(mut c: Chain, now: i64) -> u32 needs { std.sys.Fs, secp
     }
     let bytes = std.sys.Fs.read(path) catch { _ => fail .Io }
     let at: u64 = 0
-    while at + RECORD_HEADER.to_u64() + 80 <= bytes.len() {
+    while at + RECORD_HEADER + 80 <= bytes.len() {
         if !std.bytes.starts_with(bytes[at..bytes.len()], c.blocks.magic) {
             at += 1
             continue
         }
         let size = std.bytes.load_u32_le(bytes, at + 4)
-        let start = at + RECORD_HEADER.to_u64()
+        let start = at + RECORD_HEADER
         // What isn't a whole block was cut off by a crash. Another one may come later.
         if size < 80 || start + size.to_u64() > bytes.len() {
             at += 1
             continue
         }
-        let place = Place { file, offset: start.to_u32(), size }
+        let place = Place { file, offset: start, size }
         if c.import_block(place, bytes[start..start + size.to_u64()], now)? { at = start + size.to_u64() } else { at += 1 }
     }
     c.importing = .Some(file + 1)

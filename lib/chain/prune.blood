@@ -30,8 +30,8 @@ pub fn Chain.note_files(mut c: Chain) needs { std.sys.Fs } {
 priv fn Chain.spare_file(c: Chain, file: u64, limit: u32) -> Option<u64> {
     let info = c.blocks.infos[file]
     if info.size == 0 || file + 1 == c.blocks.infos.len() || info.top > limit { return .None }
-    if file >= c.undos.infos.len() { return .Some(info.size.to_u64()) }
-    .Some(info.size.to_u64() + c.undos.infos[file].size.to_u64())
+    if file >= c.undos.infos.len() { return .Some(info.size) }
+    .Some(info.size + c.undos.infos[file].size)
 }
 
 /// The highest block that can be deleted, if any.

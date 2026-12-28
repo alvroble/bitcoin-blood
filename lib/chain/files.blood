@@ -3,13 +3,13 @@ namespace chain
 /// How long Bitcoin Core lets a file get.
 pub const FILE_LIMIT: u32 = 0x08000000
 // The network's magic bytes and the record's size.
-priv const RECORD_HEADER: u32 = 8
+priv const RECORD_HEADER: u64 = 8
 
 /// What one file has.
 @derive(Copy)
 priv struct FileInfo {
     /// Where the next record goes. 0 if there is no such file, or not any more.
-    priv size: u32 = 0
+    priv size: u64 = 0
     /// The height of the highest block in it.
     priv top: u32 = 0
 }
@@ -33,7 +33,7 @@ priv struct Files {
 /// `last` is the number of the last file and its size, if someone wrote them down.
 priv fn open_files(dir: str, prefix: str, magic: [u8; 4], last: (u32, u32), limit: u32) -> Files {
     let infos: Vec<FileInfo> = Vec.filled(last.0.to_u64() + 1, FileInfo {})
-    infos[last.0.to_u64()].size = last.1
+    infos[last.0.to_u64()].size = last.1.to_u64()
     Files { dir: dir.clone(), prefix: prefix.clone(), magic, infos, limit, unsynced: [], created: false }
 }
 
@@ -41,7 +41,7 @@ priv fn open_files(dir: str, prefix: str, magic: [u8; 4], last: (u32, u32), limi
 priv fn files_note(mut f: Files, place: Place, height: u32) {
     while f.infos.len() <= place.file.to_u64() { f.infos.push(FileInfo {}) }
     let info = f.infos[place.file.to_u64()]
-    info.size = std.num.max(info.size, place.offset + place.size)
+    info.size = std.num.max(info.size, place.offset + place.size.to_u64())
     info.top = std.num.max(info.top, height)
     f.infos[place.file.to_u64()] = info
 }
@@ -56,7 +56,7 @@ priv fn file_path(f: Files, file: u32) -> str {
 }
 
 /// The last file and its size.
-priv fn files_end(f: Files) -> (u32, u32) {
+priv fn files_end(f: Files) -> (u32, u64) {
     let last = f.infos.len() - 1
     (last.to_u32(), f.infos[last].size)
 }
@@ -64,7 +64,7 @@ priv fn files_end(f: Files) -> (u32, u32) {
 /// The file that the next record of this size goes in.
 priv fn next_file(mut f: Files, size: u32) -> u32 {
     let (last, end) = files_end(f)
-    if end > 0 && end + RECORD_HEADER + size > f.limit {
+    if end > 0 && end + RECORD_HEADER + size.to_u64() > f.limit.to_u64() {
         f.infos.push(FileInfo {})
         return last + 1
     }
@@ -77,7 +77,7 @@ priv fn files_append(mut f: Files, file: u32, bytes: [u8], height: u32) -> Place
     while f.infos.len() <= file.to_u64() { f.infos.push(FileInfo {}) }
     let offset = f.infos[file.to_u64()].size
     if offset == 0 { f.created = true }
-    let record = std.bytes.Bytes.with_capacity(bytes.len() + RECORD_HEADER.to_u64())
+    let record = std.bytes.Bytes.with_capacity(bytes.len() + RECORD_HEADER)
     record.push_bytes(f.magic)
     record.push_u32_le(size)
     record.push_bytes(bytes)
@@ -88,10 +88,10 @@ priv fn files_append(mut f: Files, file: u32, bytes: [u8], height: u32) -> Place
     place
 }
 
-priv fn write_record(path: str, offset: u32, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_record(path: str, offset: u64, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     defer std.sys.close_quiet(move fd)
-    let _ = std.sys.Fs.write_at(fd, offset.to_u64(), record)?
+    let _ = std.sys.Fs.write_at(fd, offset, record)?
 }
 
 priv fn files_read(f: Files, place: Place) -> std.bytes.Bytes needs { std.sys.Fs } fails { ChainError } {
@@ -104,7 +104,7 @@ priv fn files_read(f: Files, place: Place) -> std.bytes.Bytes needs { std.sys.Fs
 priv fn read_record(path: str, place: Place, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.close_quiet(move fd)
-    let _ = std.sys.Fs.read_at(fd, place.offset.to_u64(), place.size.to_u64(), mut out)?
+    let _ = std.sys.Fs.read_at(fd, place.offset, place.size.to_u64(), mut out)?
 }
 
 /// Makes every record so far survive a crash.
@@ -127,7 +127,7 @@ priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn files_size(f: Files) -> u64 {
     let sum: u64 = 0
-    for info in f.infos { sum += info.size.to_u64() }
+    for info in f.infos { sum += info.size }
     sum
 }
 

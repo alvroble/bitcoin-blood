@@ -1,0 +1,20 @@
+namespace chain
+
+test "a place over 4 GiB is saved whole" {
+    for offset in [0u64, 8, 0xffffffff, 0x100000000, 0xff_ffff_ffff] {
+        let place = Place { file: 5000, offset, size: 77 }
+        let out = std.bytes.Bytes.new()
+        write_place(mut out, .Some(place))
+        assert out.len() == 12
+        let d = bitcoin.Decoder.new(out)
+        assert read_place(mut d)? == .Some(place)
+    }
+    let none = std.bytes.Bytes.new()
+    write_place(mut none, .None)
+    let d = bitcoin.Decoder.new(none)
+    assert read_place(mut d)? == .None
+
+    let files = open_files("/node", "rev", [1; 4], (0, 0), FILE_LIMIT)
+    files_note(mut files, Place { file: 1, offset: 4_294_967_000, size: 500 }, 9)
+    assert files_end(files) == (1, 4_294_967_500)
+}
