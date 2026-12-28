@@ -457,6 +457,7 @@ priv fn Server.flush(mut s: Server, mut n: Node, k: u64, now: Now) needs { std.s
     }
     let _ = std.os.into_raw(move fd)
     s.connections[k].transport.output.consume(sent)
+    s.connections[k].transport.sent.total += sent
     if sent > 0 { s.connections[k].transport.sent.last = now.ms }
     if failed { s.lost(mut n, k, now) } else if s.connections[k].is_closing { s.connections[k].is_dead = true }
 }

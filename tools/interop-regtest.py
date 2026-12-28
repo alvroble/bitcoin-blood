@@ -342,6 +342,14 @@ try:
     assert any("getblocktxn" in m for m in received.values()), received
     print("ok   compact blocks in both directions")
 
+    # What we count as sent is what Core received, once both are quiet.
+    def same_bytes():
+        sent = sum(p["bytessent"] for p in ours("getpeerinfo"))
+        others = [p["bytesrecv"] for node in (a, b) for p in node("getpeerinfo")]
+        return sent > 0 and sent == sum(others) and ours("getnettotals")["totalbytessent"] >= sent
+    wait("the bytes we sent", same_bytes)
+    print("ok   the count of bytes sent")
+
     # What a reorganization takes out of the chain goes back to the pool.
     raw, txid = spend([coins.pop()], [value - 3000])
     a("sendrawtransaction", raw, "0")
