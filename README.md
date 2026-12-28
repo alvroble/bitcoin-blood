@@ -21,6 +21,7 @@ Bitcoin chain with the same rules as Bitcoin Core. The reference is Bitcoin Core
 
 Signatures are checked with `libsecp256k1`, the same C library that Bitcoin Core uses. Its code is in
 `lib/secp/vendor`, so there's nothing to install. Everything else is written in Blood.
+The database in `lib/kv` is the one that comes with Blood, with some changes.
 
 ## Usage
 
@@ -115,6 +116,27 @@ At the end it compares the hash of the last block and the hash of all the unspen
 Core's, and prints `OK` for each one that matches. You can stop it and start it again: it goes on from where
 it was. With `-prune=550` at the end of the command it takes much less space.
 
+Those times are from before validation used many threads for more than scripts, so they should be shorter now.
+
+### Speed
+
+```sh
+blood build bench.main --release -o chainbench
+./chainbench make chain.bin 200 45
+tools/compare-speed.py chain.bin /path/to/bitcoin-cli ./bitcoind /path/to/bitcoin-32.2/bin/bitcoind
+```
+
+Makes a regtest chain of full blocks and measures how long each node takes to validate it with `-reindex` and
+`-assumevalid=0`. On 2026-12-28, on a virtual machine with 4 cores, with Bitcoin Core built with `-O2`:
+
+| Chain | `-dbcache` | This node | Bitcoin Core v32.2 |
+|---|---|---|---|
+| `200 45`: 1.35 million coins, which fit in the cache | 450 | 12.4 s | 15.6 s |
+| `80 700`: 21 million coins, which don't | 300 | 33.9 s | 71.2 s |
+
+Take it as a sign that the two are close, not as a ranking. It's one computer, and all the payments are alike:
+two P2WPKH inputs and two outputs. It says nothing about mainnet, where nobody has compared them yet.
+
 ### Test against Bitcoin Core
 
 ```sh
@@ -150,6 +172,7 @@ bad, with reorganizations and forced stops of ours. With `--prune` it also delet
 | `lib/secp` | Signatures with `libsecp256k1` |
 | `lib/script` | Script interpreter, signature hashes, SegWit, Taproot and signet block signatures |
 | `lib/chain` | Block tree, best chain and unspent outputs, stored on disk |
+| `lib/kv` | The database: Blood's own, changed to use many threads |
 | `lib/mempool` | Unconfirmed transactions: policy, replacement, packages, ordering and fee estimation |
 | `lib/p2p` | Network protocol, BIP324 encryption, address book, blocks, transactions and connections |
 | `lib/address` | Addresses: base58 and bech32 |
@@ -163,5 +186,6 @@ bad, with reorganizations and forced stops of ours. With `--prune` it also delet
 | `apps/bitcoind` | The node |
 | `apps/bitcoin-cli` | Gives commands to the node |
 | `apps/btc-inspect` | Decodes and checks a block or a transaction |
+| `apps/bench` | Makes chains to measure how fast blocks are validated |
 | `apps/verdict` | Gives its verdict on the cases of `tools/fuzz-scripts.py` |
 | `tools/` | Makes the test data from Bitcoin Core and compares the two |
